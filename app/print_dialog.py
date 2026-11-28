@@ -26,7 +26,7 @@ def build_print_html(
     show_totals: bool = True,
 ) -> str:
     now_str = datetime.now().strftime("%d.%m.%Y")
-    headers = ["№ п/п", "Организация", "Картридж", "№", "Выполненная работа", "Дата"]
+    headers = ["№ п/п", "Клиент", "Картридж", "№", "Выполненная работа", "Дата"]
     if show_comments:
         headers.append("Примечание")
     if show_prices:
@@ -96,8 +96,6 @@ def build_print_html(
 
 
 class PrintPreviewDialog(QDialog):
-    """Print selected rows directly to Windows printer or export clean PDF (never prints toner/cost)."""
-
     def __init__(self, rows: List[Dict[str, Any]], default_title: str = "", parent=None):
         super().__init__(parent)
         self.rows = rows
@@ -126,7 +124,7 @@ class PrintPreviewDialog(QDialog):
         self.chk_comments.toggled.connect(self._refresh_preview)
 
         self.chk_prices = QCheckBox("Показать продажную стоимость")
-        self.chk_prices.setToolTip("Автоматический расчёт цен подключится на Этапе 3 (вкладка Прайс)")
+        self.chk_prices.setToolTip("Расчёт цен подключится на следующем этапе (вкладка Прайс)")
         self.chk_prices.toggled.connect(self._refresh_preview)
 
         self.chk_totals = QCheckBox("Строка «Итого»")

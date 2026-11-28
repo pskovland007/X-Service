@@ -69,8 +69,28 @@ QLineEdit, QComboBox, QDateEdit, QSpinBox {
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
-    padding: 4px 7px;
+    padding: 3px 7px;
     min-height: 22px;
+}
+QLineEdit#LiveSearchEdit {
+    border-top-right-radius: 0px;
+    border-bottom-right-radius: 0px;
+}
+QPushButton#LiveSearchBtn {
+    background-color: #F8F9F9;
+    border: 1px solid #BDC3C7;
+    border-left: none;
+    border-top-left-radius: 0px;
+    border-bottom-left-radius: 0px;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+    padding: 0px;
+    font-size: 8pt;
+    color: #566573;
+    min-height: 28px;
+}
+QPushButton#LiveSearchBtn:hover {
+    background-color: #EAECEE;
 }
 QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {
     border: 1.5px solid #198744;
@@ -86,7 +106,7 @@ QPushButton:hover {
     border-color: #85929E;
 }
 QPushButton[smallBtn="true"] {
-    padding: 1px 3px;
+    padding: 1px 4px;
     font-weight: 700;
 }
 QPushButton[tinyLink="true"] {
@@ -94,7 +114,7 @@ QPushButton[tinyLink="true"] {
     border: none;
     color: #2471A3;
     text-decoration: underline;
-    padding: 1px 3px;
+    padding: 1px 2px;
     font-size: 8.5pt;
 }
 QPushButton[tinyLink="true"]:hover {
@@ -122,14 +142,19 @@ QPushButton#AccentSecondaryBtn {
 QPushButton#AccentSecondaryBtn:hover {
     background-color: #FDEBD0;
 }
-QPushButton[wearBtn="true"] {
-    padding: 3px 7px;
-    font-size: 9pt;
+QPushButton[starBtn="true"] {
+    padding: 2px 6px;
+    background-color: #FFFFFF;
+    border: 1px solid #CFD8DC;
+    border-radius: 5px;
 }
-QPushButton[wearBtn="true"]:checked {
+QPushButton[starBtn="true"]:hover {
+    background-color: #F8F9F9;
+    border-color: #85929E;
+}
+QPushButton[starBtn="true"]:checked {
     background-color: #EAFAF1;
-    border: 1.5px solid #198744;
-    font-weight: 600;
+    border: 1.8px solid #198744;
 }
 QTableView {
     background-color: #FFFFFF;

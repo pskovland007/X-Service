@@ -1,8 +1,10 @@
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -12,17 +14,26 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QRadioButton,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.config import AppConfig
-from app.widgets import WEAR_LABELS, WearSelectorWidget, make_alert_icon, make_wear_icon
+from app.widgets import (
+    FL_DISPLAY,
+    WEAR_LABELS,
+    FlowLayout,
+    StarWearSelector,
+    make_alert_icon,
+    make_stars_icon,
+)
 
 
 class InfoDialog(QDialog):
-    """Stage 2 `ℹ Инфо` card dialog with details, wear, comment, history jump, and edit."""
+    """`ℹ Инфо` card with view mode + FULL interactive work/repair editor."""
 
     show_history_requested = Signal(str)
     record_edited = Signal(dict)
@@ -48,7 +59,7 @@ class InfoDialog(QDialog):
 
         num_title = f"№ {record.get('number')}" if record.get("number") else "без №"
         self.setWindowTitle(f"Инфо — {record.get('cartridge') or 'Запись'} ({num_title})")
-        self.resize(540, 440)
+        self.resize(620, 500)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -64,7 +75,6 @@ class InfoDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        # Top badge strip (Location + Billing + Sync)
         top_strip = QHBoxLayout()
         loc_lbl = QLabel(
             f"<b>{self.record.get('file_name') or ''}</b> / лист <b>{self.record.get('sheet_name') or ''}</b> "
@@ -72,6 +82,13 @@ class InfoDialog(QDialog):
         )
         loc_lbl.setStyleSheet("color: #566573;")
         top_strip.addWidget(loc_lbl, 1)
+
+        if self.record.get("is_archive"):
+            ro_lbl = QLabel("Только чтение (архив)")
+            ro_lbl.setStyleSheet(
+                "background: #EAECEE; color: #566573; font-weight: 600; padding: 2px 8px; border-radius: 4px;"
+            )
+            top_strip.addWidget(ro_lbl)
 
         if self.record.get("billed"):
             bill_lbl = QLabel("Счёт выставлен")
@@ -90,7 +107,6 @@ class InfoDialog(QDialog):
 
         lay.addLayout(top_strip)
 
-        # Main info card
         card = QFrame()
         card.setObjectName("FormCard")
         form = QFormLayout(card)
@@ -98,9 +114,9 @@ class InfoDialog(QDialog):
         form.setContentsMargins(14, 12, 14, 12)
 
         dtype = "Струйный (без №)" if self.details.get("type") == "inkjet" else "Лазерный"
-        org_txt = self.record.get("org") or "—"
+        org_txt = str(self.record.get("org") or "—")
         if org_txt.lower() == "фл":
-            org_txt = "Физ. лицо (фл)"
+            org_txt = FL_DISPLAY
 
         form.addRow("Клиент:", self._val_label(f"<b>{org_txt}</b>"))
         form.addRow(
@@ -116,7 +132,7 @@ class InfoDialog(QDialog):
             self._val_label(f"{self.record.get('master') or '—'}  •  {self.record.get('date_str') or '—'}"),
         )
 
-        # Engineer-only materials block
+        # Engineer-only materials block (Toner is ONLY shown here!)
         mat_lines = []
         if self.details.get("toner"):
             mat_lines.append(f"Тонер: <b>{self.details['toner']}</b>")
@@ -124,19 +140,19 @@ class InfoDialog(QDialog):
             ml_txt = f", {self.details['ink_ml']} мл" if self.details.get("ink_ml") else ""
             mat_lines.append(f"Чернила: <b>{self.details['ink_type']}{ml_txt}</b>")
         if self.details.get("parts"):
-            mat_lines.append(f"Заменённые детали: <b>{', '.join(self.details['parts'])}</b>")
+            mat_lines.append(f"Детали ремонта: <b>{', '.join(self.details['parts'])}</b>")
 
         if mat_lines:
             form.addRow("Для инженера:", self._val_label("<br>".join(mat_lines), wrap=True))
 
-        # Wear state row with visual 3-bar icon
+        # Wear state row with 3 colored stars
         wear = int(self.record.get("wear") or 0)
         wear_row = QHBoxLayout()
         wear_row.setContentsMargins(0, 0, 0, 0)
         wear_row.setSpacing(8)
         if wear in (1, 2, 3):
             icon_lbl = QLabel()
-            icon_lbl.setPixmap(make_wear_icon(wear).pixmap(42, 16))
+            icon_lbl.setPixmap(make_stars_icon(wear, star_size=16, gap=3).pixmap(58, 20))
             wear_row.addWidget(icon_lbl)
         wear_row.addWidget(QLabel(WEAR_LABELS.get(wear, "Не указано")))
         wear_row.addStretch()
@@ -146,7 +162,6 @@ class InfoDialog(QDialog):
 
         lay.addWidget(card)
 
-        # Highlighted Client Comment block
         comment = str(self.record.get("comment") or "").strip()
         if comment:
             c_frame = QFrame()
@@ -168,7 +183,6 @@ class InfoDialog(QDialog):
 
         lay.addStretch()
 
-        # Bottom action buttons
         btn_row = QHBoxLayout()
         if self.record.get("number"):
             btn_hist = QPushButton(f"Вся история № {self.record['number']}")
@@ -192,31 +206,163 @@ class InfoDialog(QDialog):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
 
         card = QFrame()
         card.setObjectName("FormCard")
         form = QFormLayout(card)
-        form.setSpacing(8)
-        form.setContentsMargins(14, 12, 14, 12)
+        form.setSpacing(7)
+        form.setContentsMargins(12, 10, 12, 10)
 
-        self.ed_org = QLineEdit(str(self.record.get("org") or ""))
+        org_val = str(self.record.get("org") or "")
+        self.ed_org = QLineEdit(FL_DISPLAY if org_val.lower() == "фл" else org_val)
         self.ed_cart = QLineEdit(str(self.record.get("cartridge") or ""))
         self.ed_num = QLineEdit(str(self.record.get("number") or ""))
-        self.ed_work = QLineEdit(str(self.record.get("work") or ""))
+
+        # Type selector
+        type_row = QHBoxLayout()
+        self.ed_rb_laser = QRadioButton("Лазерный")
+        self.ed_rb_inkjet = QRadioButton("Струйный (без №)")
+        is_ink = self.details.get("type") == "inkjet"
+        self.ed_rb_inkjet.setChecked(is_ink)
+        self.ed_rb_laser.setChecked(not is_ink)
+        type_row.addWidget(self.ed_rb_laser)
+        type_row.addWidget(self.ed_rb_inkjet)
+        type_row.addStretch()
+
+        # Works stack: Laser vs Inkjet with full checkboxes so user can add/remove works!
+        work_low = str(self.record.get("work") or "").lower()
+        existing_parts_low = {p.lower() for p in (self.details.get("parts") or [])}
+        existing_flags_low = {f.lower() for f in (self.details.get("flags") or [])}
+
+        self.ed_work_stack = QStackedWidget()
+
+        # -- Laser works subwidget --
+        laser_w = QWidget()
+        l_lay = QVBoxLayout(laser_w)
+        l_lay.setContentsMargins(0, 0, 0, 0)
+        l_lay.setSpacing(5)
+
+        l_top = QHBoxLayout()
+        self.ed_l_refill = QCheckBox("Заправка")
+        self.ed_l_refill.setChecked(bool(self.details.get("refill")) or ("заправка" in work_low))
+        self.ed_l_toner = QComboBox()
+        self.ed_l_toner.setEditable(True)
+        self.ed_l_toner.addItems(list(self.config.get("toners") or ["ХБ", "Handan", "SC", "3190", "Cactus"]))
+        if self.details.get("toner"):
+            self.ed_l_toner.setCurrentText(str(self.details["toner"]))
+        self.ed_l_full = QCheckBox("Полный")
+        self.ed_l_full.setChecked(
+            "полный" in existing_flags_low or "полный" in work_low or "замена полностью" in work_low
+        )
+        self.ed_l_new = QCheckBox("Новый")
+        self.ed_l_new.setChecked("новый" in existing_flags_low or "новый" in work_low)
+        self.ed_l_writeoff = QCheckBox("Списать")
+        self.ed_l_writeoff.setChecked("списать" in existing_flags_low or "списать" in work_low)
+
+        l_top.addWidget(self.ed_l_refill)
+        l_top.addWidget(QLabel("Тонер:"))
+        l_top.addWidget(self.ed_l_toner)
+        l_top.addSpacing(8)
+        l_top.addWidget(self.ed_l_full)
+        l_top.addWidget(self.ed_l_new)
+        l_top.addWidget(self.ed_l_writeoff)
+        l_top.addStretch()
+        l_lay.addLayout(l_top)
+
+        parts_frame = QFrame()
+        parts_frame.setObjectName("SubPanel")
+        p_flow = FlowLayout(parts_frame, margin=6, h_spacing=10, v_spacing=4)
+        self.ed_repair_cbs: List[QCheckBox] = []
+        for pname in list(self.config.get("repair_parts") or []):
+            cb = QCheckBox(pname)
+            if pname.lower() in existing_parts_low or pname.lower() in work_low:
+                cb.setChecked(True)
+            self.ed_repair_cbs.append(cb)
+            p_flow.addWidget(cb)
+        l_lay.addWidget(parts_frame)
+
+        # -- Inkjet works subwidget --
+        ink_w = QWidget()
+        i_lay = QVBoxLayout(ink_w)
+        i_lay.setContentsMargins(0, 0, 0, 0)
+        i_lay.setSpacing(5)
+
+        i_top = QHBoxLayout()
+        self.ed_i_refill = QCheckBox("Заправка чернилами")
+        self.ed_i_refill.setChecked(bool(self.details.get("refill")) or ("заправка" in work_low))
+        self.ed_i_grp = QButtonGroup(self)
+        self.ed_i_compat = QRadioButton("Совместимые")
+        self.ed_i_orig = QRadioButton("Оригинал")
+        self.ed_i_grp.addButton(self.ed_i_compat)
+        self.ed_i_grp.addButton(self.ed_i_orig)
+        if str(self.details.get("ink_type") or "").lower() == "оригинал" or "оригинал" in work_low:
+            self.ed_i_orig.setChecked(True)
+        else:
+            self.ed_i_compat.setChecked(True)
+
+        self.ed_i_ml_chk = QCheckBox("Объём:")
+        self.ed_i_ml_spin = QSpinBox()
+        self.ed_i_ml_spin.setRange(1, 2000)
+        self.ed_i_ml_spin.setSuffix(" мл")
+        if self.details.get("ink_ml"):
+            self.ed_i_ml_chk.setChecked(True)
+            self.ed_i_ml_spin.setValue(int(self.details["ink_ml"]))
+            self.ed_i_ml_spin.setEnabled(True)
+        else:
+            self.ed_i_ml_spin.setValue(10)
+            self.ed_i_ml_spin.setEnabled(False)
+        self.ed_i_ml_chk.toggled.connect(self.ed_i_ml_spin.setEnabled)
+
+        i_top.addWidget(self.ed_i_refill)
+        i_top.addWidget(self.ed_i_compat)
+        i_top.addWidget(self.ed_i_orig)
+        i_top.addWidget(self.ed_i_ml_chk)
+        i_top.addWidget(self.ed_i_ml_spin)
+        i_top.addStretch()
+        i_lay.addLayout(i_top)
+
+        i_parts_frame = QFrame()
+        i_parts_frame.setObjectName("SubPanel")
+        ip_flow = FlowLayout(i_parts_frame, margin=6, h_spacing=10, v_spacing=4)
+        self.ed_ink_cbs: List[QCheckBox] = []
+        for pname in list(self.config.get("inkjet_parts") or ["Промывка", "Прокачка", "Чип"]):
+            cb = QCheckBox(pname)
+            if pname.lower() in existing_parts_low or pname.lower() in work_low:
+                cb.setChecked(True)
+            self.ed_ink_cbs.append(cb)
+            ip_flow.addWidget(cb)
+        self.ed_i_new = QCheckBox("Новый")
+        self.ed_i_new.setChecked("новый" in existing_flags_low or "новый" in work_low)
+        self.ed_i_writeoff = QCheckBox("Списать")
+        self.ed_i_writeoff.setChecked("списать" in existing_flags_low or "списать" in work_low)
+        ip_flow.addWidget(self.ed_i_new)
+        ip_flow.addWidget(self.ed_i_writeoff)
+        i_lay.addWidget(i_parts_frame)
+
+        self.ed_work_stack.addWidget(laser_w)
+        self.ed_work_stack.addWidget(ink_w)
+        self.ed_work_stack.setCurrentIndex(1 if is_ink else 0)
+        self.ed_rb_laser.toggled.connect(
+            lambda checked: (self.ed_work_stack.setCurrentIndex(0 if checked else 1), self.ed_num.setEnabled(checked))
+        )
+        self.ed_num.setEnabled(not is_ink)
+
+        self.ed_extra = QLineEdit(str(self.details.get("extra") or ""))
+        self.ed_extra.setPlaceholderText("Дополнительная работа (если нужна вручную)...")
+
+        meta_row = QHBoxLayout()
         self.ed_master = QComboBox()
         self.ed_master.setEditable(True)
         self.ed_master.addItems(list(self.config.get("masters") or ["Костя", "Дэн"]))
         self.ed_master.setCurrentText(str(self.record.get("master") or ""))
         self.ed_date = QLineEdit(str(self.record.get("date_str") or ""))
+        self.ed_date.setMaximumWidth(115)
+        meta_row.addWidget(self.ed_master, 1)
+        meta_row.addWidget(QLabel("Дата:"))
+        meta_row.addWidget(self.ed_date)
 
-        self.ed_toner = QComboBox()
-        self.ed_toner.setEditable(True)
-        self.ed_toner.addItem("")
-        self.ed_toner.addItems(list(self.config.get("toners") or []))
-        self.ed_toner.setCurrentText(str(self.details.get("toner") or ""))
-
-        self.ed_wear = WearSelectorWidget()
+        self.ed_wear = StarWearSelector()
         self.ed_wear.set_value(int(self.record.get("wear") or 0))
 
         self.ed_comment = QLineEdit(str(self.record.get("comment") or ""))
@@ -224,11 +370,11 @@ class InfoDialog(QDialog):
 
         form.addRow("Клиент:", self.ed_org)
         form.addRow("Картридж:", self.ed_cart)
+        form.addRow("Тип:", type_row)
         form.addRow("№:", self.ed_num)
-        form.addRow("Вып. работа:", self.ed_work)
-        form.addRow("Тонер (инж.):", self.ed_toner)
-        form.addRow("Сотрудник:", self.ed_master)
-        form.addRow("Дата:", self.ed_date)
+        form.addRow("Работы:", self.ed_work_stack)
+        form.addRow("Доп. работа:", self.ed_extra)
+        form.addRow("Сотрудник:", meta_row)
         form.addRow("Износ:", self.ed_wear)
         form.addRow("Комментарий (!):", self.ed_comment)
 
@@ -261,30 +407,78 @@ class InfoDialog(QDialog):
             self.accept()
 
     def _save_edits(self) -> None:
-        org = self.ed_org.text().strip()
+        org_raw = self.ed_org.text().strip()
+        org = "фл" if org_raw.lower() in ("фл", "физ. лицо", "физ. лицо (фл)") else org_raw
         cart = self.ed_cart.text().strip()
-        work = self.ed_work.text().strip()
-        if not org or not cart or not work:
-            QMessageBox.warning(self, "Проверка", "Поля Клиент, Картридж и Вып. работа не могут быть пустыми.")
-            return
+        is_laser = self.ed_rb_laser.isChecked()
+        num = self.ed_num.text().strip() if is_laser else ""
 
-        new_details = dict(self.details)
-        toner_val = self.ed_toner.currentText().strip()
-        if toner_val:
-            new_details["toner"] = toner_val
+        work_parts: List[str] = []
+        new_details: Dict[str, Any] = {"type": "laser" if is_laser else "inkjet"}
+
+        if is_laser:
+            if self.ed_l_refill.isChecked():
+                work_parts.append("Заправка")
+                new_details["refill"] = True
+                toner_val = self.ed_l_toner.currentText().strip()
+                if toner_val:
+                    new_details["toner"] = toner_val
+            parts = [cb.text() for cb in self.ed_repair_cbs if cb.isChecked()]
+            work_parts.extend(parts)
+            new_details["parts"] = parts
+            flags = []
+            if self.ed_l_full.isChecked():
+                flags.append("Полный")
+            if self.ed_l_new.isChecked():
+                flags.append("Новый")
+            if self.ed_l_writeoff.isChecked():
+                flags.append("Списать")
+            work_parts.extend(flags)
+            new_details["flags"] = flags
         else:
-            new_details.pop("toner", None)
+            if self.ed_i_refill.isChecked():
+                ink_t = "оригинал" if self.ed_i_orig.isChecked() else "совместимые"
+                new_details["refill"] = True
+                new_details["ink_type"] = ink_t
+                if self.ed_i_ml_chk.isChecked():
+                    ml = int(self.ed_i_ml_spin.value())
+                    new_details["ink_ml"] = ml
+                    work_parts.append(f"Заправка ({ink_t}, {ml} мл)")
+                else:
+                    work_parts.append(f"Заправка ({ink_t})")
+            parts = [cb.text() for cb in self.ed_ink_cbs if cb.isChecked()]
+            work_parts.extend(parts)
+            new_details["parts"] = parts
+            flags = []
+            if self.ed_i_new.isChecked():
+                flags.append("Новый")
+            if self.ed_i_writeoff.isChecked():
+                flags.append("Списать")
+            work_parts.extend(flags)
+            new_details["flags"] = flags
+
+        extra = self.ed_extra.text().strip()
+        if extra:
+            work_parts.append(extra)
+            new_details["extra"] = extra
+
+        work_text = ", ".join(work_parts)
+
+        if not org or not cart or not work_text:
+            QMessageBox.warning(self, "Проверка", "Укажите Клиента, Картридж и хотя бы одну работу.")
+            return
 
         updated = dict(self.record)
         updated["org"] = org
         updated["cartridge"] = cart
-        updated["number"] = self.ed_num.text().strip()
-        updated["work"] = work
+        updated["number"] = num
+        updated["work"] = work_text
         updated["master"] = self.ed_master.currentText().strip()
         updated["date_str"] = self.ed_date.text().strip()
         updated["wear"] = self.ed_wear.value()
         updated["comment"] = self.ed_comment.text().strip()
         updated["details_json"] = json.dumps(new_details, ensure_ascii=False)
+        updated["is_inkjet"] = not is_laser
 
         self.record_edited.emit(updated)
         self.accept()

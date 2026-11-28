@@ -34,3 +34,7 @@ def get_config_path() -> Path:
 
 def get_db_path() -> Path:
     return get_app_dir() / "cache.db"
+
+
+def get_backups_dir() -> Path:
+    return get_app_dir() / "backups"

@@ -21,8 +21,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.backup import DailyBackupThread
 from app.cache_db import CacheDB
-from app.catalog_tab import CatalogTab
 from app.config import AppConfig
 from app.employee_tab import EmployeeTab
 from app.info_dialog import InfoDialog
@@ -34,15 +34,17 @@ from app.themes import get_theme_palette
 from app.updater import UpdateCheckerThread, apply_update_and_restart
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
+    FL_DISPLAY,
     WEAR_LABELS,
-    get_row_status_icon,
+    CartridgeAlertDelegate,
+    WearStarsDelegate,
     make_color_dot_icon,
     setup_persistent_header,
 )
 
 
 class GlobalSearchModel(QAbstractTableModel):
-    HEADERS = ["Файл", "Лист", "Организация", "Картридж", "№", "Вып. работа", "Мастер", "Дата", "Сост. / !"]
+    HEADERS = ["Файл", "Лист", "Клиент", "Картридж", "№", "Вып. работа", "Мастер", "Дата", "Износ"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -80,7 +82,7 @@ class GlobalSearchModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.DisplayRole:
             org = str(rec.get("org", ""))
-            org_disp = "Физ. лицо (фл)" if org.lower() == "фл" else org
+            org_disp = FL_DISPLAY if org.lower() == "фл" else org
             mapping = (
                 rec.get("file_name", ""),
                 rec.get("sheet_name", ""),
@@ -94,12 +96,14 @@ class GlobalSearchModel(QAbstractTableModel):
             )
             return mapping[col]
 
-        if role == Qt.ItemDataRole.DecorationRole and col == 8:
-            return get_row_status_icon(
-                int(rec.get("wear") or 0),
-                bool(str(rec.get("comment") or "").strip()),
-                bool(rec.get("pending")),
-            )
+        if col == 3 and role == CartridgeAlertDelegate.COMMENT_ROLE:
+            return str(rec.get("comment") or "").strip()
+
+        if col == 8:
+            if role == WearStarsDelegate.WEAR_ROLE:
+                return int(rec.get("wear") or 0)
+            if role == WearStarsDelegate.PENDING_ROLE:
+                return bool(rec.get("pending"))
 
         if role == Qt.ItemDataRole.BackgroundRole and col == 2 and rec.get("billed"):
             return QBrush(QColor("#92D050"))
@@ -125,8 +129,8 @@ class GlobalSearchModel(QAbstractTableModel):
 
 class SyncWorker(QThread):
     progress = Signal(str)
-    finished_ok = Signal(str, bool)  # (message, is_online)
-    failed = Signal(str, bool)  # (error, is_offline_likely)
+    finished_ok = Signal(str, bool)
+    failed = Signal(str, bool)
 
     def __init__(
         self,
@@ -134,7 +138,6 @@ class SyncWorker(QThread):
         config: AppConfig,
         cache_db: CacheDB,
         target_file_id: str = "",
-        include_archives: bool = False,
         only_flush_queue: bool = False,
     ):
         super().__init__()
@@ -142,7 +145,6 @@ class SyncWorker(QThread):
         self.config = config
         self.cache_db = cache_db
         self.target_file_id = target_file_id
-        self.include_archives = include_archives
         self.only_flush_queue = only_flush_queue
 
     def run(self) -> None:
@@ -152,7 +154,6 @@ class SyncWorker(QThread):
                 self.finished_ok.emit("Подключите Google Таблицу в Настройках", True)
                 return
 
-            # Step 1: Always flush offline queue first!
             flushed, remaining, err = self.sheets.flush_pending_ops(self.cache_db)
             if remaining > 0:
                 self.failed.emit(err or "Нет связи с Google", True)
@@ -169,7 +170,6 @@ class SyncWorker(QThread):
                 self.progress.emit("Синхронизация общих справочников...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
 
-                # Replenish local unique number pool if low (< 5)
                 if len(self.config.get_reserved_numbers()) < 5:
                     self.progress.emit("Бронирование локального запаса номеров...")
                     b_size = int(self.config.get("counter_block_size", 15))
@@ -178,24 +178,13 @@ class SyncWorker(QThread):
                     self.config.add_reserved_block(s_num, e_num)
 
             active_total = 0
-            archive_total = 0
             for tbl in tables:
                 if self.target_file_id and tbl["spreadsheet_id"] != self.target_file_id:
                     continue
                 self.progress.emit(f"Синхронизация «{tbl['name']}» → {active_year}...")
                 active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year)
-                if self.include_archives:
-                    archive_total += self.sheets.sync_archives(
-                        tbl,
-                        self.cache_db,
-                        active_year=active_year,
-                        force=False,
-                        progress_cb=self.progress.emit,
-                    )
 
-            if self.include_archives:
-                msg = f"Готово! Активный год: {active_total}, архивов: {archive_total}"
-            elif flushed > 0:
+            if flushed > 0:
                 msg = f"Отправлено из очереди: {flushed}, синхронизировано ({active_year}): {active_total}"
             else:
                 msg = f"Синхронизировано ({active_year}): {active_total} записей"
@@ -250,6 +239,7 @@ class MainWindow(QMainWindow):
         self._workers: List[QThread] = []
         self._sync_busy: bool = False
         self._is_online: bool = True
+        self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
@@ -269,7 +259,6 @@ class MainWindow(QMainWindow):
         self._run_search()
         self._update_status_indicators()
 
-        # Silent GitHub Releases updater
         self._start_update_check()
 
         # Background periodic sync + offline queue retry
@@ -278,8 +267,14 @@ class MainWindow(QMainWindow):
         self._bg_timer.timeout.connect(self._on_background_tick)
         self._bg_timer.start(interval_ms)
 
+        # Daily background .xlsx backup (checks on start + every 4 hours)
+        self._backup_timer = QTimer(self)
+        self._backup_timer.timeout.connect(self._trigger_daily_backup)
+        self._backup_timer.start(4 * 60 * 60 * 1000)
+        QTimer.singleShot(4500, self._trigger_daily_backup)
+
         if self.config.get_tables() and self.config.resolve_credentials_path().exists():
-            QTimer.singleShot(450, lambda: self._start_sync(include_archives=False))
+            QTimer.singleShot(450, lambda: self._start_sync())
 
     def _restore_window_geometry(self) -> None:
         geom = self.config.get("window_geometry") or {}
@@ -311,7 +306,7 @@ class MainWindow(QMainWindow):
         ub_lay.addWidget(btn_apply_upd)
         root.addWidget(self.update_banner)
 
-        # ---- Compact Top Bar (Brand + Online/Offline Pill + Top-Right Master & Tools) ----
+        # ---- Clean Top Bar ----
         header_card = QFrame()
         header_card.setObjectName("HeaderCard")
         hdr_lay = QHBoxLayout(header_card)
@@ -326,25 +321,18 @@ class MainWindow(QMainWindow):
         hdr_lay.addWidget(lbl_ver)
         hdr_lay.addSpacing(8)
 
-        # Online / Offline + Queue Indicator Button (click forces retry)
         self.btn_conn_status = QPushButton("● Онлайн")
         self.btn_conn_status.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_conn_status.setToolTip("Нажмите для немедленной синхронизации и отправки очереди")
-        self.btn_conn_status.clicked.connect(lambda: self._start_sync(include_archives=False))
+        self.btn_conn_status.clicked.connect(lambda: self._start_sync())
         hdr_lay.addWidget(self.btn_conn_status)
 
         hdr_lay.addStretch()
 
-        self.btn_sync_archives = QPushButton("Загрузить архивы")
-        self.btn_sync_archives.setToolTip("Скачать старые листы (2006, 2015, 2023...) в локальный кэш")
-        self.btn_sync_archives.clicked.connect(self._prompt_load_archives)
-
-        self.btn_settings = QPushButton("Настройки")
+        self.btn_settings = QPushButton("Настройки и справочники")
         self.btn_settings.clicked.connect(self._open_settings)
-
-        # Master selector pinned cleanly to the far right
-        hdr_lay.addWidget(self.btn_sync_archives)
         hdr_lay.addWidget(self.btn_settings)
+
         hdr_lay.addSpacing(10)
         hdr_lay.addWidget(QLabel("Мастер:"))
         self.master_combo = QComboBox()
@@ -367,7 +355,7 @@ class MainWindow(QMainWindow):
         sb_lay = QHBoxLayout(self.setup_banner)
         sb_lay.setContentsMargins(12, 7, 12, 7)
         sb_lbl = QLabel(
-            "Для начала работы нажмите <b>«Настройки»</b>, проверьте ключ <b>credentials.json</b> "
+            "Для начала работы нажмите <b>«Настройки и справочники»</b>, проверьте ключ <b>credentials.json</b> "
             "и добавьте ссылки на Google Таблицы сотрудников."
         )
         btn_go_setup = QPushButton("Открыть настройки")
@@ -377,15 +365,13 @@ class MainWindow(QMainWindow):
         sb_lay.addWidget(btn_go_setup)
         root.addWidget(self.setup_banner)
 
-        # ==================== UNIFIED TAB WIDGET ====================
+        # ==================== MOVABLE TABS (PINNED SEARCH AT 0) ====================
         self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(False)
+        self.tabs.setMovable(True)
+        self.tabs.tabBar().tabMoved.connect(self._on_tab_moved)
         root.addWidget(self.tabs, 1)
 
-        # Tab 0: Global Search Page (built once, kept permanently at index 0)
         self.search_page = self._build_search_tab()
-        self.catalog_tab = CatalogTab(self.cache_db)
-        self.catalog_tab.catalog_changed.connect(self._on_catalog_changed)
 
         # ---- Status bar ----
         self.progress_bar = QProgressBar()
@@ -407,7 +393,7 @@ class MainWindow(QMainWindow):
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(
-            "Сквозной поиск по всем файлам и годам: № картриджа, организация, модель, работа или дата..."
+            "Сквозной поиск по всем файлам и годам: № картриджа, клиент, модель, работа или дата..."
         )
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumHeight(32)
@@ -452,14 +438,16 @@ class MainWindow(QMainWindow):
         self.search_table.setAlternatingRowColors(True)
         self.search_table.verticalHeader().setDefaultSectionSize(28)
         self.search_table.verticalHeader().setVisible(False)
+        self.search_table.setItemDelegateForColumn(3, CartridgeAlertDelegate(self.search_table))
+        self.search_table.setItemDelegateForColumn(8, WearStarsDelegate(self.search_table))
         self.search_table.clicked.connect(self._on_search_cell_clicked)
         self.search_table.doubleClicked.connect(self._on_search_double_click)
 
         setup_persistent_header(
             self.search_table.horizontalHeader(),
             self.config,
-            table_key="global_search_table",
-            default_widths=[90, 70, 260, 160, 80, 250, 90, 95, 100],
+            table_key="global_search_table_v2",
+            default_widths=[90, 70, 250, 180, 80, 250, 90, 95, 96],
         )
 
         lay.addWidget(self.search_table, 1)
@@ -491,7 +479,7 @@ class MainWindow(QMainWindow):
     def _rebuild_tabs(self) -> None:
         prev_tab_text = self.tabs.tabText(self.tabs.currentIndex()) if self.tabs.count() > 0 else ""
 
-        # Detach permanent pages safely before clearing
+        self._handling_tab_move = True
         while self.tabs.count():
             self.tabs.removeTab(0)
 
@@ -504,10 +492,10 @@ class MainWindow(QMainWindow):
             (len(tables) == 0) or (not self.config.resolve_credentials_path().exists())
         )
 
-        # 1. Global Search Tab
+        # Pinned tab 0: Global Search
         self.tabs.addTab(self.search_page, "Поиск по всей базе")
 
-        # 2. Employee Tabs with pastel dot icons
+        # Movable employee tabs
         for tbl in tables:
             pal = get_theme_palette(tbl.get("theme", "mint"), tbl.get("custom_color", ""))
             emp_tab = EmployeeTab(tbl, self.config, self.cache_db)
@@ -520,10 +508,8 @@ class MainWindow(QMainWindow):
             self.employee_tabs[tbl["spreadsheet_id"]] = emp_tab
             self.tabs.addTab(emp_tab, make_color_dot_icon(pal["dot"], size=11), tbl["name"])
 
-        # 3. Models & Orgs Catalog Tab
-        self.tabs.addTab(self.catalog_tab, "База моделей и фирм")
+        self._handling_tab_move = False
 
-        # Restore previously active tab or focus first employee tab if tables exist
         restored = False
         if prev_tab_text:
             for i in range(self.tabs.count()):
@@ -534,15 +520,32 @@ class MainWindow(QMainWindow):
         if not restored and len(tables) > 0:
             self.tabs.setCurrentIndex(1)
 
+    def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+        if self._handling_tab_move:
+            return
+        self._handling_tab_move = True
+        try:
+            # Keep "Поиск по всей базе" strictly pinned at index 0
+            search_idx = self.tabs.indexOf(self.search_page)
+            if search_idx > 0:
+                self.tabs.tabBar().moveTab(search_idx, 0)
+
+            # Persist new employee tab order into config.json
+            ordered_ids = []
+            for i in range(1, self.tabs.count()):
+                w = self.tabs.widget(i)
+                if isinstance(w, EmployeeTab):
+                    ordered_ids.append(w.table_cfg["spreadsheet_id"])
+            if ordered_ids:
+                self.config.reorder_tables_by_ids(ordered_ids)
+                self._refresh_filter_combos()
+        finally:
+            self._handling_tab_move = False
+
     def _on_any_data_changed(self) -> None:
         self._refresh_filter_combos()
         self._run_search()
-        self.catalog_tab.refresh_all()
         self._update_status_indicators()
-
-    def _on_catalog_changed(self) -> None:
-        for tab in self.employee_tabs.values():
-            tab.reload_autocomplete()
 
     def _refresh_filter_combos(self) -> None:
         cur_file = self.file_filter_combo.currentData()
@@ -611,52 +614,55 @@ class MainWindow(QMainWindow):
             )
 
         self.status_stats_label.setText(
-            f"В базе: {st['total']:,} (активных: {st['active']:,}, архив: {st['archive']:,})  |  "
+            f"В базе: {st['total']:,} (акт.: {st['active']:,}, архив: {st['archive']:,})  |  "
             f"Запас №: {reserve}  |  Синхр.: {st['last_sync']}".replace(",", " ")
         )
         for tab in self.employee_tabs.values():
             tab.update_reserve_badge()
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self.config, self.sheets, parent=self)
-        if dlg.exec():
+        dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
+        dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
+        res = dlg.exec()
+        if res or dlg.catalog_was_modified:
             self._populate_masters()
             self._rebuild_tabs()
             self._refresh_filter_combos()
+            self._run_search()
             self._update_status_indicators()
-            if self.config.get_tables() and self.config.resolve_credentials_path().exists():
-                self._start_sync(include_archives=False)
+            if res and self.config.get_tables() and self.config.resolve_credentials_path().exists():
+                self._start_sync()
 
-    def _prompt_load_archives(self) -> None:
-        if not self.config.get_tables():
-            QMessageBox.warning(self, "Нет таблиц", "Сначала подключите таблицы в Настройках.")
-            return
-        reply = QMessageBox.question(
-            self,
-            "Загрузка архивов",
-            "Загрузить все старые листы (2006, 2015, 2023...) из подключённых Google Таблиц в локальный кэш?\n\n"
-            "Уже скачанные листы будут пропущены. Первичная загрузка 150+ тыс. строк занимает около 1–2 минут.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self._start_sync(include_archives=True)
+    def _on_archives_updated_from_settings(self) -> None:
+        self._refresh_filter_combos()
+        self._run_search()
+        for tab in self.employee_tabs.values():
+            tab.reload_autocomplete()
+            tab.refresh_sheet_combo()
+        self._update_status_indicators()
 
     def _on_background_tick(self) -> None:
         if not self.config.get_tables() or not self.config.resolve_credentials_path().exists():
             return
-        self._start_sync(include_archives=False, silent=True)
+        self._start_sync(silent=True)
+
+    def _trigger_daily_backup(self) -> None:
+        w = DailyBackupThread(self.cache_db, self.config, force=False)
+        w.backup_created.connect(
+            lambda p: self.statusBar().showMessage(f"Создан ежедневный бэкап: {p}", 6000)
+        )
+        self._track_worker(w)
+        w.start()
 
     def _start_sync(
         self,
         target_file_id: str = "",
-        include_archives: bool = False,
         only_flush_queue: bool = False,
         silent: bool = False,
     ) -> None:
         if self._sync_busy:
             return
         self._sync_busy = True
-        self.btn_sync_archives.setEnabled(False)
         if not silent:
             self.progress_bar.setVisible(True)
 
@@ -665,7 +671,6 @@ class MainWindow(QMainWindow):
             self.config,
             self.cache_db,
             target_file_id=target_file_id,
-            include_archives=include_archives,
             only_flush_queue=only_flush_queue,
         )
         worker.progress.connect(self.statusBar().showMessage)
@@ -677,12 +682,10 @@ class MainWindow(QMainWindow):
     def _on_sync_done(self, msg: str, online: bool) -> None:
         self._sync_busy = False
         self._is_online = online
-        self.btn_sync_archives.setEnabled(True)
         self.progress_bar.setVisible(False)
         self._populate_masters()
         self._refresh_filter_combos()
         self._run_search()
-        self.catalog_tab.refresh_all()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
@@ -693,7 +696,6 @@ class MainWindow(QMainWindow):
     def _on_sync_error(self, err: str, offline_likely: bool, silent: bool = False) -> None:
         self._sync_busy = False
         self._is_online = not offline_likely
-        self.btn_sync_archives.setEnabled(True)
         self.progress_bar.setVisible(False)
         self._update_status_indicators()
         short_err = (err or "Нет связи с Google").splitlines()[0]
@@ -748,10 +750,9 @@ class MainWindow(QMainWindow):
         return [r for r in (self.search_model.row_at(i) for i in idxs) if r]
 
     def _on_search_cell_clicked(self, index: QModelIndex) -> None:
-        if index.column() == 8:
-            rec = self.search_model.row_at(index.row())
-            if rec and (rec.get("comment") or rec.get("wear") or rec.get("details_json")):
-                self._open_search_info_for(rec)
+        rec = self.search_model.row_at(index.row())
+        if rec and index.column() == 3 and str(rec.get("comment") or "").strip():
+            self._open_search_info_for(rec)
 
     def _on_search_double_click(self, index: QModelIndex) -> None:
         rec = self.search_model.row_at(index.row())
@@ -766,7 +767,8 @@ class MainWindow(QMainWindow):
         self._open_search_info_for(recs[0])
 
     def _open_search_info_for(self, rec: Dict[str, Any]) -> None:
-        dlg = InfoDialog(rec, self.config, can_edit=True, parent=self)
+        can_edit = not bool(rec.get("is_archive"))
+        dlg = InfoDialog(rec, self.config, can_edit=can_edit, parent=self)
         dlg.show_history_requested.connect(self._jump_to_global_history)
         dlg.record_edited.connect(self._on_search_record_edited)
         dlg.exec()

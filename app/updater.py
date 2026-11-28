@@ -11,6 +11,19 @@ from PySide6.QtCore import QThread, Signal
 from app.paths import get_app_dir, is_frozen
 from app.version import APP_VERSION, EXE_ASSET_NAME, GITHUB_REPO
 
+PYINSTALLER_ENV_VARS = (
+    "_MEIPASS",
+    "_MEIPASS2",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+    "PYTHONHOME",
+    "PYTHONPATH",
+)
+
 
 def parse_version(version_str: str) -> Tuple[int, ...]:
     cleaned = (version_str or "").strip().lstrip("vV")
@@ -24,7 +37,7 @@ def parse_version(version_str: str) -> Tuple[int, ...]:
 class UpdateCheckerThread(QThread):
     """Silently checks GitHub Releases and downloads newer X-Service.exe in background."""
 
-    update_ready = Signal(str, str)  # (new_version, downloaded_file_path)
+    update_ready = Signal(str, str)
 
     def run(self) -> None:
         try:
@@ -88,28 +101,48 @@ def apply_update_and_restart(new_exe_path: str) -> Tuple[bool, str]:
         return False, f"Обновление скачано в:\n{new_path}\n(Автозамена работает в собранном .exe на Windows.)"
 
     current_exe = Path(sys.executable).resolve()
+    work_dir = current_exe.parent
     pid = os.getpid()
+
+    # Explicitly clear all PyInstaller temp-folder variables so the restarted .exe
+    # NEVER tries to load python311.dll from the deleted _MEI... folder!
+    unset_lines = "\r\n".join(f'set "{var}="' for var in PYINSTALLER_ENV_VARS)
 
     bat_content = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
+        f"{unset_lines}\r\n"
         ":waitloop\r\n"
         f'tasklist /FI "PID eq {pid}" 2>NUL | find /I "{pid}" >NUL\r\n'
         'if "%ERRORLEVEL%"=="0" (\r\n'
         "    timeout /t 1 /nobreak >NUL\r\n"
         "    goto waitloop\r\n"
         ")\r\n"
+        "set /a retries=0\r\n"
+        ":moveloop\r\n"
         "timeout /t 1 /nobreak >NUL\r\n"
-        f'move /Y "{new_path}" "{current_exe}" >NUL\r\n'
-        f'start "" "{current_exe}"\r\n'
+        f'move /Y "{new_path}" "{current_exe}" >NUL 2>&1\r\n'
+        'if errorlevel 1 (\r\n'
+        "    set /a retries+=1\r\n"
+        "    if %retries% LSS 12 goto moveloop\r\n"
+        ")\r\n"
+        f'start "" /D "{work_dir}" "{current_exe}"\r\n'
         'del "%~f0"\r\n'
     )
     bat_path = Path(tempfile.gettempdir()) / "xservice_apply_update.bat"
     bat_path.write_text(bat_content, encoding="utf-8")
 
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    # Strip PyInstaller env vars from child process environment as well
+    clean_env = {k: v for k, v in os.environ.items() if k.upper() not in PYINSTALLER_ENV_VARS}
+
+    creation_flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    )
     subprocess.Popen(
         ["cmd.exe", "/c", str(bat_path)],
+        env=clean_env,
+        cwd=str(work_dir),
         creationflags=creation_flags,
         close_fds=True,
     )

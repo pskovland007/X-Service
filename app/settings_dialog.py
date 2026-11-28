@@ -1,6 +1,6 @@
 from typing import Any, Dict, List
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -27,10 +28,56 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.backup import create_daily_backup_xlsx
+from app.cache_db import CacheDB
+from app.catalog_tab import CatalogTab
 from app.config import AppConfig, extract_spreadsheet_id, make_portable_path
+from app.paths import get_backups_dir
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
 from app.widgets import make_color_dot_icon
+
+
+class ArchiveLoadWorker(QThread):
+    """Dedicated archive loader inside Settings — never silently blocked by background sync."""
+
+    progress = Signal(str)
+    finished_ok = Signal(int, list)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        sheets: SheetsClient,
+        tables: List[Dict[str, Any]],
+        cache_db: CacheDB,
+        active_year: str,
+        force: bool = False,
+    ):
+        super().__init__()
+        self.sheets = sheets
+        self.tables = tables
+        self.cache_db = cache_db
+        self.active_year = active_year
+        self.force = force
+
+    def run(self) -> None:
+        try:
+            grand_total = 0
+            all_lines: List[str] = []
+            for tbl in self.tables:
+                self.progress.emit(f"Подключение к «{tbl['name']}»...")
+                loaded, lines = self.sheets.sync_archives(
+                    tbl,
+                    self.cache_db,
+                    active_year=self.active_year,
+                    force=self.force,
+                    progress_cb=self.progress.emit,
+                )
+                grand_total += loaded
+                all_lines.extend(lines)
+            self.finished_ok.emit(grand_total, all_lines)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class TableEditDialog(QDialog):
@@ -58,7 +105,6 @@ class TableEditDialog(QDialog):
             "Вставьте полную ссылку на Google Таблицу (https://docs.google.com/spreadsheets/d/...)"
         )
 
-        # Pastel theme selector
         theme_row = QHBoxLayout()
         self.theme_combo = QComboBox()
         for preset in PASTEL_PRESETS:
@@ -128,22 +174,28 @@ class TableEditDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, config: AppConfig, sheets_client: SheetsClient, parent=None):
+    archives_loaded = Signal()
+
+    def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
         super().__init__(parent)
         self.config = config
+        self.cache_db = cache_db
         self.sheets = sheets_client
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
+        self._archive_worker = None
+        self.catalog_was_modified = False
 
         self.setWindowTitle("Настройки X-Сервис")
-        self.resize(740, 540)
+        self.resize(840, 610)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
-        root.addWidget(tabs)
+        root.addWidget(tabs, 1)
 
-        # ---- Tab 1: Google API & Tables ----
+        # ==================== Tab 1: Google Tables & Archives ====================
         tab_google = QWidget()
         t1_layout = QVBoxLayout(tab_google)
+        t1_layout.setSpacing(8)
 
         cred_box = QGroupBox("Ключ доступа Google (credentials.json)")
         cred_lay = QVBoxLayout(cred_box)
@@ -196,11 +248,41 @@ class SettingsDialog(QDialog):
         tbl_lay.addLayout(btn_row)
         t1_layout.addWidget(tbl_box, 1)
 
-        tabs.addTab(tab_google, "Google Таблицы и цвета")
+        # ---- Archives Loading Box (moved here from main window + fixed!) ----
+        arch_box = QGroupBox("Архивы прошлых лет (только чтение + автоподсказки фирм и картриджей)")
+        arch_lay = QVBoxLayout(arch_box)
+        arch_row = QHBoxLayout()
+        self.btn_load_arch = QPushButton("Загрузить архивы из Google")
+        self.btn_load_arch.setObjectName("PrimaryBtn")
+        self.btn_load_arch.clicked.connect(self._start_archive_load)
+        self.chk_force_arch = QCheckBox("Перезагрузить все листы заново")
+        self.arch_progress = QProgressBar()
+        self.arch_progress.setRange(0, 0)
+        self.arch_progress.setFixedWidth(150)
+        self.arch_progress.setVisible(False)
+        arch_row.addWidget(self.btn_load_arch)
+        arch_row.addWidget(self.chk_force_arch)
+        arch_row.addStretch()
+        arch_row.addWidget(self.arch_progress)
+        arch_lay.addLayout(arch_row)
 
-        # ---- Tab 2: Workstation, Counter Reserve, Password ----
+        self.arch_status_lbl = QLabel()
+        self.arch_status_lbl.setWordWrap(True)
+        self.arch_status_lbl.setStyleSheet("color: #566573; font-size: 9pt;")
+        self._update_arch_stats_label()
+        arch_lay.addWidget(self.arch_status_lbl)
+        t1_layout.addWidget(arch_box)
+
+        tabs.addTab(tab_google, "Google Таблицы и архивы")
+
+        # ==================== Tab 2: Справочники (moved from main tabs!) ====================
+        self.catalog_tab = CatalogTab(self.cache_db)
+        self.catalog_tab.catalog_changed.connect(self._on_catalog_modified)
+        tabs.addTab(self.catalog_tab, "Справочники")
+
+        # ==================== Tab 3: Workstation, Counter, Backup, Password ====================
         tab_work = QWidget()
-        t2_layout = QVBoxLayout(tab_work)
+        t3_layout = QVBoxLayout(tab_work)
 
         form = QFormLayout()
 
@@ -228,7 +310,6 @@ class SettingsDialog(QDialog):
         self.sync_spin.setMaximumWidth(140)
         form.addRow("Автосинхронизация:", self.sync_spin)
 
-        # Atomic offline number reserve info
         res_nums = config.get_reserved_numbers()
         if res_nums:
             res_text = f"<b>{len(res_nums)} шт.</b> ({res_nums[0]}–{res_nums[-1]}) — готово для работы онлайн и офлайн"
@@ -264,10 +345,20 @@ class SettingsDialog(QDialog):
         pwd_row.addStretch()
         form.addRow("Пароль на прайс:", pwd_row)
 
-        t2_layout.addLayout(form)
-        t2_layout.addStretch()
+        # Daily backup info + manual trigger
+        bkp_row = QHBoxLayout()
+        last_bkp = str(config.get("last_backup_date") or "ещё не создавался")
+        self.bkp_lbl = QLabel(f"Последний бэкап: <b>{last_bkp}</b> (папка <code>{get_backups_dir().name}/</code>)")
+        btn_bkp_now = QPushButton("Сделать бэкап 2027 сейчас")
+        btn_bkp_now.clicked.connect(self._run_backup_now)
+        bkp_row.addWidget(self.bkp_lbl, 1)
+        bkp_row.addWidget(btn_bkp_now)
+        form.addRow("Ежедневный бэкап (.xlsx):", bkp_row)
 
-        tabs.addTab(tab_work, "Рабочее место и счётчик")
+        t3_layout.addLayout(form)
+        t3_layout.addStretch()
+
+        tabs.addTab(tab_work, "Рабочее место и бэкап")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
@@ -278,6 +369,80 @@ class SettingsDialog(QDialog):
 
         self._refresh_email_label()
         self._refresh_table_list()
+
+    def _on_catalog_modified(self) -> None:
+        self.catalog_was_modified = True
+        self._update_arch_stats_label()
+
+    def _update_arch_stats_label(self) -> None:
+        st = self.cache_db.get_stats()
+        self.arch_status_lbl.setText(
+            f"Сейчас в локальном кэше: архивных строк — <b>{st['archive']:,}</b>, "
+            f"клиентов в подсказках — <b>{st['orgs']:,}</b>, моделей картриджей — <b>{st['models']:,}</b>.".replace(
+                ",", " "
+            )
+        )
+
+    def _start_archive_load(self) -> None:
+        self._apply_draft_to_config(save=True)
+        self.sheets.reset_client()
+        if not self.tables_draft:
+            QMessageBox.warning(self, "Нет таблиц", "Сначала добавьте хотя бы одну Google Таблицу.")
+            return
+
+        self.btn_load_arch.setEnabled(False)
+        self.arch_progress.setVisible(True)
+        self.arch_status_lbl.setText("Запуск загрузки архивов...")
+
+        active_year = self.year_edit.text().strip() or "2027"
+        self._archive_worker = ArchiveLoadWorker(
+            self.sheets,
+            self.tables_draft,
+            self.cache_db,
+            active_year=active_year,
+            force=self.chk_force_arch.isChecked(),
+        )
+        self._archive_worker.progress.connect(self.arch_status_lbl.setText)
+        self._archive_worker.finished_ok.connect(self._on_archive_done)
+        self._archive_worker.failed.connect(self._on_archive_failed)
+        self._archive_worker.start()
+
+    def _on_archive_done(self, grand_total: int, lines: List[str]) -> None:
+        self.btn_load_arch.setEnabled(True)
+        self.arch_progress.setVisible(False)
+        self.catalog_was_modified = True
+        self.catalog_tab.refresh_all()
+        self._update_arch_stats_label()
+        self.archives_loaded.emit()
+
+        st = self.cache_db.get_stats()
+        details = "\n".join(lines) if lines else "Архивных листов (кроме активного года) не обнаружено."
+        QMessageBox.information(
+            self,
+            "Загрузка архивов завершена",
+            f"{details}\n\n"
+            f"Всего в справочниках теперь:\n"
+            f"• Клиентов: {st['orgs']:,}\n"
+            f"• Моделей картриджей: {st['models']:,}\n"
+            f"• Архивных записей: {st['archive']:,}".replace(",", " "),
+        )
+
+    def _on_archive_failed(self, err: str) -> None:
+        self.btn_load_arch.setEnabled(True)
+        self.arch_progress.setVisible(False)
+        self._update_arch_stats_label()
+        QMessageBox.critical(self, "Ошибка загрузки архивов", err)
+
+    def _run_backup_now(self) -> None:
+        active_year = self.year_edit.text().strip() or "2027"
+        try:
+            path = create_daily_backup_xlsx(self.cache_db, active_year=active_year, force=True)
+            if path:
+                QMessageBox.information(self, "Бэкап создан", f"Файл резервной копии сохранён:\n{path}")
+            else:
+                QMessageBox.information(self, "Нет данных", f"За {active_year} год пока нет записей для бэкапа.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка бэкапа", str(exc))
 
     def _refresh_email_label(self) -> None:
         self.config.set("credentials_path", self.cred_edit.text().strip(), autosave=False)

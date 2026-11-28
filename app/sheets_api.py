@@ -12,7 +12,6 @@ from app.config import AppConfig
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
-# Clean 6-column active sheet (1-to-1 with original Excel!)
 ACTIVE_HEADERS = [
     "Организация",
     "Картридж",
@@ -22,7 +21,6 @@ ACTIVE_HEADERS = [
     "Дата",
 ]
 
-# Separate human-readable Russian sheet for Info card details
 DETAILS_SHEET_NAME = "Детали"
 DETAILS_HEADERS = [
     "Лист",
@@ -113,7 +111,9 @@ def _clean_num_str(val: Any) -> str:
 
 def _is_header_row(row: List[str]) -> bool:
     joined = " ".join(c.strip().lower() for c in row[:6])
-    return ("организ" in joined or "фирм" in joined) and ("картридж" in joined or "работ" in joined)
+    return ("организ" in joined or "фирм" in joined or "клиент" in joined) and (
+        "картридж" in joined or "работ" in joined
+    )
 
 
 def _is_green_fill(bg: Dict[str, Any]) -> bool:
@@ -122,7 +122,6 @@ def _is_green_fill(bg: Dict[str, Any]) -> bool:
     r = float(bg.get("red", 0.0) or 0.0)
     g = float(bg.get("green", 0.0) or 0.0)
     b = float(bg.get("blue", 0.0) or 0.0)
-    # Matches #92D050 (0.57, 0.82, 0.31) and standard light-green billing fills
     return g >= 0.55 and (g - r) >= 0.08 and (g - b) >= 0.14
 
 
@@ -266,7 +265,6 @@ class SheetsClient:
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
-        # Read A2:J for smooth backwards compatibility with v0.1.0 test rows, though new writes only use A:F
         values = ws.get("A2:J", value_render_option="FORMATTED_VALUE") or []
         green_rows = self._read_column_a_green_rows(sh, active_year, len(values))
         details_by_row, details_by_key = self._read_details_map(sh, active_year)
@@ -295,7 +293,6 @@ class SheetsClient:
             eff_org = org_raw or last_org
             eff_date = date_raw or last_date
 
-            # Check separate readable `Детали` sheet first
             det_entry = details_by_row.get(idx) or details_by_key.get((num, cart.lower(), eff_date))
             if det_entry:
                 wear = det_entry["wear"]
@@ -303,7 +300,6 @@ class SheetsClient:
                 details_json = det_entry["details_json"]
                 is_inkjet = det_entry["is_inkjet"]
             else:
-                # Fallback for legacy v0.1.0 columns G-J if present on old test sheet
                 wear = parse_wear_value(padded[6])
                 comment = padded[7].strip()
                 details_json = padded[9].strip()
@@ -350,18 +346,25 @@ class SheetsClient:
         active_year: str = "2027",
         force: bool = False,
         progress_cb: Optional[Callable[[str], None]] = None,
-    ) -> int:
+    ) -> Tuple[int, List[str]]:
+        """
+        Loads all archive sheets from a spreadsheet into cache_db.
+        Returns (total_rows_loaded, per_sheet_summary_lines).
+        """
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         total_loaded = 0
-        chunk_size = 20000
+        summary_lines: List[str] = []
+        chunk_size = 15000
 
         for ws in sh.worksheets():
             title = ws.title.strip()
             if title == active_year or title in SERVICE_SHEETS:
                 continue
             if not force and cache_db.is_archive_synced(table_cfg["spreadsheet_id"], title):
+                msg = f"{table_cfg['name']} / {title}: уже в кэше (пропуск)"
+                summary_lines.append(msg)
                 if progress_cb:
-                    progress_cb(f"{table_cfg['name']} / {title}: уже в кэше, пропуск")
+                    progress_cb(msg)
                 continue
 
             max_rows = max(ws.row_count, 1)
@@ -369,21 +372,29 @@ class SheetsClient:
             last_org = ""
             last_date = ""
             start_row = 1
+            empty_chunks_in_a_row = 0
 
             while start_row <= max_rows:
                 end_row = min(start_row + chunk_size - 1, max_rows)
                 if progress_cb:
                     progress_cb(
-                        f"Загрузка архива «{table_cfg['name']}» → лист {title} (строки {start_row}–{end_row})..."
+                        f"Загрузка архива «{table_cfg['name']}» → лист «{title}» (строки {start_row:,}–{end_row:,})...".replace(
+                            ",", " "
+                        )
                     )
                 chunk = ws.get(f"A{start_row}:F{end_row}", value_render_option="FORMATTED_VALUE") or []
                 if not chunk:
-                    break
+                    empty_chunks_in_a_row += 1
+                    if empty_chunks_in_a_row >= 2:
+                        break
+                    start_row = end_row + 1
+                    continue
 
+                empty_chunks_in_a_row = 0
                 for offset, row in enumerate(chunk):
                     row_num = start_row + offset
                     padded = list(row) + [""] * max(0, 6 - len(row))
-                    if row_num == 1 and _is_header_row(padded):
+                    if row_num <= 2 and _is_header_row(padded):
                         continue
 
                     org_raw = padded[0].strip()
@@ -430,8 +441,12 @@ class SheetsClient:
                 records=all_records,
             )
             total_loaded += loaded
+            line = f"{table_cfg['name']} / {title}: загружено {loaded:,} строк".replace(",", " ")
+            summary_lines.append(line)
+            if progress_cb:
+                progress_cb(line)
 
-        return total_loaded
+        return total_loaded, summary_lines
 
     # ---- Shared settings & Atomic Number Pool (Variant A) ----
     def _ensure_settings_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
@@ -475,7 +490,6 @@ class SheetsClient:
     def reserve_number_block(
         self, main_table: Dict[str, Any], master: str = "", block_size: int = 15
     ) -> Tuple[int, int]:
-        """Atomically reserves a unique block of `block_size` numbers via append_row on `Счётчик`."""
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         ws_set = self._ensure_settings_sheet(sh)
         smap = self._read_settings_map(ws_set)
@@ -508,7 +522,6 @@ class SheetsClient:
         block_start = base + block_index * block_size
         block_end = block_start + block_size - 1
 
-        # Write human-readable start..end columns D:E of the reserved row
         try:
             ws_cnt.update(
                 range_name=f"D{row_idx}:E{row_idx}",
@@ -522,7 +535,6 @@ class SheetsClient:
         return block_start, block_end
 
     def set_next_counter_value(self, main_table: Dict[str, Any], desired_next: int, block_size: int = 15) -> None:
-        """Adjusts counter_base so the very next reserved block starts exactly at `desired_next`."""
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         ws_cnt = self._ensure_counter_sheet(sh)
         existing_rows = ws_cnt.get("A2:A", value_render_option="FORMATTED_VALUE") or []
@@ -599,7 +611,6 @@ class SheetsClient:
         rec_org = str(record.get("org", "")).strip()
         rec_date = str(record.get("date_str", "")).strip()
 
-        # Excel style: write date only on first row of a new day; write org only on first row of a same-day batch
         same_day = bool(last_date and rec_date and last_date == rec_date)
         same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
 
@@ -648,7 +659,6 @@ class SheetsClient:
         parts_ru = ", ".join(details.get("parts") or [])
         type_ru = "Струйный" if (details.get("type") == "inkjet" or record.get("is_inkjet")) else "Лазерный"
 
-        # Only write to `Детали` if there is meaningful metadata (or inkjet type)
         if not (mat_ru or parts_ru or wear or comment or type_ru == "Струйный"):
             return
 
@@ -666,7 +676,6 @@ class SheetsClient:
             comment,
         ]
 
-        # Check if a row for (sheet_name, row_num) already exists to update in place
         if row_num > 0:
             existing = ws_det.get("A2:B", value_render_option="FORMATTED_VALUE") or []
             for idx, r in enumerate(existing, start=2):
@@ -692,7 +701,6 @@ class SheetsClient:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
 
-        # Preserve empty org/date if row originally continued a batch/day, unless org/date changed
         row_values = [
             record.get("org", ""),
             record.get("cartridge", ""),
@@ -703,6 +711,41 @@ class SheetsClient:
         ]
         ws.update(range_name=f"A{row_num}:F{row_num}", values=[row_values], value_input_option="USER_ENTERED")
         self._upsert_details_row(sh, sheet_name, row_num, record)
+
+    def delete_work_record(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_num: int,
+    ) -> None:
+        if row_num < 2:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+        ws.delete_rows(row_num)
+
+        # Keep `Детали` row references consistent after row deletion
+        try:
+            ws_det = sh.worksheet(DETAILS_SHEET_NAME)
+            vals = ws_det.get("A2:B", value_render_option="FORMATTED_VALUE") or []
+            del_det_rows = []
+            updates = []
+            for idx, r in enumerate(vals, start=2):
+                if len(r) >= 2 and r[0].strip() == sheet_name:
+                    try:
+                        r_target = int(r[1].strip())
+                    except ValueError:
+                        continue
+                    if r_target == row_num:
+                        del_det_rows.append(idx)
+                    elif r_target > row_num:
+                        updates.append({"range": f"B{idx}", "values": [[str(r_target - 1)]]})
+            if updates:
+                ws_det.batch_update(updates, value_input_option="USER_ENTERED")
+            for det_idx in reversed(del_det_rows):
+                ws_det.delete_rows(det_idx)
+        except Exception:
+            pass
 
     def set_rows_billed(
         self,
@@ -719,7 +762,7 @@ class SheetsClient:
         sheet_id = ws.id
 
         if billed:
-            color = {"red": 146 / 255.0, "green": 208 / 255.0, "blue": 80 / 255.0}  # #92D050
+            color = {"red": 146 / 255.0, "green": 208 / 255.0, "blue": 80 / 255.0}
         else:
             color = {"red": 1.0, "green": 1.0, "blue": 1.0}
 
@@ -743,16 +786,13 @@ class SheetsClient:
         sh.batch_update({"requests": requests_body})
 
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
-        """
-        Attempts to push all queued offline operations to Google Sheets.
-        Returns (flushed_count, remaining_count, error_message).
-        """
         ops = cache_db.get_pending_ops()
         if not ops:
             return 0, 0, ""
 
         tables_by_id = {t["spreadsheet_id"]: t for t in self.config.get_tables()}
         flushed = 0
+        deleted_sheets = set()
 
         for op in ops:
             tbl = tables_by_id.get(op["file_id"])
@@ -777,6 +817,11 @@ class SheetsClient:
                         self.update_work_record(tbl, sheet_name, target_row, payload)
                         if local_id > 0:
                             cache_db.mark_record_synced(local_id, target_row)
+                elif op_type == "delete_record":
+                    target_row = int(payload.get("row_num") or 0)
+                    if target_row >= 2:
+                        self.delete_work_record(tbl, sheet_name, target_row)
+                        deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "set_billed":
                     billed = bool(payload.get("billed", True))
                     rec_ids = payload.get("record_ids") or []
@@ -793,5 +838,14 @@ class SheetsClient:
             except Exception as exc:
                 remaining = cache_db.count_pending_ops()
                 return flushed, remaining, str(exc)
+
+        # Re-sync any sheet where a row was deleted so local row_num indices stay 100% aligned
+        for sid, sname in deleted_sheets:
+            tbl = tables_by_id.get(sid)
+            if tbl:
+                try:
+                    self.sync_active_sheet(tbl, cache_db, active_year=sname)
+                except Exception:
+                    pass
 
         return flushed, 0, ""

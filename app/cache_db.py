@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -63,13 +64,15 @@ class CacheDB:
 
                 CREATE TABLE IF NOT EXISTS catalog_orgs (
                     org TEXT PRIMARY KEY,
-                    org_lower TEXT NOT NULL
+                    org_lower TEXT NOT NULL,
+                    usage_count INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS catalog_models (
                     model TEXT PRIMARY KEY,
                     model_lower TEXT NOT NULL,
-                    is_inkjet INTEGER NOT NULL DEFAULT 0
+                    is_inkjet INTEGER NOT NULL DEFAULT 0,
+                    usage_count INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS pending_ops (
@@ -84,10 +87,18 @@ class CacheDB:
                 );
                 """
             )
-            # Safe schema migration for v0.1.0 databases missing `pending` column
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
-            if "pending" not in cols:
+            # Safe schema migrations from v0.1.0 / v0.1.1
+            rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
+            if "pending" not in rec_cols:
                 conn.execute("ALTER TABLE records ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+
+            org_cols = {row["name"] for row in conn.execute("PRAGMA table_info(catalog_orgs)").fetchall()}
+            if "usage_count" not in org_cols:
+                conn.execute("ALTER TABLE catalog_orgs ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 1")
+
+            mod_cols = {row["name"] for row in conn.execute("PRAGMA table_info(catalog_models)").fetchall()}
+            if "usage_count" not in mod_cols:
+                conn.execute("ALTER TABLE catalog_models ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 1")
 
     def replace_sheet_records(
         self,
@@ -99,8 +110,9 @@ class CacheDB:
     ) -> int:
         now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         rows_to_insert = []
-        orgs_set = set()
-        models_map: Dict[str, Optional[int]] = {}  # None = unknown, 0 = laser, 1 = inkjet
+        org_counts: Counter = Counter()
+        model_counts: Counter = Counter()
+        model_inkjet: Dict[str, int] = {}
 
         for r in records:
             org = str(r.get("org", "")).strip()
@@ -139,20 +151,19 @@ class CacheDB:
                     0,
                 )
             )
-            if org and org.lower() != "фл":
-                orgs_set.add(org)
+            if org and org.lower() not in ("фл", "физ. лицо", "физ. лицо (фл)"):
+                org_counts[org] += 1
             if cart:
+                model_counts[cart] += 1
                 if r.get("is_inkjet") is True:
-                    models_map[cart] = 1
+                    model_inkjet[cart] = 1
                 elif num:
-                    # History has a cartridge number -> definitely laser
-                    if models_map.get(cart) != 1:
-                        models_map[cart] = 0
-                elif cart not in models_map:
-                    models_map[cart] = 0
+                    if model_inkjet.get(cart) != 1:
+                        model_inkjet[cart] = 0
+                elif cart not in model_inkjet:
+                    model_inkjet[cart] = 0
 
         with self._connect() as conn:
-            # Keep any unsynced local pending rows untouched!
             conn.execute(
                 "DELETE FROM records WHERE file_id = ? AND sheet_name = ? AND pending = 0",
                 (file_id, sheet_name),
@@ -182,18 +193,25 @@ class CacheDB:
                 (file_id, sheet_name, 1 if is_archive else 0, len(rows_to_insert), now_str),
             )
 
-            if orgs_set:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower) VALUES (?, ?)",
-                    [(o, o.lower()) for o in orgs_set],
-                )
-            if models_map:
+            if org_counts:
                 conn.executemany(
                     """
-                    INSERT OR IGNORE INTO catalog_models (model, model_lower, is_inkjet)
+                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
                     VALUES (?, ?, ?)
+                    ON CONFLICT(org) DO UPDATE SET
+                        usage_count = MAX(catalog_orgs.usage_count, excluded.usage_count)
                     """,
-                    [(m, m.lower(), int(ink or 0)) for m, ink in models_map.items()],
+                    [(o, o.lower(), cnt) for o, cnt in org_counts.items()],
+                )
+            if model_counts:
+                conn.executemany(
+                    """
+                    INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(model) DO UPDATE SET
+                        usage_count = MAX(catalog_models.usage_count, excluded.usage_count)
+                    """,
+                    [(m, m.lower(), int(model_inkjet.get(m, 0)), cnt) for m, cnt in model_counts.items()],
                 )
 
         return len(rows_to_insert)
@@ -253,17 +271,23 @@ class CacheDB:
             )
             local_id = int(cur.lastrowid)
 
-            if org and org.lower() != "фл":
+            if org and org.lower() not in ("фл", "физ. лицо", "физ. лицо (фл)"):
                 conn.execute(
-                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower) VALUES (?, ?)",
+                    """
+                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + 1
+                    """,
                     (org, org.lower()),
                 )
             if cart:
                 conn.execute(
                     """
-                    INSERT INTO catalog_models (model, model_lower, is_inkjet)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(model) DO UPDATE SET is_inkjet = excluded.is_inkjet
+                    INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
+                    VALUES (?, ?, ?, 1)
+                    ON CONFLICT(model) DO UPDATE SET
+                        is_inkjet = excluded.is_inkjet,
+                        usage_count = catalog_models.usage_count + 1
                     """,
                     (cart, cart.lower(), is_inkjet),
                 )
@@ -283,6 +307,14 @@ class CacheDB:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
             return dict(row) if row else None
+
+    def delete_local_record(self, record_id: int) -> Optional[Dict[str, Any]]:
+        rec = self.get_record_by_id(record_id)
+        if not rec:
+            return None
+        with self._connect() as conn:
+            conn.execute("DELETE FROM records WHERE id = ?", (record_id,))
+        return rec
 
     def update_record_local(self, record_id: int, updates: Dict[str, Any]) -> None:
         org = str(updates.get("org", "")).strip()
@@ -324,9 +356,9 @@ class CacheDB:
                     record_id,
                 ),
             )
-            if org and org.lower() != "фл":
+            if org and org.lower() not in ("фл", "физ. лицо", "физ. лицо (фл)"):
                 conn.execute(
-                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower) VALUES (?, ?)",
+                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
                     (org, org.lower()),
                 )
 
@@ -339,19 +371,6 @@ class CacheDB:
                 f"UPDATE records SET billed = ? WHERE id IN ({placeholders})",
                 [1 if billed else 0] + list(record_ids),
             )
-
-    def get_last_sheet_record(self, file_id: str, sheet_name: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM records
-                WHERE file_id = ? AND sheet_name = ?
-                ORDER BY row_num DESC, id DESC
-                LIMIT 1
-                """,
-                (file_id, sheet_name),
-            ).fetchone()
-            return dict(row) if row else None
 
     # ---- Offline pending operations queue ----
     def enqueue_op(
@@ -382,6 +401,13 @@ class CacheDB:
             )
             return int(cur.lastrowid)
 
+    def remove_pending_ops_for_record(self, local_record_id: int) -> int:
+        if local_record_id <= 0:
+            return 0
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM pending_ops WHERE local_record_id = ?", (local_record_id,))
+            return int(cur.rowcount)
+
     def get_pending_ops(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM pending_ops ORDER BY id ASC").fetchall()
@@ -410,7 +436,8 @@ class CacheDB:
                 "SELECT row_count FROM sync_meta WHERE file_id = ? AND sheet_name = ? AND is_archive = 1",
                 (file_id, sheet_name),
             ).fetchone()
-            return row is not None
+            # Only treat as synced if it actually loaded > 0 rows
+            return row is not None and int(row["row_count"] or 0) > 0
 
     def get_distinct_sheets(self, file_id: str = "") -> List[str]:
         with self._connect() as conn:
@@ -454,6 +481,23 @@ class CacheDB:
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
+
+    def get_active_year_records_by_file(self, active_year: str) -> Dict[str, List[Dict[str, Any]]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM records
+                WHERE sheet_name = ?
+                ORDER BY file_name ASC, pending ASC, row_num ASC, id ASC
+                """,
+                (active_year,),
+            ).fetchall()
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            d = dict(r)
+            fname = d.get("file_name") or "Журнал"
+            grouped.setdefault(fname, []).append(d)
+        return grouped
 
     def search_records(
         self,
@@ -523,19 +567,20 @@ class CacheDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # ---- Catalog Management (Models & Orgs tab) ----
-    def get_all_orgs(self) -> List[str]:
+    # ---- Catalog Management (Directories / Справочники) ----
+    def get_all_orgs(self, by_frequency: bool = True) -> List[str]:
+        order = "ORDER BY usage_count DESC, org_lower ASC" if by_frequency else "ORDER BY org_lower ASC"
         with self._connect() as conn:
-            rows = conn.execute("SELECT org FROM catalog_orgs ORDER BY org_lower ASC").fetchall()
+            rows = conn.execute(f"SELECT org FROM catalog_orgs {order}").fetchall()
             return [r["org"] for r in rows]
 
     def upsert_org(self, org: str) -> None:
         val = (org or "").strip()
-        if not val or val.lower() == "фл":
+        if not val or val.lower() in ("фл", "физ. лицо", "физ. лицо (фл)"):
             return
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO catalog_orgs (org, org_lower) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
                 (val, val.lower()),
             )
 
@@ -544,25 +589,28 @@ class CacheDB:
         if not new_clean:
             return
         with self._connect() as conn:
+            row = conn.execute("SELECT usage_count FROM catalog_orgs WHERE org = ?", (old_org,)).fetchone()
+            cnt = int(row["usage_count"]) if row else 1
             conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (old_org,))
             conn.execute(
-                "INSERT OR IGNORE INTO catalog_orgs (org, org_lower) VALUES (?, ?)",
-                (new_clean, new_clean.lower()),
+                """
+                INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)
+                ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + excluded.usage_count
+                """,
+                (new_clean, new_clean.lower(), cnt),
             )
 
     def delete_org(self, org: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (org,))
 
-    def get_all_models(self) -> List[Tuple[str, int]]:
+    def get_all_models(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
+        order = "ORDER BY usage_count DESC, model_lower ASC" if by_frequency else "ORDER BY model_lower ASC"
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT model, is_inkjet FROM catalog_models ORDER BY model_lower ASC"
-            ).fetchall()
+            rows = conn.execute(f"SELECT model, is_inkjet FROM catalog_models {order}").fetchall()
             return [(r["model"], int(r["is_inkjet"])) for r in rows]
 
     def get_model_type(self, model: str) -> Optional[int]:
-        """Returns 0 (laser), 1 (inkjet), or None if brand new model not yet in catalog."""
         key = (model or "").strip().lower()
         if not key:
             return None
@@ -573,7 +621,6 @@ class CacheDB:
             ).fetchone()
             if row is not None:
                 return int(row["is_inkjet"])
-            # Check historical records if catalog wasn't populated for this spelling
             hist = conn.execute(
                 "SELECT number FROM records WHERE cartridge_lower = ? AND number != '' LIMIT 1",
                 (key,),
@@ -589,8 +636,8 @@ class CacheDB:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO catalog_models (model, model_lower, is_inkjet)
-                VALUES (?, ?, ?)
+                INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
+                VALUES (?, ?, ?, 1)
                 ON CONFLICT(model) DO UPDATE SET
                     model_lower = excluded.model_lower,
                     is_inkjet = excluded.is_inkjet
@@ -603,14 +650,18 @@ class CacheDB:
         if not new_clean:
             return
         with self._connect() as conn:
+            row = conn.execute("SELECT usage_count FROM catalog_models WHERE model = ?", (old_model,)).fetchone()
+            cnt = int(row["usage_count"]) if row else 1
             conn.execute("DELETE FROM catalog_models WHERE model = ?", (old_model,))
             conn.execute(
                 """
-                INSERT INTO catalog_models (model, model_lower, is_inkjet)
-                VALUES (?, ?, ?)
-                ON CONFLICT(model) DO UPDATE SET is_inkjet = excluded.is_inkjet
+                INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(model) DO UPDATE SET
+                    is_inkjet = excluded.is_inkjet,
+                    usage_count = catalog_models.usage_count + excluded.usage_count
                 """,
-                (new_clean, new_clean.lower(), 1 if is_inkjet else 0),
+                (new_clean, new_clean.lower(), 1 if is_inkjet else 0, cnt),
             )
 
     def delete_model(self, model: str) -> None:
@@ -623,6 +674,8 @@ class CacheDB:
             active = conn.execute("SELECT COUNT(*) FROM records WHERE is_archive = 0").fetchone()[0]
             archive = conn.execute("SELECT COUNT(*) FROM records WHERE is_archive = 1").fetchone()[0]
             pending = conn.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0]
+            orgs = conn.execute("SELECT COUNT(*) FROM catalog_orgs").fetchone()[0]
+            models = conn.execute("SELECT COUNT(*) FROM catalog_models").fetchone()[0]
             last_row = conn.execute(
                 "SELECT updated_at FROM sync_meta ORDER BY updated_at DESC LIMIT 1"
             ).fetchone()
@@ -632,5 +685,7 @@ class CacheDB:
                 "active": int(active),
                 "archive": int(archive),
                 "pending": int(pending),
+                "orgs": int(orgs),
+                "models": int(models),
                 "last_sync": last_sync,
             }

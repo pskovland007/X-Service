@@ -33,6 +33,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tables": [],
     "column_widths": {},
     "window_geometry": {},
+    "last_backup_date": "",
 }
 
 
@@ -85,7 +86,6 @@ class AppConfig:
         else:
             self.save()
 
-        # Auto-relativize credentials_path if it points inside app dir
         cur_cred = str(self.data.get("credentials_path", "credentials.json"))
         portable = make_portable_path(cur_cred)
         if portable != cur_cred:
@@ -117,7 +117,6 @@ class AppConfig:
         if p.exists():
             return p
 
-        # Fallback: auto-discover any Google Service Account JSON next to the app
         app_dir = get_app_dir()
         for candidate in sorted(app_dir.glob("*.json")):
             if candidate.name.lower() == "config.json":
@@ -158,6 +157,15 @@ class AppConfig:
                     }
                 )
         return result
+
+    def reorder_tables_by_ids(self, ordered_ids: List[str]) -> None:
+        tables = self.get_tables()
+        by_id = {t["spreadsheet_id"]: t for t in tables}
+        reordered = [by_id[sid] for sid in ordered_ids if sid in by_id]
+        for t in tables:
+            if t["spreadsheet_id"] not in set(ordered_ids):
+                reordered.append(t)
+        self.set("tables", reordered)
 
     def get_main_table(self) -> Optional[Dict[str, Any]]:
         tables = self.get_tables()

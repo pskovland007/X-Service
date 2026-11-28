@@ -1,4 +1,4 @@
 APP_NAME = "X-Сервис"
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 GITHUB_REPO = "pskovland007/X-Service"
 EXE_ASSET_NAME = "X-Service.exe"
