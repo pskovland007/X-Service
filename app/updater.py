@@ -92,7 +92,17 @@ class UpdateCheckerThread(QThread):
             return
 
 
+def _ps_escape(s: str) -> str:
+    return s.replace("'", "''")
+
+
 def apply_update_and_restart(new_exe_path: str) -> Tuple[bool, str]:
+    """
+    Launches a completely hidden detached PowerShell helper that:
+    1. Waits cleanly for the old process PID to exit (force-stopping if stuck after 6s).
+    2. Replaces X-Service.exe atomically with retries.
+    3. Clears all PyInstaller env vars and restarts X-Service.exe cleanly.
+    """
     new_path = Path(new_exe_path)
     if not new_path.exists():
         return False, "Файл обновления не найден."
@@ -104,43 +114,68 @@ def apply_update_and_restart(new_exe_path: str) -> Tuple[bool, str]:
     work_dir = current_exe.parent
     pid = os.getpid()
 
-    # Explicitly clear all PyInstaller temp-folder variables so the restarted .exe
-    # NEVER tries to load python311.dll from the deleted _MEI... folder!
-    unset_lines = "\r\n".join(f'set "{var}="' for var in PYINSTALLER_ENV_VARS)
-
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        f"{unset_lines}\r\n"
-        ":waitloop\r\n"
-        f'tasklist /FI "PID eq {pid}" 2>NUL | find /I "{pid}" >NUL\r\n'
-        'if "%ERRORLEVEL%"=="0" (\r\n'
-        "    timeout /t 1 /nobreak >NUL\r\n"
-        "    goto waitloop\r\n"
-        ")\r\n"
-        "set /a retries=0\r\n"
-        ":moveloop\r\n"
-        "timeout /t 1 /nobreak >NUL\r\n"
-        f'move /Y "{new_path}" "{current_exe}" >NUL 2>&1\r\n'
-        'if errorlevel 1 (\r\n'
-        "    set /a retries+=1\r\n"
-        "    if %retries% LSS 12 goto moveloop\r\n"
-        ")\r\n"
-        f'start "" /D "{work_dir}" "{current_exe}"\r\n'
-        'del "%~f0"\r\n'
+    clear_vars_ps = "\n".join(
+        f"Remove-Item Env:{var} -ErrorAction SilentlyContinue" for var in PYINSTALLER_ENV_VARS
     )
-    bat_path = Path(tempfile.gettempdir()) / "xservice_apply_update.bat"
-    bat_path.write_text(bat_content, encoding="utf-8")
 
-    # Strip PyInstaller env vars from child process environment as well
+    ps_script = f"""$ErrorActionPreference = 'SilentlyContinue'
+{clear_vars_ps}
+$targetPid = {pid}
+$newExe = '{_ps_escape(str(new_path))}'
+$curExe = '{_ps_escape(str(current_exe))}'
+$workDir = '{_ps_escape(str(work_dir))}'
+
+for ($i = 0; $i -lt 30; $i++) {{
+    $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    if (-not $proc) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+$proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+if ($proc) {{
+    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+}}
+
+$moved = $false
+for ($j = 0; $j -lt 20; $j++) {{
+    try {{
+        if (Test-Path -LiteralPath $newExe) {{
+            Move-Item -LiteralPath $newExe -Destination $curExe -Force -ErrorAction Stop
+            $moved = $true
+            break
+        }}
+    }} catch {{
+        Start-Sleep -Milliseconds 350
+    }}
+}}
+
+if (Test-Path -LiteralPath $curExe) {{
+    Start-Process -FilePath $curExe -WorkingDirectory $workDir
+}}
+
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"""
+
+    ps_path = Path(tempfile.gettempdir()) / "xservice_apply_update.ps1"
+    ps_path.write_text(ps_script, encoding="utf-8-sig")
+
     clean_env = {k: v for k, v in os.environ.items() if k.upper() not in PYINSTALLER_ENV_VARS}
-
     creation_flags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
     )
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps_path),
+        ],
         env=clean_env,
         cwd=str(work_dir),
         creationflags=creation_flags,

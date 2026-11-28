@@ -9,6 +9,7 @@ from google.oauth2.service_account import Credentials
 
 from app.cache_db import CacheDB
 from app.config import AppConfig
+from app.date_utils import normalize_date_str
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -36,7 +37,7 @@ DETAILS_HEADERS = [
 ]
 
 COUNTER_SHEET_NAME = "Счётчик"
-SERVICE_SHEETS = {"Настройки", "Справочники", "Прайс", DETAILS_SHEET_NAME, COUNTER_SHEET_NAME}
+SERVICE_SHEETS = {"Настройки", "Справочники", "Прайс", "Отчёты", DETAILS_SHEET_NAME, COUNTER_SHEET_NAME}
 
 WEAR_TEXT_MAP = {
     3: "Отличное",
@@ -116,15 +117,34 @@ def _is_header_row(row: List[str]) -> bool:
     )
 
 
-def _is_green_fill(bg: Dict[str, Any]) -> bool:
-    """Detects Excel/Google Sheets green highlights (#92D050, #B6D7A8, #93C47D, #D9EAD3, #CCFFCC, etc.)."""
+def _is_green_rgb(bg: Dict[str, Any]) -> bool:
+    """Detects Excel/Google green billing highlights (#92D050, #00B050, #B6D7A8, #D9EAD3, #CCFFCC, etc.)."""
     if not isinstance(bg, dict) or not bg:
         return False
     r = float(bg.get("red", 0.0) or 0.0)
     g = float(bg.get("green", 0.0) or 0.0)
     b = float(bg.get("blue", 0.0) or 0.0)
-    # Exclude pure white/gray (where r, g, b are almost equal)
-    return g >= 0.45 and (g - r) >= 0.05 and (g - b) >= 0.05
+    # Must have noticeably higher green than red & blue (excludes white/gray/yellow/blue)
+    return g >= 0.35 and (g - r) >= 0.04 and (g - b) >= 0.04
+
+
+def _cell_has_green_fill(cell_obj: Dict[str, Any]) -> bool:
+    """Checks both effectiveFormat and userEnteredFormat, both backgroundColor and backgroundColorStyle."""
+    if not isinstance(cell_obj, dict):
+        return False
+    for fmt_key in ("effectiveFormat", "userEnteredFormat"):
+        fmt = cell_obj.get(fmt_key) or {}
+        if not isinstance(fmt, dict):
+            continue
+        style = fmt.get("backgroundColorStyle") or {}
+        if isinstance(style, dict):
+            rgb = style.get("rgbColor") or {}
+            if _is_green_rgb(rgb):
+                return True
+        bg = fmt.get("backgroundColor") or {}
+        if _is_green_rgb(bg):
+            return True
+    return False
 
 
 class SheetsClient:
@@ -213,7 +233,7 @@ class SheetsClient:
                 target_row = 0
             num = _clean_num_str(padded[2])
             cart = _clean_num_str(padded[3])
-            date_str = padded[4].strip()
+            date_str = normalize_date_str(padded[4])
             type_str = padded[5].strip()
             mat_str = padded[6].strip()
             parts_str = padded[7].strip()
@@ -236,31 +256,40 @@ class SheetsClient:
     def _read_column_a_green_rows_range(
         self, sh: gspread.Spreadsheet, sheet_name: str, start_row: int, end_row: int
     ) -> set:
-        """Reads green background colors on column A for rows start_row..end_row (1-indexed)."""
+        """Reads green fills on column A in safe 3000-row sub-batches using both backgroundColor and backgroundColorStyle."""
         green_rows = set()
         if end_row < start_row:
             return green_rows
-        try:
-            safe_title = sheet_name.replace("'", "''")
-            meta = sh.fetch_sheet_metadata(
-                params={
-                    "ranges": [f"'{safe_title}'!A{start_row}:A{end_row}"],
-                    "fields": "sheets.data.rowData.values.effectiveFormat.backgroundColor",
-                }
-            )
-            sheets_data = meta.get("sheets") or []
-            if sheets_data:
-                data_blocks = sheets_data[0].get("data") or []
-                if data_blocks:
-                    row_data = data_blocks[0].get("rowData") or []
-                    for offset, r_obj in enumerate(row_data):
-                        vals = r_obj.get("values") or []
-                        if vals:
-                            bg = (vals[0].get("effectiveFormat") or {}).get("backgroundColor") or {}
-                            if _is_green_fill(bg):
-                                green_rows.add(start_row + offset)
-        except Exception:
-            pass
+        safe_title = sheet_name.replace("'", "''")
+        sub_step = 3000
+        fields = (
+            "sheets.data.rowData.values("
+            "effectiveFormat(backgroundColor,backgroundColorStyle),"
+            "userEnteredFormat(backgroundColor,backgroundColorStyle)"
+            ")"
+        )
+        cur = start_row
+        while cur <= end_row:
+            sub_end = min(cur + sub_step - 1, end_row)
+            try:
+                meta = sh.fetch_sheet_metadata(
+                    params={
+                        "ranges": [f"'{safe_title}'!A{cur}:A{sub_end}"],
+                        "fields": fields,
+                    }
+                )
+                sheets_data = meta.get("sheets") or []
+                if sheets_data:
+                    data_blocks = sheets_data[0].get("data") or []
+                    if data_blocks:
+                        row_data = data_blocks[0].get("rowData") or []
+                        for offset, r_obj in enumerate(row_data):
+                            vals = r_obj.get("values") or []
+                            if vals and _cell_has_green_fill(vals[0]):
+                                green_rows.add(cur + offset)
+            except Exception:
+                pass
+            cur = sub_end + 1
         return green_rows
 
     def _read_column_a_green_rows(self, sh: gspread.Spreadsheet, sheet_name: str, row_count: int) -> set:
@@ -291,7 +320,7 @@ class SheetsClient:
             num = _clean_num_str(padded[2])
             work = padded[3].strip()
             master = padded[4].strip()
-            date_raw = padded[5].strip()
+            date_raw = normalize_date_str(padded[5])
 
             if org_raw:
                 last_org = org_raw
@@ -359,8 +388,9 @@ class SheetsClient:
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Tuple[int, List[str]]:
         """
-        Loads all archive sheets from a spreadsheet into cache_db,
-        INCLUDING green billing background fills on column A!
+        Loads all archive sheets into cache_db:
+        - Automatically normalizes all date formats (8/23/2023, 10/4/2023 -> 23.08.2023, 04.10.2023)
+        - Reads green billing background highlights from column A (both legacy & modern RGB style fields)
         """
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         total_loaded = 0
@@ -382,6 +412,7 @@ class SheetsClient:
             all_records: List[Dict[str, Any]] = []
             last_org = ""
             last_date = ""
+            last_batch_billed = False
             start_row = 1
             empty_chunks_in_a_row = 0
 
@@ -401,7 +432,6 @@ class SheetsClient:
                     start_row = end_row + 1
                     continue
 
-                # Also fetch green billing highlights for the actual rows returned in this chunk
                 actual_end = start_row + len(chunk) - 1
                 green_rows = self._read_column_a_green_rows_range(sh, title, start_row, actual_end)
 
@@ -417,15 +447,20 @@ class SheetsClient:
                     num = _clean_num_str(padded[2])
                     work = padded[3].strip()
                     master = padded[4].strip()
-                    date_raw = padded[5].strip()
+                    date_raw = normalize_date_str(padded[5])
 
+                    row_is_green = row_num in green_rows
                     if org_raw:
                         last_org = org_raw
+                        last_batch_billed = row_is_green
                     if date_raw:
                         last_date = date_raw
 
                     if not (cart or num or work):
                         continue
+
+                    # If the client batch header row in col A was colored green, inherit green for empty continuation rows too
+                    eff_billed = row_is_green or (not org_raw and last_batch_billed)
 
                     all_records.append(
                         {
@@ -438,7 +473,7 @@ class SheetsClient:
                             "date_str": date_raw or last_date,
                             "wear": 0,
                             "comment": "",
-                            "billed": (row_num in green_rows),
+                            "billed": eff_billed,
                             "details_json": "",
                             "is_inkjet": False,
                         }
@@ -456,14 +491,16 @@ class SheetsClient:
                 records=all_records,
             )
             total_loaded += loaded
-            line = f"{table_cfg['name']} / {title}: загружено {loaded:,} строк".replace(",", " ")
+            billed_cnt = sum(1 for r in all_records if r.get("billed"))
+            line = f"{table_cfg['name']} / {title}: загружено {loaded:,} строк (счетов: {billed_cnt:,})".replace(
+                ",", " "
+            )
             summary_lines.append(line)
             if progress_cb:
                 progress_cb(line)
 
         return total_loaded, summary_lines
 
-    # ---- Shared settings & Atomic Number Pool (Variant A) ----
     def _ensure_settings_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
         try:
             ws = sh.worksheet("Настройки")
@@ -607,7 +644,6 @@ class SheetsClient:
                 else:
                     ws.append_row([key, payload], value_input_option="USER_ENTERED")
 
-    # ---- Clean 6-column Write + Separate Readable `Детали` Sheet ----
     def _find_last_effective_org_and_date(self, ws: gspread.Worksheet) -> Tuple[str, str]:
         values = ws.get("A2:F", value_render_option="FORMATTED_VALUE") or []
         last_org = ""
@@ -617,7 +653,7 @@ class SheetsClient:
             if padded[0].strip():
                 last_org = padded[0].strip()
             if padded[5].strip():
-                last_date = padded[5].strip()
+                last_date = normalize_date_str(padded[5])
         return last_org, last_date
 
     def append_work_record(
@@ -631,7 +667,7 @@ class SheetsClient:
 
         last_org, last_date = self._find_last_effective_org_and_date(ws)
         rec_org = str(record.get("org", "")).strip()
-        rec_date = str(record.get("date_str", "")).strip()
+        rec_date = normalize_date_str(str(record.get("date_str", "")))
 
         same_day = bool(last_date and rec_date and last_date == rec_date)
         same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
@@ -690,7 +726,7 @@ class SheetsClient:
             str(row_num) if row_num > 0 else "",
             str(record.get("number", "")),
             str(record.get("cartridge", "")),
-            str(record.get("date_str", "")),
+            normalize_date_str(str(record.get("date_str", ""))),
             type_ru,
             mat_ru,
             parts_ru,
@@ -723,7 +759,6 @@ class SheetsClient:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
 
-        # Preserve batch blank org/date if row_num continues same client/day above
         prev_org, prev_date = "", ""
         if row_num > 2:
             above = ws.get(f"A2:F{row_num - 1}", value_render_option="FORMATTED_VALUE") or []
@@ -732,10 +767,10 @@ class SheetsClient:
                 if pad[0].strip():
                     prev_org = pad[0].strip()
                 if pad[5].strip():
-                    prev_date = pad[5].strip()
+                    prev_date = normalize_date_str(pad[5])
 
         rec_org = str(record.get("org", "")).strip()
-        rec_date = str(record.get("date_str", "")).strip()
+        rec_date = normalize_date_str(str(record.get("date_str", "")))
         same_day = bool(prev_date and rec_date and prev_date == rec_date)
         same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
 

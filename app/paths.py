@@ -28,6 +28,10 @@ def get_icon_ico() -> Path:
     return get_resource_dir() / "assets" / "icon.ico"
 
 
+def get_arrow_down_png() -> Path:
+    return get_resource_dir() / "assets" / "arrow_down.png"
+
+
 def get_config_path() -> Path:
     return get_app_dir() / "config.json"
 

@@ -1,7 +1,8 @@
+import os
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QIcon
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -24,36 +25,105 @@ from PySide6.QtWidgets import (
 from app.backup import DailyBackupThread
 from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
-from app.employee_tab import EmployeeTab
+from app.date_utils import date_sort_key, normalize_date_str
+from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
 from app.paths import get_icon_png
 from app.print_dialog import PrintPreviewDialog
 from app.settings_dialog import SettingsDialog
 from app.sheets_api import SheetsClient
+from app.table_prefs import DENSITY_ROW_HEIGHT
+from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
 from app.updater import UpdateCheckerThread, apply_update_and_restart
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
     FL_DISPLAY,
-    CartridgeAlertDelegate,
-    WearStarsDelegate,
+    ROLE_CLIENT_GROUP_PARITY,
+    ROLE_COMMENT,
+    ROLE_IS_BILLED,
+    ROLE_IS_END_CLIENT,
+    ROLE_IS_NEW_CLIENT,
+    ROLE_IS_NEW_DAY,
+    ROLE_PENDING,
+    ROLE_WEAR,
+    StyledTableDelegate,
+    TableGearOverlay,
     make_alert_icon,
     make_color_dot_icon,
     setup_persistent_header,
 )
 
+SEARCH_PALETTE = {
+    "bg": "#F0F4F2",
+    "card": "#F5FAF7",
+    "border": "#C5D8CD",
+    "header": "#145A32",
+    "selection": "#D4EFDF",
+    "selection_text": "#145A32",
+    "dot": "#2ECC71",
+}
+
 
 class GlobalSearchModel(QAbstractTableModel):
     HEADERS = ["Файл", "Лист", "Клиент", "Картридж", "№", "Вып. работа", "Мастер", "Дата", "Износ"]
 
-    def __init__(self, parent=None):
+    def __init__(self, prefs: Dict[str, Any], parent=None):
         super().__init__(parent)
         self._rows: List[Dict[str, Any]] = []
+        self._meta: List[Dict[str, Any]] = []
+        self._prefs: Dict[str, Any] = prefs
+
+    def set_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._prefs = prefs
+        if self._rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, len(self.HEADERS) - 1))
 
     def set_rows(self, rows: List[Dict[str, Any]]) -> None:
         self.beginResetModel()
         self._rows = rows
+        self._recompute_group_meta()
         self.endResetModel()
+
+    def _recompute_group_meta(self) -> None:
+        meta: List[Dict[str, Any]] = []
+        parity = 0
+        prev_scope = ""
+        prev_day = ""
+        prev_client = ""
+
+        for i, rec in enumerate(self._rows):
+            scope = f"{rec.get('file_id')}|{rec.get('sheet_name')}"
+            d_key = date_sort_key(str(rec.get("date_str") or ""))
+            c_key = _norm_org_key(str(rec.get("org") or ""))
+            is_new_day = (i > 0) and (scope != prev_scope or (bool(d_key and prev_day and d_key != prev_day)))
+            is_new_client = (i == 0) or is_new_day or (c_key != prev_client)
+            if i > 0 and is_new_client:
+                parity = 1 - parity
+            if is_new_day:
+                parity = 0
+
+            meta.append(
+                {
+                    "is_new_day": is_new_day,
+                    "is_new_client": is_new_client,
+                    "is_end_client": False,
+                    "parity": parity,
+                }
+            )
+            prev_scope = scope
+            prev_day = d_key
+            prev_client = c_key
+
+        for i in range(len(meta)):
+            if i == len(meta) - 1 or meta[i + 1]["is_new_client"]:
+                meta[i]["is_end_client"] = True
+        self._meta = meta
+
+    def is_new_day_row(self, row: int) -> bool:
+        if 0 <= row < len(self._meta):
+            return bool(self._meta[row]["is_new_day"])
+        return False
 
     def all_rows(self) -> List[Dict[str, Any]]:
         return list(self._rows)
@@ -77,41 +147,69 @@ class GlobalSearchModel(QAbstractTableModel):
     def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
-        rec = self._rows[index.row()]
+        row_idx = index.row()
+        rec = self._rows[row_idx]
+        m = self._meta[row_idx] if row_idx < len(self._meta) else {}
         col = index.column()
 
         if role == Qt.ItemDataRole.DisplayRole:
-            org = str(rec.get("org") or "")
-            org_disp = FL_DISPLAY if is_individual_client(org) else org
-            mapping = (
-                rec.get("file_name", ""),
-                rec.get("sheet_name", ""),
-                org_disp,
-                rec.get("cartridge", ""),
-                rec.get("number", ""),
-                rec.get("work", ""),
-                rec.get("master", ""),
-                rec.get("date_str", ""),
-                "",
+            if col == 0:
+                return rec.get("file_name", "")
+            if col == 1:
+                return rec.get("sheet_name", "")
+            if col == 2:
+                org = str(rec.get("org") or "")
+                disp = FL_DISPLAY if is_individual_client(org) else org
+                if not m.get("is_new_client", True):
+                    return ""
+                return disp
+            if col == 3:
+                return rec.get("cartridge", "")
+            if col == 4:
+                return rec.get("number", "")
+            if col == 5:
+                return rec.get("work", "")
+            if col == 6:
+                return rec.get("master", "")
+            if col == 7:
+                cur_d = normalize_date_str(str(rec.get("date_str") or ""))
+                if row_idx > 0 and not m.get("is_new_day", False):
+                    return ""
+                return cur_d
+            return ""
+
+        if role == Qt.ItemDataRole.FontRole:
+            scale = max(0.85, min(1.4, float(self._prefs.get("scale_pct", 100)) / 100.0))
+            pt = max(8.0, round(10.0 * scale, 1))
+            family = (
+                "Consolas"
+                if (col == 4 and self._prefs.get("mono_number", False))
+                else str(self._prefs.get("font_family", "Segoe UI"))
             )
-            return mapping[col]
+            f = QFont(family)
+            f.setPointSizeF(pt)
+            return f
 
-        if col == 3 and role == CartridgeAlertDelegate.COMMENT_ROLE:
+        if role == ROLE_IS_NEW_DAY:
+            return bool(m.get("is_new_day", False))
+        if role == ROLE_IS_NEW_CLIENT:
+            return bool(m.get("is_new_client", True))
+        if role == ROLE_IS_END_CLIENT:
+            return bool(m.get("is_end_client", True))
+        if role == ROLE_CLIENT_GROUP_PARITY:
+            return int(m.get("parity", 0))
+        if role == ROLE_IS_BILLED:
+            return bool(rec.get("billed"))
+        if role == ROLE_COMMENT:
             return str(rec.get("comment") or "").strip()
+        if role == ROLE_WEAR:
+            return int(rec.get("wear") or 0)
+        if role == ROLE_PENDING:
+            return bool(rec.get("pending"))
 
-        if col == 8:
-            if role == WearStarsDelegate.WEAR_ROLE:
-                return int(rec.get("wear") or 0)
-            if role == WearStarsDelegate.PENDING_ROLE:
-                return bool(rec.get("pending"))
+        if role == Qt.ItemDataRole.ForegroundRole and rec.get("pending") and col != 2:
+            return QBrush(QColor("#7D6608"))
 
-        if role == Qt.ItemDataRole.BackgroundRole and col == 2 and rec.get("billed"):
-            return QBrush(QColor("#92D050"))
-
-        if role == Qt.ItemDataRole.TextAlignmentRole and col in (0, 1, 4, 6, 7):
-            return int(Qt.AlignmentFlag.AlignCenter)
-
-        # Tooltip shows ONLY the client comment text, nothing else!
         if role == Qt.ItemDataRole.ToolTipRole:
             comment = str(rec.get("comment") or "").strip()
             return comment if comment else None
@@ -233,6 +331,7 @@ class MainWindow(QMainWindow):
         self._is_online: bool = True
         self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
+        self._search_prefs: Dict[str, Any] = config.get_table_prefs("search", is_search=True)
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self._restore_window_geometry()
@@ -246,6 +345,7 @@ class MainWindow(QMainWindow):
         self._search_debounce.timeout.connect(self._run_search)
 
         self._build_ui()
+        self._apply_search_prefs(self._search_prefs)
         self._rebuild_tabs()
         self._refresh_filter_combos()
         self._run_search()
@@ -324,7 +424,7 @@ class MainWindow(QMainWindow):
         hdr_lay.addSpacing(10)
         hdr_lay.addWidget(QLabel("Мастер:"))
         self.master_combo = QComboBox()
-        self.master_combo.setMinimumWidth(105)
+        self.master_combo.setMinimumWidth(110)
         self._populate_masters()
         self.master_combo.currentTextChanged.connect(self._on_master_changed)
         btn_add_master = QPushButton("+")
@@ -381,21 +481,20 @@ class MainWindow(QMainWindow):
             "Сквозной поиск по всем файлам и годам: № картриджа, клиент, модель, работа или дата..."
         )
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumHeight(32)
+        self.search_edit.setMinimumHeight(30)
         self.search_edit.textChanged.connect(lambda _: self._search_debounce.start())
 
         self.file_filter_combo = QComboBox()
-        self.file_filter_combo.setMinimumWidth(115)
+        self.file_filter_combo.setMinimumWidth(120)
         self.file_filter_combo.currentIndexChanged.connect(self._run_search)
 
         self.sheet_filter_combo = QComboBox()
-        self.sheet_filter_combo.setMinimumWidth(90)
+        self.sheet_filter_combo.setMinimumWidth(96)
         self.sheet_filter_combo.currentIndexChanged.connect(self._run_search)
 
         self.chk_only_unbilled = QCheckBox("Без счёта")
         self.chk_only_unbilled.toggled.connect(self._run_search)
 
-        # Orange '!' bubble icon checkbox (matching EmployeeTab!)
         self.chk_only_comments = QCheckBox("")
         self.chk_only_comments.setIcon(make_alert_icon(17))
         self.chk_only_comments.setIconSize(QSize(18, 18))
@@ -419,16 +518,24 @@ class MainWindow(QMainWindow):
         search_row.addWidget(btn_print)
         lay.addLayout(search_row)
 
-        self.search_model = GlobalSearchModel(self)
+        self.search_model = GlobalSearchModel(self._search_prefs, self)
         self.search_table = QTableView()
         self.search_table.setModel(self.search_model)
         self.search_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.search_table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
-        self.search_table.setAlternatingRowColors(True)
-        self.search_table.verticalHeader().setDefaultSectionSize(28)
+        self.search_table.setShowGrid(False)
+        self.search_table.setAlternatingRowColors(False)
         self.search_table.verticalHeader().setVisible(False)
-        self.search_table.setItemDelegateForColumn(3, CartridgeAlertDelegate(self.search_table))
-        self.search_table.setItemDelegateForColumn(8, WearStarsDelegate(self.search_table))
+
+        self.search_delegate = StyledTableDelegate(
+            client_col=2,
+            cart_col=3,
+            wear_col=8,
+            palette_cfg=SEARCH_PALETTE,
+            prefs=self._search_prefs,
+            parent=self.search_table,
+        )
+        self.search_table.setItemDelegate(self.search_delegate)
         self.search_table.clicked.connect(self._on_search_cell_clicked)
         self.search_table.doubleClicked.connect(self._on_search_double_click)
 
@@ -436,11 +543,55 @@ class MainWindow(QMainWindow):
             self.search_table.horizontalHeader(),
             self.config,
             table_key="global_search_table_v2",
-            default_widths=[90, 70, 250, 180, 80, 250, 90, 95, 96],
+            default_widths=[90, 70, 250, 180, 80, 250, 90, 95, 100],
         )
+
+        self.search_gear = TableGearOverlay(self.search_table, header_hex="#145A32")
+        self.search_gear.clicked.connect(self._open_search_table_settings)
 
         lay.addWidget(self.search_table, 1)
         return page
+
+    def _open_search_table_settings(self) -> None:
+        dlg = TableSettingsDialog(
+            headers=GlobalSearchModel.HEADERS,
+            current_prefs=self._search_prefs,
+            is_search=True,
+            parent=self,
+        )
+        dlg.prefs_applied.connect(self._on_search_prefs_chosen)
+        dlg.exec()
+
+    def _on_search_prefs_chosen(self, prefs: Dict[str, Any]) -> None:
+        self.config.set_table_prefs("search", prefs)
+        self._apply_search_prefs(prefs)
+
+    def _apply_search_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._search_prefs = dict(prefs)
+        self.search_model.set_prefs(self._search_prefs)
+        self.search_delegate.set_prefs(self._search_prefs)
+        self.search_table.setWordWrap(bool(prefs.get("word_wrap", False)))
+
+        hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+        for c in range(len(GlobalSearchModel.HEADERS)):
+            self.search_table.setColumnHidden(c, c in hidden)
+
+        self._apply_search_row_heights()
+        self.search_table.viewport().update()
+        self.search_gear.reposition()
+
+    def _apply_search_row_heights(self) -> None:
+        base = DENSITY_ROW_HEIGHT.get(str(self._search_prefs.get("density", "normal")), 29)
+        scale = max(0.85, min(1.4, float(self._search_prefs.get("scale_pct", 100)) / 100.0))
+        row_h = max(22, int(round(base * scale)))
+        if self._search_prefs.get("word_wrap", False):
+            row_h = max(row_h, int(round(row_h * 1.25)))
+
+        self.search_table.verticalHeader().setDefaultSectionSize(row_h)
+        gap_px = StyledTableDelegate.DAY_GAP_PX if self._search_prefs.get("day_gap", True) else 0
+        for r in range(self.search_model.rowCount()):
+            extra = gap_px if (gap_px and self.search_model.is_new_day_row(r)) else 0
+            self.search_table.setRowHeight(r, row_h + extra)
 
     def _populate_masters(self) -> None:
         cur = str(self.config.get("current_master", "Костя"))
@@ -491,6 +642,7 @@ class MainWindow(QMainWindow):
             emp_tab.request_reserve_numbers.connect(self._reserve_numbers_async)
             emp_tab.request_push_lists.connect(self._push_lists_async)
             emp_tab.request_global_history.connect(self._jump_to_global_history)
+            emp_tab.table_prefs_changed.connect(self._sync_employee_table_prefs)
             emp_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             emp_tab.data_changed.connect(self._on_any_data_changed)
             self.employee_tabs[tbl["spreadsheet_id"]] = emp_tab
@@ -507,6 +659,12 @@ class MainWindow(QMainWindow):
                     break
         if not restored and len(tables) > 0:
             self.tabs.setCurrentIndex(1)
+
+    def _sync_employee_table_prefs(self, prefs: Dict[str, Any]) -> None:
+        sender = self.sender()
+        for tab in self.employee_tabs.values():
+            if tab is not sender:
+                tab.apply_table_prefs(prefs)
 
     def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
         if self._handling_tab_move:
@@ -566,9 +724,13 @@ class MainWindow(QMainWindow):
             limit=1500,
         )
         self.search_model.set_rows(rows)
+        self._apply_search_row_heights()
+        if rows:
+            QTimer.singleShot(25, self.search_table.scrollToBottom)
+
         if total > len(rows):
             self.statusBar().showMessage(
-                f"Показано {len(rows)} из {total:,} найденных записей".replace(",", " ")
+                f"Показано последних {len(rows)} из {total:,} найденных записей".replace(",", " ")
             )
         else:
             self.statusBar().showMessage(f"Найдено записей: {total:,}".replace(",", " "))
@@ -753,14 +915,11 @@ class MainWindow(QMainWindow):
             self._open_search_info_for(rec)
 
     def _open_selected_search_info(self) -> None:
-        recs = self._selected_records_search()
+        recs = self._selected_search_records()
         if not recs:
             QMessageBox.information(self, "Инфо", "Выберите строку в таблице поиска.")
             return
         self._open_search_info_for(recs[0])
-
-    def _selected_records_search(self) -> List[Dict[str, Any]]:
-        return self._selected_search_records()
 
     def _open_search_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = not bool(rec.get("is_archive"))
@@ -840,7 +999,9 @@ class MainWindow(QMainWindow):
     def _apply_update(self) -> None:
         ok, msg = apply_update_and_restart(self._pending_update_path)
         if ok:
+            # Ensure clean, fast process termination so the hidden PS updater swaps the file instantly
             QApplication.quit()
+            QTimer.singleShot(450, lambda: os._exit(0))
         else:
             QMessageBox.information(self, "Обновление", msg)
 

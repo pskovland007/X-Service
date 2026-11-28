@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.paths import get_app_dir, get_config_path
+from app.table_prefs import merge_table_prefs
 from app.themes import default_theme_for_index
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -31,6 +32,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "active_year": "2027",
     "tables": [],
     "column_widths": {},
+    "table_prefs": {},
     "window_geometry": {},
     "last_backup_date": "",
 }
@@ -52,7 +54,6 @@ def extract_spreadsheet_id(url_or_id: str) -> str:
 
 
 def make_portable_path(raw_path: str) -> str:
-    """If the file resides inside get_app_dir(), store relative path for easy folder copy."""
     text = (raw_path or "").strip()
     if not text:
         return "credentials.json"
@@ -85,7 +86,6 @@ class AppConfig:
         else:
             self.save()
 
-        # Migrate old configs: ensure "Чип" is NOT inside repair_parts (it is now a standalone checkbox)
         rparts = list(self.data.get("repair_parts") or [])
         cleaned_rparts = [p for p in rparts if str(p).strip().lower() != "чип"]
         changed = False
@@ -257,7 +257,7 @@ class AppConfig:
         self.data["reserved_numbers"] = []
         self.save()
 
-    # ---- Persistent column widths & window geometry ----
+    # ---- Persistent column widths & table display prefs ----
     def get_column_widths(self, table_key: str) -> List[int]:
         cw = self.data.get("column_widths") or {}
         vals = cw.get(table_key) or []
@@ -267,4 +267,14 @@ class AppConfig:
         cw = dict(self.data.get("column_widths") or {})
         cw[table_key] = [max(24, int(w)) for w in widths]
         self.data["column_widths"] = cw
+        self.save()
+
+    def get_table_prefs(self, pref_key: str, is_search: bool = False) -> Dict[str, Any]:
+        all_p = self.data.get("table_prefs") or {}
+        return merge_table_prefs(all_p.get(pref_key), is_search=is_search)
+
+    def set_table_prefs(self, pref_key: str, prefs: Dict[str, Any]) -> None:
+        all_p = dict(self.data.get("table_prefs") or {})
+        all_p[pref_key] = prefs
+        self.data["table_prefs"] = all_p
         self.save()

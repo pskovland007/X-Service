@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.date_utils import normalize_date_str
 from app.paths import get_db_path
 
 FL_SYNONYMS = {"фл", "физ. лицо", "физ лицо", "физ. лицо (фл)", "физлицо"}
@@ -105,9 +106,20 @@ class CacheDB:
             if "usage_count" not in mod_cols:
                 conn.execute("ALTER TABLE catalog_models ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 1")
 
+            # Auto-normalize any legacy slash/ISO dates already stored in cache.db to dd.MM.yyyy
+            bad_dates = conn.execute(
+                "SELECT DISTINCT date_str FROM records WHERE date_str LIKE '%/%' OR date_str LIKE '%-%'"
+            ).fetchall()
+            updates = []
+            for row in bad_dates:
+                old_d = row["date_str"]
+                new_d = normalize_date_str(old_d)
+                if new_d and new_d != old_d:
+                    updates.append((new_d, old_d))
+            if updates:
+                conn.executemany("UPDATE records SET date_str = ? WHERE date_str = ?", updates)
+
     def _recalculate_catalog_counts(self, conn: sqlite3.Connection) -> None:
-        """Sums total usage frequencies across ALL loaded sheets so popular items are strictly at the top."""
-        # Update org counts across all records (case-insensitive grouping)
         conn.execute(
             """
             UPDATE catalog_orgs
@@ -117,7 +129,6 @@ class CacheDB:
             )
             """
         )
-        # Update model counts across all records (case-insensitive grouping)
         conn.execute(
             """
             UPDATE catalog_models
@@ -148,7 +159,7 @@ class CacheDB:
             num = str(r.get("number", "")).strip()
             work = str(r.get("work", "")).strip()
             master = str(r.get("master", "")).strip()
-            date_str = str(r.get("date_str", "")).strip()
+            date_str = normalize_date_str(str(r.get("date_str", "")))
             wear = int(r.get("wear") or 0)
             comment = str(r.get("comment", "")).strip()
             billed = 1 if r.get("billed") else 0
@@ -242,7 +253,7 @@ class CacheDB:
         num = str(rec.get("number", "")).strip()
         work = str(rec.get("work", "")).strip()
         master = str(rec.get("master", "")).strip()
-        date_str = str(rec.get("date_str", "")).strip()
+        date_str = normalize_date_str(str(rec.get("date_str", "")))
         wear = int(rec.get("wear") or 0)
         comment = str(rec.get("comment", "")).strip()
         billed = 1 if rec.get("billed") else 0
@@ -342,7 +353,7 @@ class CacheDB:
         num = str(updates.get("number", "")).strip()
         work = str(updates.get("work", "")).strip()
         master = str(updates.get("master", "")).strip()
-        date_str = str(updates.get("date_str", "")).strip()
+        date_str = normalize_date_str(str(updates.get("date_str", "")))
         wear = int(updates.get("wear") or 0)
         comment = str(updates.get("comment", "")).strip()
         details_json = str(updates.get("details_json", "")).strip()
@@ -392,7 +403,6 @@ class CacheDB:
                 [1 if billed else 0] + list(record_ids),
             )
 
-    # ---- Offline pending operations queue ----
     def enqueue_op(
         self,
         op_type: str,
@@ -422,7 +432,6 @@ class CacheDB:
             return int(cur.lastrowid)
 
     def update_pending_add_payload(self, local_record_id: int, new_payload: Dict[str, Any]) -> bool:
-        """If an added row is still in pending queue, update its queued payload directly."""
         if local_record_id <= 0:
             return False
         with self._connect() as conn:
@@ -544,6 +553,10 @@ class CacheDB:
         only_unbilled: bool = False,
         limit: int = 1500,
     ) -> Tuple[List[Dict[str, Any]], int]:
+        """
+        Fetches the latest `limit` matching records and returns them in
+        chronological Excel order (oldest on top, newest at the bottom!).
+        """
         q = (query or "").strip()
         q_lower = q.lower()
         clauses = []
@@ -579,13 +592,15 @@ class CacheDB:
                 f"SELECT COUNT(*) AS cnt FROM records {where_sql}", params
             ).fetchone()["cnt"]
 
+            # Fetch the newest `limit` matching rows first, then reverse into chronological order (newest at bottom!)
             sql = (
                 f"SELECT * FROM records {where_sql} "
                 f"ORDER BY {order_prefix}is_archive ASC, sheet_name DESC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
-            rows = conn.execute(sql, params + order_params + [limit]).fetchall()
-            return [dict(r) for r in rows], int(total)
+            rows = [dict(r) for r in conn.execute(sql, params + order_params + [limit]).fetchall()]
+            rows.reverse()
+            return rows, int(total)
 
     def find_history_by_number(self, number: str, limit: int = 30) -> List[Dict[str, Any]]:
         num = (number or "").strip()

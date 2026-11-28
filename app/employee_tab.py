@@ -2,7 +2,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QAbstractTableModel, QDate, QEvent, QModelIndex, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -26,19 +26,31 @@ from PySide6.QtWidgets import (
 
 from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
+from app.date_utils import date_sort_key, normalize_date_str
 from app.info_dialog import InfoDialog
 from app.print_dialog import PrintPreviewDialog
+from app.table_prefs import DENSITY_ROW_HEIGHT
+from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
 from app.widgets import (
     FL_DISPLAY,
+    ROLE_CLIENT_GROUP_PARITY,
+    ROLE_COMMENT,
+    ROLE_IS_BILLED,
+    ROLE_IS_END_CLIENT,
+    ROLE_IS_NEW_CLIENT,
+    ROLE_IS_NEW_DAY,
+    ROLE_PENDING,
+    ROLE_WEAR,
     ArrowTabNavigator,
     CalendarJumpButton,
-    CartridgeAlertDelegate,
     InlineNumberPopup,
     LiveSearchBox,
     RepairPopupButton,
     StarWearSelector,
-    WearStarsDelegate,
+    StyledTableDelegate,
+    TableGearOverlay,
+    configure_themed_date_edit,
     make_alert_icon,
     parse_flexible_date,
     setup_persistent_header,
@@ -52,26 +64,66 @@ def _norm_org_key(org: str) -> str:
     return s.lower()
 
 
-def _norm_date_key(date_str: str) -> str:
-    qd = parse_flexible_date(date_str)
-    if qd and qd.isValid():
-        return qd.toString("yyyy-MM-dd")
-    return (date_str or "").strip()
-
-
 class EmployeeTableModel(QAbstractTableModel):
     HEADERS = ["Клиент", "Картридж", "№", "Вып. работа", "Сотрудник", "Дата", "Износ"]
 
-    def __init__(self, parent=None):
+    def __init__(self, prefs: Dict[str, Any], parent=None):
         super().__init__(parent)
         self._rows: List[Dict[str, Any]] = []
+        self._meta: List[Dict[str, Any]] = []
         self._show_every_row_meta: bool = False
+        self._prefs: Dict[str, Any] = prefs
+
+    def set_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._prefs = prefs
+        if self._rows:
+            top_left = self.index(0, 0)
+            bot_right = self.index(len(self._rows) - 1, len(self.HEADERS) - 1)
+            self.dataChanged.emit(top_left, bot_right)
 
     def set_rows(self, rows: List[Dict[str, Any]], show_every_row_meta: bool = False) -> None:
         self.beginResetModel()
         self._rows = rows
         self._show_every_row_meta = show_every_row_meta
+        self._recompute_group_meta()
         self.endResetModel()
+
+    def _recompute_group_meta(self) -> None:
+        meta: List[Dict[str, Any]] = []
+        parity = 0
+        prev_day = ""
+        prev_client = ""
+
+        for i, rec in enumerate(self._rows):
+            d_key = date_sort_key(str(rec.get("date_str") or ""))
+            c_key = _norm_org_key(str(rec.get("org") or ""))
+            is_new_day = (i > 0) and bool(d_key and prev_day and d_key != prev_day)
+            is_new_client = (i == 0) or is_new_day or (c_key != prev_client)
+            if i > 0 and is_new_client:
+                parity = 1 - parity
+            if is_new_day:
+                parity = 0
+
+            meta.append(
+                {
+                    "is_new_day": is_new_day,
+                    "is_new_client": is_new_client,
+                    "is_end_client": False,
+                    "parity": parity,
+                }
+            )
+            prev_day = d_key
+            prev_client = c_key
+
+        for i in range(len(meta)):
+            if i == len(meta) - 1 or meta[i + 1]["is_new_client"]:
+                meta[i]["is_end_client"] = True
+        self._meta = meta
+
+    def is_new_day_row(self, row: int) -> bool:
+        if 0 <= row < len(self._meta):
+            return bool(self._meta[row]["is_new_day"])
+        return False
 
     def all_rows(self) -> List[Dict[str, Any]]:
         return list(self._rows)
@@ -84,12 +136,10 @@ class EmployeeTableModel(QAbstractTableModel):
     def find_first_row_for_qdate(self, target: QDate) -> int:
         if not target or not target.isValid() or not self._rows:
             return -1
-        # Exact match first
         for i, rec in enumerate(self._rows):
             qd = parse_flexible_date(str(rec.get("date_str") or ""))
             if qd and qd == target:
                 return i
-        # Closest available date if chosen day has no records
         best_idx = -1
         best_diff = 10**9
         for i, rec in enumerate(self._rows):
@@ -117,20 +167,15 @@ class EmployeeTableModel(QAbstractTableModel):
             return None
         row_idx = index.row()
         rec = self._rows[row_idx]
+        m = self._meta[row_idx] if row_idx < len(self._meta) else {}
         col = index.column()
 
         if role == Qt.ItemDataRole.DisplayRole:
             if col == 0:
                 org = str(rec.get("org") or "").strip()
                 disp = FL_DISPLAY if is_individual_client(org) else org
-                if not self._show_every_row_meta and row_idx > 0:
-                    prev = self._rows[row_idx - 1]
-                    same_client = _norm_org_key(org) == _norm_org_key(str(prev.get("org") or ""))
-                    same_day = _norm_date_key(str(rec.get("date_str") or "")) == _norm_date_key(
-                        str(prev.get("date_str") or "")
-                    )
-                    if same_client and same_day:
-                        return ""
+                if not self._show_every_row_meta and not m.get("is_new_client", True):
+                    return ""
                 return disp
             if col == 1:
                 return rec.get("cartridge", "")
@@ -141,33 +186,44 @@ class EmployeeTableModel(QAbstractTableModel):
             if col == 4:
                 return rec.get("master", "")
             if col == 5:
-                cur_d = str(rec.get("date_str") or "").strip()
-                if not self._show_every_row_meta and row_idx > 0:
-                    prev_d = str(self._rows[row_idx - 1].get("date_str") or "").strip()
-                    if cur_d and _norm_date_key(cur_d) == _norm_date_key(prev_d):
-                        return ""
+                cur_d = normalize_date_str(str(rec.get("date_str") or ""))
+                if not self._show_every_row_meta and row_idx > 0 and not m.get("is_new_day", False):
+                    return ""
                 return cur_d
             return ""
 
-        if col == 1 and role == CartridgeAlertDelegate.COMMENT_ROLE:
+        if role == Qt.ItemDataRole.FontRole:
+            scale = max(0.85, min(1.4, float(self._prefs.get("scale_pct", 100)) / 100.0))
+            pt = max(8.0, round(10.0 * scale, 1))
+            family = (
+                "Consolas"
+                if (col == 2 and self._prefs.get("mono_number", False))
+                else str(self._prefs.get("font_family", "Segoe UI"))
+            )
+            f = QFont(family)
+            f.setPointSizeF(pt)
+            return f
+
+        if role == ROLE_IS_NEW_DAY:
+            return bool(m.get("is_new_day", False))
+        if role == ROLE_IS_NEW_CLIENT:
+            return bool(m.get("is_new_client", True))
+        if role == ROLE_IS_END_CLIENT:
+            return bool(m.get("is_end_client", True))
+        if role == ROLE_CLIENT_GROUP_PARITY:
+            return int(m.get("parity", 0))
+        if role == ROLE_IS_BILLED:
+            return bool(rec.get("billed"))
+        if role == ROLE_COMMENT:
             return str(rec.get("comment") or "").strip()
-
-        if col == 6:
-            if role == WearStarsDelegate.WEAR_ROLE:
-                return int(rec.get("wear") or 0)
-            if role == WearStarsDelegate.PENDING_ROLE:
-                return bool(rec.get("pending"))
-
-        if role == Qt.ItemDataRole.BackgroundRole and col == 0 and rec.get("billed"):
-            return QBrush(QColor("#92D050"))
+        if role == ROLE_WEAR:
+            return int(rec.get("wear") or 0)
+        if role == ROLE_PENDING:
+            return bool(rec.get("pending"))
 
         if role == Qt.ItemDataRole.ForegroundRole and rec.get("pending") and col != 0:
             return QBrush(QColor("#7D6608"))
 
-        if role == Qt.ItemDataRole.TextAlignmentRole and col in (2, 4, 5):
-            return int(Qt.AlignmentFlag.AlignCenter)
-
-        # Tooltip shows ONLY the client comment text, nothing else!
         if role == Qt.ItemDataRole.ToolTipRole:
             comment = str(rec.get("comment") or "").strip()
             return comment if comment else None
@@ -176,13 +232,14 @@ class EmployeeTableModel(QAbstractTableModel):
 
 
 class EmployeeTab(QWidget):
-    """Tabbed workspace with zero-shift floating Repair menu, Calendar jump, EN/RU Ctrl+D/Z/C/V, and inline № editing."""
+    """Tabbed workspace with unified dropdown arrows, themed calendars, ⚙ table settings, and day/client grouping."""
 
     request_flush_queue = Signal()
     request_sync_table = Signal(str)
     request_reserve_numbers = Signal()
     request_push_lists = Signal()
     request_global_history = Signal(str)
+    table_prefs_changed = Signal(dict)
     status_message = Signal(str)
     data_changed = Signal()
 
@@ -202,6 +259,7 @@ class EmployeeTab(QWidget):
             table_cfg.get("theme", "mint"),
             table_cfg.get("custom_color", ""),
         )
+        self._table_prefs: Dict[str, Any] = config.get_table_prefs("employee", is_search=False)
         self._known_models: Dict[str, int] = {}
         self._current_is_inkjet: bool = False
         self._duplicate_mode: bool = False
@@ -214,10 +272,10 @@ class EmployeeTab(QWidget):
         self._setup_keyboard_navigation()
         self.reload_autocomplete()
         self.refresh_sheet_combo()
+        self.apply_table_prefs(self._table_prefs)
         self.reload_table(scroll_to_bottom=True)
         self.update_reserve_badge()
 
-        # Install global-for-tab shortcut handler (works on BOTH EN and RU keyboard layouts!)
         self.installEventFilter(self)
         self.table_view.installEventFilter(self)
 
@@ -229,14 +287,14 @@ class EmployeeTab(QWidget):
         root.setSpacing(7)
         root.setContentsMargins(10, 8, 10, 8)
 
-        # ==================== FIXED-HEIGHT 3-ROW ENTRY CARD (ZERO LAYOUT SHIFT!) ====================
+        # ==================== FIXED-HEIGHT 3-ROW ENTRY CARD ====================
         self.form_card = QFrame()
         self.form_card.setObjectName("EmployeeFormCard")
         card_lay = QVBoxLayout(self.form_card)
         card_lay.setSpacing(7)
         card_lay.setContentsMargins(12, 9, 12, 9)
 
-        # ---- ROW 1: Клиент (select-all on focus/click; pinned "Физ. лицо" at top) ----
+        # ---- ROW 1: Клиент ----
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
@@ -259,7 +317,7 @@ class EmployeeTab(QWidget):
         row1.addWidget(self.btn_new_client)
         card_lay.addLayout(row1)
 
-        # ---- ROW 2: Картридж | Номер | Заправка + Тонер | Чип | Ремонт ▾ | Полный / Новый / Списать ----
+        # ---- ROW 2: Картридж | Номер | Заправка + Тонер | Чип | Ремонт ▼ | Полный / Новый / Списать ----
         row2 = QHBoxLayout()
         row2.setSpacing(6)
 
@@ -305,7 +363,7 @@ class EmployeeTab(QWidget):
         row2.addWidget(self.row2_mode_stack, 1)
         card_lay.addLayout(row2)
 
-        # ---- ROW 3: Износ (3 colored stars only) | Комментарий | Дата | Добавить ----
+        # ---- ROW 3: Износ (pastel stars) | Комментарий | Дата | Добавить ----
         row3 = QHBoxLayout()
         row3.setSpacing(8)
 
@@ -326,9 +384,14 @@ class EmployeeTab(QWidget):
         lbl_date.setStyleSheet("font-weight: 600;")
         self.date_edit = QDateEdit(QDate.currentDate())
         self.date_edit.setDisplayFormat("dd.MM.yyyy")
-        self.date_edit.setCalendarPopup(True)
-        self.date_edit.setFixedWidth(104)
+        self.date_edit.setFixedWidth(116)
         self.date_edit.setToolTip("Системная дата (в таблице ставится 1 раз в начале дня)")
+        configure_themed_date_edit(
+            self.date_edit,
+            header_hex=self.palette_cfg["header"],
+            accent_hex=self.palette_cfg["accent"],
+            sel_hex=self.palette_cfg["selection"],
+        )
 
         self.btn_submit = QPushButton("Добавить")
         self.btn_submit.setObjectName("TabPrimaryBtn")
@@ -355,7 +418,7 @@ class EmployeeTab(QWidget):
 
         tb.addWidget(QLabel("Лист:"))
         self.sheet_combo = QComboBox()
-        self.sheet_combo.setMinimumWidth(78)
+        self.sheet_combo.setMinimumWidth(84)
         self.sheet_combo.currentTextChanged.connect(self._on_sheet_changed)
         tb.addWidget(self.sheet_combo)
 
@@ -367,8 +430,11 @@ class EmployeeTab(QWidget):
         self.readonly_badge.setVisible(False)
         tb.addWidget(self.readonly_badge)
 
-        # Real calendar popup instead of long dropdown list!
-        self.cal_jump_btn = CalendarJumpButton()
+        self.cal_jump_btn = CalendarJumpButton(
+            header_hex=self.palette_cfg["header"],
+            accent_hex=self.palette_cfg["accent"],
+            sel_hex=self.palette_cfg["selection"],
+        )
         self.cal_jump_btn.date_selected.connect(self._on_calendar_date_selected)
         tb.addWidget(self.cal_jump_btn)
 
@@ -381,7 +447,6 @@ class EmployeeTab(QWidget):
         self.chk_unbilled = QCheckBox("Без счёта")
         self.chk_unbilled.toggled.connect(lambda _: self.reload_table(scroll_to_bottom=False))
 
-        # Orange '!' bubble icon checkbox (no "С !" text!)
         self.chk_only_comments = QCheckBox("")
         self.chk_only_comments.setIcon(make_alert_icon(17))
         self.chk_only_comments.setIconSize(QSize(18, 18))
@@ -420,18 +485,26 @@ class EmployeeTab(QWidget):
         tb.addWidget(self.count_label)
         root.addLayout(tb)
 
-        # ==================== FULL SHEET TABLE (EXCEL ORDER) ====================
-        self.table_model = EmployeeTableModel(self)
+        # ==================== FULL SHEET TABLE + ⚙ HEADER GEAR ====================
+        self.table_model = EmployeeTableModel(self._table_prefs, self)
         self.table_view = QTableView()
         self.table_view.setObjectName("EmployeeTable")
         self.table_view.setModel(self.table_model)
         self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table_view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
-        self.table_view.setAlternatingRowColors(True)
-        self.table_view.verticalHeader().setDefaultSectionSize(28)
+        self.table_view.setShowGrid(False)  # Custom delegate draws clean grid + day gaps + client separators
+        self.table_view.setAlternatingRowColors(False)
         self.table_view.verticalHeader().setVisible(False)
-        self.table_view.setItemDelegateForColumn(1, CartridgeAlertDelegate(self.table_view))
-        self.table_view.setItemDelegateForColumn(6, WearStarsDelegate(self.table_view))
+
+        self.table_delegate = StyledTableDelegate(
+            client_col=0,
+            cart_col=1,
+            wear_col=6,
+            palette_cfg=self.palette_cfg,
+            prefs=self._table_prefs,
+            parent=self.table_view,
+        )
+        self.table_view.setItemDelegate(self.table_delegate)
         self.table_view.clicked.connect(self._on_cell_clicked)
         self.table_view.doubleClicked.connect(self._on_row_double_click)
 
@@ -439,8 +512,12 @@ class EmployeeTab(QWidget):
             self.table_view.horizontalHeader(),
             self.config,
             table_key="employee_table_v2",
-            default_widths=[250, 195, 85, 290, 95, 95, 96],
+            default_widths=[250, 195, 85, 290, 95, 95, 100],
         )
+
+        # White ⚙ Gear button right at the far-right end of the header bar
+        self.gear_overlay = TableGearOverlay(self.table_view, header_hex=self.palette_cfg["header"])
+        self.gear_overlay.clicked.connect(self._open_table_settings)
 
         root.addWidget(self.table_view, 1)
 
@@ -467,16 +544,14 @@ class EmployeeTab(QWidget):
         self.chk_laser_refill.setStyleSheet("font-weight: 600;")
 
         self.toner_combo = QComboBox()
-        self.toner_combo.setMinimumWidth(92)
+        self.toner_combo.setMinimumWidth(98)
         self._populate_toners()
         self.chk_laser_refill.toggled.connect(self.toner_combo.setEnabled)
 
-        # Standalone 'Чип' checkbox right after Toner (no '+' button next to Toner!)
         self.chk_laser_chip = QCheckBox("Чип")
         self.chk_laser_chip.setStyleSheet("font-weight: 600;")
 
-        # Floating Repair menu button — ZERO layout shift!
-        self.repair_btn = RepairPopupButton("Ремонт")
+        self.repair_btn = RepairPopupButton("Ремонт", accent_hex=self.palette_cfg["accent"])
         self.repair_btn.add_part_requested.connect(self._add_repair_part_inline)
         self._rebuild_repair_parts()
 
@@ -536,8 +611,7 @@ class EmployeeTab(QWidget):
         self.ink_ml_spin.setEnabled(False)
         self.chk_ink_ml.toggled.connect(self.ink_ml_spin.setEnabled)
 
-        # Floating inkjet extra works menu — also ZERO layout shift!
-        self.inkjet_works_btn = RepairPopupButton("Работы")
+        self.inkjet_works_btn = RepairPopupButton("Работы", accent_hex=self.palette_cfg["accent"])
         self.inkjet_works_btn.add_part_requested.connect(self._add_inkjet_part_inline)
         self._rebuild_inkjet_parts()
 
@@ -560,7 +634,51 @@ class EmployeeTab(QWidget):
         lay.addStretch()
         return w
 
-    # ---- Layout-independent Ctrl+D / Ctrl+P / Ctrl+Z / Ctrl+C / Ctrl+V (EN + RU!) ----
+    def _open_table_settings(self) -> None:
+        dlg = TableSettingsDialog(
+            headers=EmployeeTableModel.HEADERS,
+            current_prefs=self._table_prefs,
+            is_search=False,
+            parent=self,
+        )
+        dlg.prefs_applied.connect(self._on_table_prefs_chosen)
+        dlg.exec()
+
+    def _on_table_prefs_chosen(self, prefs: Dict[str, Any]) -> None:
+        self.config.set_table_prefs("employee", prefs)
+        self.apply_table_prefs(prefs)
+        self.table_prefs_changed.emit(prefs)
+
+    def apply_table_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._table_prefs = dict(prefs)
+        self.table_model.set_prefs(self._table_prefs)
+        self.table_delegate.set_prefs(self._table_prefs)
+        self.table_view.setWordWrap(bool(prefs.get("word_wrap", False)))
+
+        hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+        for c in range(len(EmployeeTableModel.HEADERS)):
+            self.table_view.setColumnHidden(c, c in hidden)
+
+        self._apply_row_heights()
+        self.table_view.viewport().update()
+        self.gear_overlay.reposition()
+
+    def _apply_row_heights(self) -> None:
+        base = DENSITY_ROW_HEIGHT.get(str(self._table_prefs.get("density", "normal")), 29)
+        scale = max(0.85, min(1.4, float(self._table_prefs.get("scale_pct", 100)) / 100.0))
+        row_h = max(22, int(round(base * scale)))
+        if self._table_prefs.get("word_wrap", False):
+            row_h = max(row_h, int(round(row_h * 1.25)))
+
+        vh = self.table_view.verticalHeader()
+        vh.setDefaultSectionSize(row_h)
+
+        day_gap_enabled = bool(self._table_prefs.get("day_gap", True))
+        gap_px = StyledTableDelegate.DAY_GAP_PX if day_gap_enabled else 0
+        for r in range(self.table_model.rowCount()):
+            extra = gap_px if (gap_px and self.table_model.is_new_day_row(r)) else 0
+            self.table_view.setRowHeight(r, row_h + extra)
+
     def eventFilter(self, obj, event) -> bool:
         if event.type() == QEvent.Type.KeyPress:
             mods = event.modifiers()
@@ -569,12 +687,10 @@ class EmployeeTab(QWidget):
                 key = event.key()
                 txt = (event.text() or "").lower()
 
-                # Ctrl+D (VK 0x44, Latin D, Russian В) or Ctrl+P (VK 0x50, Latin P, Russian З) -> Duplicate row
                 if vk in (0x44, 0x50) or key in (Qt.Key.Key_D, Qt.Key.Key_P) or txt in ("d", "в", "p", "з"):
                     self._duplicate_selected_row()
                     return True
 
-                # Ctrl+Z (VK 0x5A, Latin Z, Russian Я) -> Undo last table action
                 if vk == 0x5A or key == Qt.Key.Key_Z or txt in ("z", "я"):
                     focus_w = QApplication.focusWidget()
                     if isinstance(focus_w, QLineEdit) and focus_w.isUndoAvailable() and focus_w.text():
@@ -582,12 +698,10 @@ class EmployeeTab(QWidget):
                     self._undo_last_action()
                     return True
 
-                # Ctrl+C (VK 0x43) when table is focused -> Copy rows
                 if obj is self.table_view and (vk == 0x43 or key == Qt.Key.Key_C or txt in ("c", "с")):
                     self._copy_selected_rows()
                     return True
 
-                # Ctrl+V (VK 0x56) when table is focused -> Paste rows (empty №!)
                 if obj is self.table_view and (vk == 0x56 or key == Qt.Key.Key_V or txt in ("v", "м")):
                     self._paste_copied_rows()
                     return True
@@ -613,8 +727,8 @@ class EmployeeTab(QWidget):
             self.btn_submit,
         ]
         for a, b in zip(nav_order, nav_order[1:]):
-            w_a = a.line_edit if isinstance(a, LiveSearchBox) else a
-            w_b = b.line_edit if isinstance(b, LiveSearchBox) else b
+            w_a = ArrowTabNavigator._inner_target(a)
+            w_b = ArrowTabNavigator._inner_target(b)
             self.setTabOrder(w_a, w_b)
 
         self._arrow_nav = ArrowTabNavigator(nav_order, parent=self)
@@ -656,11 +770,13 @@ class EmployeeTab(QWidget):
             }}
             QTableView#EmployeeTable {{
                 background-color: #FFFFFF;
-                alternate-background-color: {p['card']};
                 border: 1px solid {p['border']};
                 border-radius: 6px;
                 selection-background-color: {p['selection']};
                 selection-color: {p['selection_text']};
+            }}
+            QTableView#EmployeeTable QHeaderView {{
+                background-color: {p['header']};
             }}
             QTableView#EmployeeTable QHeaderView::section {{
                 background-color: {p['header']};
@@ -835,7 +951,6 @@ class EmployeeTab(QWidget):
         return num
 
     def _assign_new_number(self) -> None:
-        # Silently put unique number into field — NO banner message!
         num = self._pop_unique_number()
         if num is None:
             return
@@ -867,7 +982,6 @@ class EmployeeTab(QWidget):
             if last.get("cartridge") and not self.cart_box.text().strip():
                 self.cart_box.setText(last["cartridge"])
 
-        # Report brief history summary in status bar without shifting form layout!
         last_toner = ""
         if last.get("details_json"):
             try:
@@ -1006,7 +1120,6 @@ class EmployeeTab(QWidget):
         self.request_flush_queue.emit()
 
     def _reset_after_add(self) -> None:
-        # Keep client pinned! Reset cartridge, number, chip, repair, flags, wear, comment.
         self.num_edit.clear()
         self.cart_box.clear()
         self._set_cart_type_ui(False, is_new_model=False)
@@ -1054,10 +1167,11 @@ class EmployeeTab(QWidget):
         )
         filtered_mode = bool(q or only_unb or only_c)
         self.table_model.set_rows(rows, show_every_row_meta=filtered_mode)
+        self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
         self.count_label.setText(f"Строк: {len(rows)}")
         if scroll_to_bottom and rows:
-            QTimer.singleShot(20, self.table_view.scrollToBottom)
+            QTimer.singleShot(25, self.table_view.scrollToBottom)
 
     def _selected_records(self) -> List[Dict[str, Any]]:
         sel = self.table_view.selectionModel()
@@ -1070,11 +1184,9 @@ class EmployeeTab(QWidget):
         rec = self.table_model.row_at(index.row())
         if not rec:
             return
-        # Click on Cartridge column with orange '!' -> open Info card
         if index.column() == 1 and str(rec.get("comment") or "").strip():
             self._open_info_for(rec)
             return
-        # Click on № column on active sheet -> inline popup to type number OR press '+ Новый №'!
         if index.column() == 2 and self._is_active_sheet_selected() and not bool(rec.get("is_archive")):
             self._open_inline_number_editor(index, rec)
 
@@ -1133,7 +1245,6 @@ class EmployeeTab(QWidget):
         updated["pending"] = True
         self.cache_db.update_record_local(rec_id, updated)
 
-        # If this row was still queued as an unsynced 'add_record', update its add payload directly!
         if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, updated)):
             self.cache_db.enqueue_op(
                 op_type="edit_record",
@@ -1149,7 +1260,6 @@ class EmployeeTab(QWidget):
         self.data_changed.emit()
         self.request_flush_queue.emit()
 
-    # ==================== DELETE (from Info), UNDO (Ctrl+Z), COPY/PASTE, DUPLICATE (Ctrl+D) ====================
     def _push_undo(self, entry: Dict[str, Any]) -> None:
         self._undo_stack.append(entry)
         if len(self._undo_stack) > 25:
@@ -1285,16 +1395,11 @@ class EmployeeTab(QWidget):
         self.status_message.emit(f"Скопировано строк: {len(recs)} (Ctrl+V — вставить с пустым №)")
 
     def _paste_copied_rows(self) -> None:
-        """Pastes copied row(s) with EMPTY № (click the № cell to type or click '+ Новый №') and keeps client batch."""
         if not self._is_active_sheet_selected() or not self._clipboard_records:
             return
         today = self.date_edit.date().toString("dd.MM.yyyy")
         master = str(self.config.get("current_master", "Костя")).strip()
-
-        # If client is currently active in form, continue that client if user didn't change it;
-        # otherwise use copied record's client (table automatically hides duplicate consecutive client!)
         active_client_raw = self.client_box.text().strip()
-        last_inserted_row_idx = -1
 
         for src in self._clipboard_records:
             org_val = active_client_raw or str(src.get("org") or "")
@@ -1305,7 +1410,7 @@ class EmployeeTab(QWidget):
                 "sheet_name": self.active_year,
                 "org": org_clean,
                 "cartridge": src.get("cartridge", ""),
-                "number": "",  # ALWAYS EMPTY on paste!
+                "number": "",
                 "work": src.get("work", ""),
                 "master": master,
                 "date_str": today,
@@ -1330,14 +1435,12 @@ class EmployeeTab(QWidget):
         self.data_changed.emit()
         self.request_flush_queue.emit()
 
-        # Select the newly pasted row and highlight its № cell
-        last_inserted_row_idx = self.table_model.rowCount() - 1
-        if last_inserted_row_idx >= 0:
-            self.table_view.selectRow(last_inserted_row_idx)
+        last_idx = self.table_model.rowCount() - 1
+        if last_idx >= 0:
+            self.table_view.selectRow(last_idx)
             self.status_message.emit("Строка вставлена с пустым № — кликните по ячейке «№», чтобы ввести или выдать новый")
 
     def _duplicate_selected_row(self) -> None:
-        """Ctrl+D (or Ctrl+P): copies selected row into entry form with empty № and focuses Number field!"""
         if not self._is_active_sheet_selected():
             return
         recs = self._selected_records()
