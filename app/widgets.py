@@ -1,5 +1,5 @@
 import math
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QDate, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -18,11 +18,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QCalendarWidget,
     QCheckBox,
-    QDateEdit,
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLayout,
     QLineEdit,
     QListWidget,
@@ -36,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.date_utils import parse_date_tuple
+from app.date_utils import normalize_date_str, parse_date_tuple
 
 WEAR_LABELS = {
     0: "Не указано",
@@ -117,7 +115,6 @@ def draw_wear_stars(
 
 
 def draw_comment_bubble(painter: QPainter, x: int, y: int, size: int = 18) -> None:
-    """Draws crisp orange speech bubble with white exclamation mark '!'."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
@@ -195,7 +192,6 @@ def make_color_dot_icon(hex_color: str, size: int = 12) -> QIcon:
 
 
 def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
-    """Draws a crisp vector gear icon for the table header settings button."""
     S = size * 2
     pix = QPixmap(S, S)
     pix.fill(Qt.GlobalColor.transparent)
@@ -204,7 +200,6 @@ def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
     cx = cy = S / 2.0
     col = QColor(color_hex)
 
-    # 8 gear teeth
     p.setBrush(col)
     p.setPen(Qt.PenStyle.NoPen)
     for i in range(8):
@@ -214,10 +209,7 @@ def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
         p.drawRoundedRect(QRectF(-2.6, -S * 0.44, 5.2, S * 0.88), 1.5, 1.5)
         p.restore()
 
-    # Main wheel body
     p.drawEllipse(QPointF(cx, cy), S * 0.32, S * 0.32)
-
-    # Transparent center hole
     p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
     p.drawEllipse(QPointF(cx, cy), S * 0.14, S * 0.14)
     p.end()
@@ -227,13 +219,12 @@ def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
 
 class StyledTableDelegate(QStyledItemDelegate):
     """
-    Unified custom delegate for all cells in EmployeeTable and GlobalSearchTable:
-    - Clean day gap band on first row of a new day (when prefs['day_gap'] is True)
-    - Client batch separation: 'line' (Var 1), 'blocks' (Var 2), 'rail' (Var 3), or 'none'
-    - Configurable grid lines: 'both', 'horizontal', 'none'
-    - Pastel 3-star wear icons in wear_col
-    - Orange '!' comment bubble next to cartridge name in cart_col
-    - Green billing fill (#92D050) on client_col
+    Unified custom delegate for EmployeeTable and GlobalSearchTable:
+    - Clean day gap band on first row of a new day
+    - Client batch separation: 'line', 'blocks', 'rail', 'none'
+    - Crisp outer right border on the last visible column so the table looks grounded on wide monitors
+    - Alignment-aware '!' comment bubble next to cartridge name (never overlaps text in left/center/right!)
+    - Pastel 3-star wear icons + green billing highlight (#92D050)
     """
 
     DAY_GAP_PX = 9
@@ -253,9 +244,13 @@ class StyledTableDelegate(QStyledItemDelegate):
         self.wear_col = wear_col
         self.palette_cfg = palette_cfg
         self.prefs = prefs
+        self._last_visible_col: int = wear_col
 
-    def set_prefs(self, prefs: Dict[str, Any]) -> None:
+    def set_prefs(self, prefs: Dict[str, Any], total_cols: int = 7) -> None:
         self.prefs = prefs
+        hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+        vis = [c for c in range(total_cols) if c not in hidden]
+        self._last_visible_col = vis[-1] if vis else (total_cols - 1)
 
     def _effective_day_gap(self, index) -> int:
         if not self.prefs.get("day_gap", True):
@@ -279,18 +274,19 @@ class StyledTableDelegate(QStyledItemDelegate):
 
         r = opt.rect
         content_rect = QRect(r.x(), r.y() + day_gap, r.width(), max(1, r.height() - day_gap))
+        border_col = QColor(self.palette_cfg.get("border", "#CBD5DC"))
 
         painter.save()
 
-        # 1. Paint day-gap band at top of first row of a new day
+        # 1. Day-gap band
         if day_gap > 0:
             gap_rect = QRect(r.x(), r.y(), r.width(), day_gap)
             painter.fillRect(gap_rect, QColor(self.palette_cfg.get("bg", "#EEF3F6")))
-            painter.setPen(QPen(QColor(self.palette_cfg.get("border", "#CBD5DC")), 1.0))
+            painter.setPen(QPen(border_col, 1.0))
             painter.drawLine(r.left(), r.top(), r.right(), r.top())
             painter.drawLine(r.left(), r.top() + day_gap - 1, r.right(), r.top() + day_gap - 1)
 
-        # 2. Paint cell background
+        # 2. Cell background
         if is_selected:
             bg_col = QColor(self.palette_cfg.get("selection", "#D4EFDF"))
         elif col == self.client_col and is_billed:
@@ -320,7 +316,7 @@ class StyledTableDelegate(QStyledItemDelegate):
             painter.setBrush(rail_col)
             painter.drawRoundedRect(rail_rect, 1.5, 1.5)
 
-        # 4. Grid lines + Variant 1 client separator line
+        # 4. Grid lines + Client separator + Crisp outer right/bottom sheet borders
         faint_grid = QColor("#EDF0F2")
         if grid_style == "both":
             painter.setPen(QPen(faint_grid, 1.0))
@@ -331,11 +327,21 @@ class StyledTableDelegate(QStyledItemDelegate):
             painter.drawLine(content_rect.left(), content_rect.bottom(), content_rect.right(), content_rect.bottom())
 
         if client_sep == "line" and is_new_client and day_gap == 0 and index.row() > 0:
-            sep_col = QColor(self.palette_cfg.get("border", "#C5D0D8"))
-            painter.setPen(QPen(sep_col, 1.2))
+            painter.setPen(QPen(border_col, 1.2))
             painter.drawLine(content_rect.left(), content_rect.top(), content_rect.right(), content_rect.top())
 
-        # 5. Paint cell foreground content
+        # Crisp outer right border on the rightmost visible column (grounds the sheet cleanly on wide monitors!)
+        if col == self._last_visible_col:
+            painter.setPen(QPen(border_col, 1.2))
+            painter.drawLine(r.right(), r.top(), r.right(), r.bottom())
+
+        # Crisp outer bottom border on the very last row
+        model = index.model()
+        if model is not None and index.row() == model.rowCount() - 1:
+            painter.setPen(QPen(border_col, 1.2))
+            painter.drawLine(content_rect.left(), content_rect.bottom(), content_rect.right(), content_rect.bottom())
+
+        # 5. Foreground content
         text_color = (
             QColor(self.palette_cfg.get("selection_text", "#145A32"))
             if is_selected
@@ -371,25 +377,43 @@ class StyledTableDelegate(QStyledItemDelegate):
                 px = min(content_rect.right() - 16, sx + total_w + 5)
                 py = content_rect.y() + (content_rect.height() - 13) // 2
                 draw_pending_clock(painter, px, py, size=13)
+
         elif col == self.cart_col:
             text = str(opt.text or "")
             comment = str(index.data(ROLE_COMMENT) or "").strip()
             pad_l = 8
-            pad_r = 6
+            pad_r = 8
             badge_sz = 18 if comment else 0
-            avail_w = max(16, content_rect.width() - pad_l - pad_r - (badge_sz + 6 if comment else 0))
-            fm = QFontMetrics(opt.font)
-            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, avail_w)
+            badge_gap = 6 if comment else 0
+            avail_text_w = max(16, content_rect.width() - pad_l - pad_r - badge_sz - badge_gap)
 
-            align_flag = self._alignment_flag(col)
-            txt_rect = QRect(content_rect.x() + pad_l, content_rect.y(), avail_w, content_rect.height())
-            painter.drawText(txt_rect, int(align_flag | Qt.AlignmentFlag.AlignVCenter), elided)
+            fm = QFontMetrics(opt.font)
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, avail_text_w)
+            drawn_w = min(avail_text_w, fm.horizontalAdvance(elided))
+            block_w = drawn_w + badge_gap + badge_sz
+
+            align_str = str((self.prefs.get("alignments") or {}).get(str(col), "left"))
+            if align_str == "center":
+                text_x = content_rect.x() + max(pad_l, (content_rect.width() - block_w) // 2)
+                badge_x = text_x + drawn_w + badge_gap
+            elif align_str == "right":
+                if comment:
+                    badge_x = content_rect.right() - pad_r - badge_sz
+                    text_x = max(content_rect.x() + pad_l, badge_x - badge_gap - drawn_w)
+                else:
+                    text_x = max(content_rect.x() + pad_l, content_rect.right() - pad_r - drawn_w)
+                    badge_x = 0
+            else:
+                text_x = content_rect.x() + pad_l
+                badge_x = text_x + drawn_w + badge_gap
+
+            txt_rect = QRect(text_x, content_rect.y(), drawn_w + 4, content_rect.height())
+            painter.drawText(txt_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
 
             if comment:
-                drawn_w = min(avail_w, fm.horizontalAdvance(elided))
-                bx = content_rect.x() + pad_l + drawn_w + 6
                 by = content_rect.y() + (content_rect.height() - badge_sz) // 2
-                draw_comment_bubble(painter, bx, by, size=badge_sz)
+                draw_comment_bubble(painter, badge_x, by, size=badge_sz)
+
         else:
             text = str(opt.text or "")
             pad_l = 10 if (client_sep == "rail" and col == self.client_col) else 7
@@ -419,8 +443,6 @@ class StyledTableDelegate(QStyledItemDelegate):
 
 
 class StarWearSelector(QWidget):
-    """3 calm pastel star buttons only (green / yellow / red). Re-click unchecks."""
-
     wear_changed = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -557,7 +579,6 @@ class ThemedCalendarWidget(QCalendarWidget):
         self.setFixedSize(316, 248)
         self.apply_colors(header_hex, accent_hex, sel_hex)
 
-        # Calm weekend color (soft muted red instead of neon red)
         wk_fmt = QTextCharFormat()
         wk_fmt.setForeground(QBrush(QColor("#C06C62")))
         self.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, wk_fmt)
@@ -621,21 +642,270 @@ class ThemedCalendarWidget(QCalendarWidget):
         )
 
 
-def configure_themed_date_edit(
-    date_edit: QDateEdit, header_hex: str = "#1E6F43", accent_hex: str = "#198744", sel_hex: str = "#D4EFDF"
-) -> None:
-    """Attaches a clean ThemedCalendarWidget to QDateEdit so popup is never clipped or off-theme."""
-    date_edit.setCalendarPopup(True)
-    cal = ThemedCalendarWidget(header_hex=header_hex, accent_hex=accent_hex, sel_hex=sel_hex)
-    date_edit.setCalendarWidget(cal)
+class UnifiedSelectBox(QWidget):
+    """
+    Dropdown selector styled 100% identically to LiveSearchBox ('Картридж'):
+    clean white button body + identical flat 26px ▼ right compartment + matching green-bordered popup list!
+    Replaces inconsistent native QComboBox dropdowns for Тонер, Лист, Мастер, Файл.
+    """
+
+    currentTextChanged = Signal(str)
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, min_width: int = 92, accent_hex: str = "#198744", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._items: List[Tuple[str, Any]] = []
+        self._index: int = -1
+        self._accent_hex = accent_hex
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.main_btn = QPushButton("")
+        self.main_btn.setObjectName("UnifiedSelectLeft")
+        self.main_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.main_btn.setFixedHeight(28)
+        self.main_btn.setMinimumWidth(max(46, min_width - 26))
+
+        self.arrow_btn = QPushButton("▼")
+        self.arrow_btn.setObjectName("LiveSearchBtn")
+        self.arrow_btn.setFixedSize(26, 28)
+        self.arrow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.arrow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay.addWidget(self.main_btn, 1)
+        lay.addWidget(self.arrow_btn)
+        self.setFocusProxy(self.main_btn)
+
+        self._popup = QListWidget(None)
+        self._popup.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._apply_popup_style()
+
+        self.main_btn.clicked.connect(self._toggle_popup)
+        self.arrow_btn.clicked.connect(self._toggle_popup)
+        self._popup.itemClicked.connect(self._on_item_clicked)
+
+    def _apply_popup_style(self) -> None:
+        self._popup.setStyleSheet(
+            f"""
+            QListWidget {{
+                background: #FFFFFF;
+                border: 1.5px solid {self._accent_hex};
+                border-radius: 5px;
+                padding: 2px;
+                font-size: 10pt;
+            }}
+            QListWidget::item {{
+                padding: 5px 10px;
+                border-radius: 3px;
+            }}
+            QListWidget::item:selected, QListWidget::item:hover {{
+                background: #D4EFDF;
+                color: #145A32;
+            }}
+            """
+        )
+
+    def set_accent(self, accent_hex: str) -> None:
+        self._accent_hex = accent_hex
+        self._apply_popup_style()
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._index = -1
+        self.main_btn.setText("")
+
+    def addItem(self, text: str, data: Any = None) -> None:
+        self._items.append((str(text), data if data is not None else text))
+        if self._index < 0:
+            self._index = 0
+            self.main_btn.setText(self._items[0][0])
+
+    def addItems(self, texts: List[str]) -> None:
+        for t in texts:
+            self.addItem(t, t)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemText(self, idx: int) -> str:
+        return self._items[idx][0] if 0 <= idx < len(self._items) else ""
+
+    def currentText(self) -> str:
+        return self._items[self._index][0] if 0 <= self._index < len(self._items) else ""
+
+    def currentData(self) -> Any:
+        return self._items[self._index][1] if 0 <= self._index < len(self._items) else None
+
+    def currentIndex(self) -> int:
+        return self._index
+
+    def findText(self, text: str) -> int:
+        t_low = (text or "").strip().lower()
+        for i, (lbl, _d) in enumerate(self._items):
+            if lbl.lower() == t_low:
+                return i
+        return -1
+
+    def findData(self, data: Any) -> int:
+        for i, (_lbl, d) in enumerate(self._items):
+            if d == data:
+                return i
+        return -1
+
+    def setCurrentIndex(self, idx: int) -> None:
+        if 0 <= idx < len(self._items):
+            changed = idx != self._index
+            self._index = idx
+            self.main_btn.setText(self._items[idx][0])
+            if changed and not self.signalsBlocked():
+                self.currentIndexChanged.emit(idx)
+                self.currentTextChanged.emit(self._items[idx][0])
+
+    def setCurrentText(self, text: str) -> None:
+        idx = self.findText(text)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+
+    def setEnabled(self, enabled: bool) -> None:
+        super().setEnabled(enabled)
+        self.main_btn.setEnabled(enabled)
+        self.arrow_btn.setEnabled(enabled)
+
+    def _toggle_popup(self) -> None:
+        if not self.isEnabled() or not self._items:
+            return
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        self._popup.clear()
+        for lbl, _d in self._items:
+            self._popup.addItem(QListWidgetItem(lbl))
+        if 0 <= self._index < self._popup.count():
+            self._popup.setCurrentRow(self._index)
+
+        row_h = max(27, self._popup.sizeHintForRow(0))
+        vis = min(10, len(self._items))
+        pop_h = vis * row_h + 10
+        pop_w = max(self.width(), 130)
+        pos = self.mapToGlobal(QPoint(0, self.height() + 2))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + pop_w > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - pop_w - 4))
+            if pos.y() + pop_h > avail.bottom():
+                pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - pop_h - 2))
+        self._popup.setGeometry(pos.x(), pos.y(), pop_w, pop_h)
+        self._popup.show()
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        row = self._popup.row(item)
+        self._popup.hide()
+        if row >= 0:
+            self.setCurrentIndex(row)
+
+
+class UnifiedDatePicker(QWidget):
+    """
+    Date input styled 100% identically to LiveSearchBox ('Картридж'):
+    generous date QLineEdit (fits '28.11.2026' completely!) + flat 26px ▼ button opening ThemedCalendarWidget.
+    """
+
+    dateChanged = Signal(QDate)
+
+    def __init__(
+        self,
+        initial_date: Optional[QDate] = None,
+        header_hex: str = "#1E6F43",
+        accent_hex: str = "#198744",
+        sel_hex: str = "#D4EFDF",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._date: QDate = initial_date if (initial_date and initial_date.isValid()) else QDate.currentDate()
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.line_edit = QLineEdit(self._date.toString("dd.MM.yyyy"))
+        self.line_edit.setObjectName("LiveSearchEdit")
+        self.line_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.line_edit.setFixedWidth(96)
+        self.line_edit.setFixedHeight(28)
+        self.line_edit.editingFinished.connect(self._commit_text)
+
+        self.arrow_btn = QPushButton("▼")
+        self.arrow_btn.setObjectName("LiveSearchBtn")
+        self.arrow_btn.setFixedSize(26, 28)
+        self.arrow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.arrow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay.addWidget(self.line_edit)
+        lay.addWidget(self.arrow_btn)
+        self.setFixedWidth(122)
+        self.setFocusProxy(self.line_edit)
+
+        self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
+        p_lay = QVBoxLayout(self._popup)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        self._cal = ThemedCalendarWidget(header_hex=header_hex, accent_hex=accent_hex, sel_hex=sel_hex)
+        self._cal.clicked.connect(self._on_cal_clicked)
+        p_lay.addWidget(self._cal)
+
+        self.arrow_btn.clicked.connect(self._toggle_popup)
+
+    def date(self) -> QDate:
+        self._commit_text()
+        return self._date
+
+    def setDate(self, qdate: QDate) -> None:
+        if qdate and qdate.isValid():
+            self._date = qdate
+            self.line_edit.setText(qdate.toString("dd.MM.yyyy"))
+
+    def _commit_text(self) -> None:
+        qd = parse_flexible_date(self.line_edit.text())
+        if qd and qd.isValid():
+            changed = qd != self._date
+            self._date = qd
+            self.line_edit.setText(qd.toString("dd.MM.yyyy"))
+            if changed:
+                self.dateChanged.emit(qd)
+        else:
+            self.line_edit.setText(self._date.toString("dd.MM.yyyy"))
+
+    def _toggle_popup(self) -> None:
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        self._commit_text()
+        self._cal.setSelectedDate(self._date)
+        self._cal.setCurrentPage(self._date.year(), self._date.month())
+        self._popup.adjustSize()
+        pos = self.mapToGlobal(QPoint(0, self.height() + 4))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + self._popup.width() > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - self._popup.width() - 4))
+            if pos.y() + self._popup.height() > avail.bottom():
+                pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - self._popup.height() - 4))
+        self._popup.move(pos)
+        self._popup.show()
+
+    def _on_cal_clicked(self, qdate: QDate) -> None:
+        self._popup.hide()
+        self.setDate(qdate)
+        self.dateChanged.emit(qdate)
 
 
 class RepairPopupButton(QWidget):
-    """
-    Floating popup button for Repair checkboxes styled identically to LiveSearchBox:
-    clean white button body + identical flat right-side ▼ compartment.
-    Floats OVER the table so opening/closing NEVER shifts the layout!
-    """
+    """Floating popup button for Repair checkboxes styled identically to LiveSearchBox."""
 
     add_part_requested = Signal()
     selection_changed = Signal()
@@ -699,12 +969,6 @@ class RepairPopupButton(QWidget):
 
         self.main_btn.clicked.connect(self._toggle_popup)
         self.arrow_btn.clicked.connect(self._toggle_popup)
-
-    def set_accent(self, accent_hex: str) -> None:
-        self._accent_hex = accent_hex
-        self._popup.setStyleSheet(
-            f"QFrame#FloatingPopup {{ background-color: #FFFFFF; border: 1.5px solid {accent_hex}; border-radius: 7px; }}"
-        )
 
     def set_parts(self, parts: List[str], keep_checked: bool = True) -> None:
         prev = {cb.text().lower() for cb in self._checkboxes if cb.isChecked()} if keep_checked else set()
@@ -794,7 +1058,7 @@ class RepairPopupButton(QWidget):
 
 
 class CalendarJumpButton(QWidget):
-    """Unified-style calendar button (same ▼ arrow compartment) opening a clean ThemedCalendarWidget."""
+    """Unified-style calendar button opening a clean ThemedCalendarWidget."""
 
     date_selected = Signal(QDate)
 
@@ -820,8 +1084,7 @@ class CalendarJumpButton(QWidget):
         self.setToolTip("Открыть календарь и перейти к выбранному дню")
 
         self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self._popup.setObjectName("CalPopup")
-        self._popup.setStyleSheet("QFrame#CalPopup { background: transparent; border: none; }")
+        self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
         p_lay = QVBoxLayout(self._popup)
         p_lay.setContentsMargins(0, 0, 0, 0)
 
@@ -833,9 +1096,6 @@ class CalendarJumpButton(QWidget):
         self._latest_date: Optional[QDate] = None
         self.main_btn.clicked.connect(self._toggle_popup)
         self.arrow_btn.clicked.connect(self._toggle_popup)
-
-    def apply_colors(self, header_hex: str, accent_hex: str, sel_hex: str) -> None:
-        self._cal.apply_colors(header_hex, accent_hex, sel_hex)
 
     def set_available_dates(self, date_strings: List[str]) -> None:
         default_fmt = QTextCharFormat()
@@ -890,8 +1150,6 @@ class CalendarJumpButton(QWidget):
 
 
 class InlineNumberPopup(QFrame):
-    """Tiny floating popup over a table '№' cell: type manually or press '+ Новый №'."""
-
     number_confirmed = Signal(str)
 
     def __init__(self, initial_num: str, grab_new_number_cb: Callable[[], Optional[int]], parent=None):
@@ -944,9 +1202,13 @@ class InlineNumberPopup(QFrame):
 
 
 class LiveSearchBox(QWidget):
-    """Live-search input with pinned top items, popularity-ordered filtering, and unified ▼ button."""
+    """
+    Live-search input with pinned top items, popularity-ordered filtering,
+    select-all on focus, and optional open-on-empty-click (for Клиент).
+    """
 
     textChanged = Signal(str)
+    textEdited = Signal(str)
     itemSelected = Signal(str)
 
     def __init__(
@@ -954,12 +1216,14 @@ class LiveSearchBox(QWidget):
         placeholder: str = "",
         pinned_items: Optional[List[str]] = None,
         select_all_on_focus: bool = False,
+        open_on_empty_click: bool = False,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self._pinned: List[str] = list(pinned_items or [])
         self._all_items: List[str] = []
         self._select_all_on_focus: bool = select_all_on_focus
+        self._open_on_empty_click: bool = open_on_empty_click
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -968,10 +1232,11 @@ class LiveSearchBox(QWidget):
         self.line_edit = QLineEdit()
         self.line_edit.setPlaceholderText(placeholder)
         self.line_edit.setObjectName("LiveSearchEdit")
+        self.line_edit.setFixedHeight(28)
 
         self.drop_btn = QPushButton("▼")
         self.drop_btn.setObjectName("LiveSearchBtn")
-        self.drop_btn.setFixedWidth(26)
+        self.drop_btn.setFixedSize(26, 28)
         self.drop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1037,6 +1302,7 @@ class LiveSearchBox(QWidget):
         self.line_edit.clear()
 
     def _on_user_edited(self, text: str) -> None:
+        self.textEdited.emit(text)
         self._populate_and_show(query=text, show_all=False)
 
     def _toggle_full_popup(self) -> None:
@@ -1109,7 +1375,10 @@ class LiveSearchBox(QWidget):
     def eventFilter(self, obj, event) -> bool:
         if obj is self.line_edit:
             etype = event.type()
-            if etype == QEvent.Type.FocusIn and self._select_all_on_focus:
+            if etype == QEvent.Type.MouseButtonRelease and self._open_on_empty_click:
+                if not self.line_edit.text().strip() and not self.popup.isVisible():
+                    self._populate_and_show(query="", show_all=True)
+            elif etype == QEvent.Type.FocusIn and self._select_all_on_focus:
                 if self.line_edit.text():
                     QTimer.singleShot(0, self.line_edit.selectAll)
             elif etype == QEvent.Type.KeyPress:
@@ -1157,9 +1426,9 @@ class ArrowTabNavigator(QObject):
 
     @staticmethod
     def _inner_target(w: QWidget) -> QWidget:
-        if isinstance(w, LiveSearchBox):
+        if isinstance(w, (LiveSearchBox, UnifiedDatePicker)):
             return w.line_edit
-        if isinstance(w, RepairPopupButton):
+        if isinstance(w, (RepairPopupButton, UnifiedSelectBox)):
             return w.main_btn
         return w
 
@@ -1202,15 +1471,15 @@ class ArrowTabNavigator(QObject):
                             return False
                         return self._move(idx, -1)
 
-                if isinstance(obj, QDateEdit):
-                    return False
-
                 return self._move(idx, +1 if key == Qt.Key.Key_Right else -1)
         return super().eventFilter(obj, event)
 
 
 class TableGearOverlay(QObject):
-    """Places a neat white ⚙ gear icon button right on the far-right end of a QTableView's header bar."""
+    """
+    Anchors the white ⚙ gear button cleanly right at the end of the visible table columns
+    (or clamped to the viewport right edge), finishing the dark header bar cleanly with zero overhang.
+    """
 
     clicked = Signal()
 
@@ -1218,15 +1487,19 @@ class TableGearOverlay(QObject):
         super().__init__(parent or table_view)
         self._table = table_view
         self.btn = QPushButton(table_view)
-        self.btn.setIcon(make_gear_icon("#FFFFFF", size=16))
-        self.btn.setIconSize(QSize(16, 16))
+        self.btn.setIcon(make_gear_icon("#FFFFFF", size=15))
+        self.btn.setIconSize(QSize(15, 15))
         self.btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn.setToolTip("Настройки отображения таблицы (шрифт, масштаб, выравнивание, разделители)")
+        self.btn.setToolTip("Настройки отображения таблицы (обновляются на лету)")
         self.btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.apply_color(header_hex)
         self.btn.clicked.connect(self.clicked.emit)
+
+        hdr = self._table.horizontalHeader()
         self._table.installEventFilter(self)
-        self._table.horizontalHeader().installEventFilter(self)
+        hdr.installEventFilter(self)
+        hdr.sectionResized.connect(lambda _i, _o, _n: self.reposition())
+        self._table.horizontalScrollBar().valueChanged.connect(lambda _v: self.reposition())
         QTimer.singleShot(0, self.reposition)
 
     def apply_color(self, header_hex: str) -> None:
@@ -1249,9 +1522,11 @@ class TableGearOverlay(QObject):
         hdr = self._table.horizontalHeader()
         h = max(26, hdr.height())
         w = 32
-        x = self._table.width() - w - 1
-        y = 1
-        self.btn.setGeometry(x, y, w, h)
+        cols_right = hdr.length() - hdr.offset()
+        max_x = self._table.width() - w - 1
+        x = min(cols_right, max_x) if cols_right > 40 else max_x
+        x = max(1, x)
+        self.btn.setGeometry(x, 1, w, h)
         self.btn.raise_()
 
     def eventFilter(self, obj, event) -> bool:

@@ -40,6 +40,7 @@ class CacheDB:
                     is_archive INTEGER NOT NULL DEFAULT 0,
                     org TEXT NOT NULL DEFAULT '',
                     org_lower TEXT NOT NULL DEFAULT '',
+                    org_explicit INTEGER NOT NULL DEFAULT -1,
                     cartridge TEXT NOT NULL DEFAULT '',
                     cartridge_lower TEXT NOT NULL DEFAULT '',
                     number TEXT NOT NULL DEFAULT '',
@@ -97,6 +98,9 @@ class CacheDB:
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
             if "pending" not in rec_cols:
                 conn.execute("ALTER TABLE records ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+            if "org_explicit" not in rec_cols:
+                # -1 means "legacy row before v0.1.5 -> fall back to automatic consecutive comparison"
+                conn.execute("ALTER TABLE records ADD COLUMN org_explicit INTEGER NOT NULL DEFAULT -1")
 
             org_cols = {row["name"] for row in conn.execute("PRAGMA table_info(catalog_orgs)").fetchall()}
             if "usage_count" not in org_cols:
@@ -106,7 +110,7 @@ class CacheDB:
             if "usage_count" not in mod_cols:
                 conn.execute("ALTER TABLE catalog_models ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 1")
 
-            # Auto-normalize any legacy slash/ISO dates already stored in cache.db to dd.MM.yyyy
+            # Auto-normalize any legacy slash/ISO dates already stored in cache.db
             bad_dates = conn.execute(
                 "SELECT DISTINCT date_str FROM records WHERE date_str LIKE '%/%' OR date_str LIKE '%-%'"
             ).fetchall()
@@ -155,6 +159,12 @@ class CacheDB:
 
         for r in records:
             org = str(r.get("org", "")).strip()
+            org_exp = r.get("org_explicit", -1)
+            if isinstance(org_exp, bool):
+                org_exp = 1 if org_exp else 0
+            else:
+                org_exp = int(org_exp) if org_exp in (-1, 0, 1) else -1
+
             cart = str(r.get("cartridge", "")).strip()
             num = str(r.get("number", "")).strip()
             work = str(r.get("work", "")).strip()
@@ -175,6 +185,7 @@ class CacheDB:
                     1 if is_archive else 0,
                     org,
                     org.lower(),
+                    org_exp,
                     cart,
                     cart.lower(),
                     num,
@@ -212,10 +223,10 @@ class CacheDB:
                     """
                     INSERT INTO records (
                         file_id, file_name, sheet_name, row_num, is_archive,
-                        org, org_lower, cartridge, cartridge_lower, number,
+                        org, org_lower, org_explicit, cartridge, cartridge_lower, number,
                         work, work_lower, master, date_str, wear,
                         comment, comment_lower, billed, details_json, pending
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows_to_insert,
                 )
@@ -249,6 +260,12 @@ class CacheDB:
 
     def insert_local_record(self, rec: Dict[str, Any], pending: bool = True) -> int:
         org = str(rec.get("org", "")).strip()
+        org_exp = rec.get("org_explicit", -1)
+        if isinstance(org_exp, bool):
+            org_exp = 1 if org_exp else 0
+        else:
+            org_exp = int(org_exp) if org_exp in (-1, 0, 1) else -1
+
         cart = str(rec.get("cartridge", "")).strip()
         num = str(rec.get("number", "")).strip()
         work = str(rec.get("work", "")).strip()
@@ -273,10 +290,10 @@ class CacheDB:
                 """
                 INSERT INTO records (
                     file_id, file_name, sheet_name, row_num, is_archive,
-                    org, org_lower, cartridge, cartridge_lower, number,
+                    org, org_lower, org_explicit, cartridge, cartridge_lower, number,
                     work, work_lower, master, date_str, wear,
                     comment, comment_lower, billed, details_json, pending
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec["file_id"],
@@ -285,6 +302,7 @@ class CacheDB:
                     row_num,
                     org,
                     org.lower(),
+                    org_exp,
                     cart,
                     cart.lower(),
                     num,
@@ -337,6 +355,19 @@ class CacheDB:
     def get_record_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_last_sheet_record(self, file_id: str, sheet_name: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM records
+                WHERE file_id = ? AND sheet_name = ?
+                ORDER BY pending DESC, row_num DESC, id DESC
+                LIMIT 1
+                """,
+                (file_id, sheet_name),
+            ).fetchone()
             return dict(row) if row else None
 
     def delete_local_record(self, record_id: int) -> Optional[Dict[str, Any]]:
@@ -475,7 +506,6 @@ class CacheDB:
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0])
 
-    # ---- Queries ----
     def is_archive_synced(self, file_id: str, sheet_name: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
@@ -553,10 +583,6 @@ class CacheDB:
         only_unbilled: bool = False,
         limit: int = 1500,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """
-        Fetches the latest `limit` matching records and returns them in
-        chronological Excel order (oldest on top, newest at the bottom!).
-        """
         q = (query or "").strip()
         q_lower = q.lower()
         clauses = []
@@ -592,7 +618,6 @@ class CacheDB:
                 f"SELECT COUNT(*) AS cnt FROM records {where_sql}", params
             ).fetchone()["cnt"]
 
-            # Fetch the newest `limit` matching rows first, then reverse into chronological order (newest at bottom!)
             sql = (
                 f"SELECT * FROM records {where_sql} "
                 f"ORDER BY {order_prefix}is_archive ASC, sheet_name DESC, row_num DESC, id DESC "
@@ -618,7 +643,6 @@ class CacheDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # ---- Catalog Management (Справочники) ----
     def get_all_orgs(self, by_frequency: bool = True) -> List[str]:
         order = "ORDER BY usage_count DESC, org_lower ASC" if by_frequency else "ORDER BY org_lower ASC"
         with self._connect() as conn:

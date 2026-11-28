@@ -1,6 +1,7 @@
 import json
 import re
 import socket
+import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -118,18 +119,15 @@ def _is_header_row(row: List[str]) -> bool:
 
 
 def _is_green_rgb(bg: Dict[str, Any]) -> bool:
-    """Detects Excel/Google green billing highlights (#92D050, #00B050, #B6D7A8, #D9EAD3, #CCFFCC, etc.)."""
     if not isinstance(bg, dict) or not bg:
         return False
     r = float(bg.get("red", 0.0) or 0.0)
     g = float(bg.get("green", 0.0) or 0.0)
     b = float(bg.get("blue", 0.0) or 0.0)
-    # Must have noticeably higher green than red & blue (excludes white/gray/yellow/blue)
     return g >= 0.35 and (g - r) >= 0.04 and (g - b) >= 0.04
 
 
 def _cell_has_green_fill(cell_obj: Dict[str, Any]) -> bool:
-    """Checks both effectiveFormat and userEnteredFormat, both backgroundColor and backgroundColorStyle."""
     if not isinstance(cell_obj, dict):
         return False
     for fmt_key in ("effectiveFormat", "userEnteredFormat"):
@@ -145,6 +143,43 @@ def _cell_has_green_fill(cell_obj: Dict[str, Any]) -> bool:
         if _is_green_rgb(bg):
             return True
     return False
+
+
+def _extract_api_status(exc: Exception) -> int:
+    resp = getattr(exc, "response", None)
+    if resp is not None and hasattr(resp, "status_code"):
+        try:
+            return int(resp.status_code)
+        except Exception:
+            pass
+    m = re.search(r"\[(\d{3})\]", str(exc))
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+def _retry_on_quota(
+    fn: Callable[[], Any],
+    progress_cb: Optional[Callable[[str], None]] = None,
+    max_retries: int = 5,
+) -> Any:
+    """Automatically waits and retries on Google Sheets API 429 Quota Exceeded / 5xx errors."""
+    waits = [32, 45, 62, 65, 65]
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            status = _extract_api_status(exc)
+            is_quota = (status == 429) or ("quota exceeded" in str(exc).lower()) or (status in (500, 502, 503))
+            if not is_quota or attempt >= max_retries:
+                raise
+            wait_sec = waits[min(attempt, len(waits) - 1)]
+            for left in range(wait_sec, 0, -1):
+                if progress_cb:
+                    progress_cb(
+                        f"Лимит запросов Google API (429) — автоматическая пауза {left} сек., загрузка продолжится..."
+                    )
+                time.sleep(1)
 
 
 class SheetsClient:
@@ -173,7 +208,7 @@ class SheetsClient:
     def open_spreadsheet(self, spreadsheet_id: str) -> gspread.Spreadsheet:
         gc = self._get_client()
         try:
-            return gc.open_by_key(spreadsheet_id)
+            return _retry_on_quota(lambda: gc.open_by_key(spreadsheet_id))
         except gspread.exceptions.APIError as exc:
             email = self.config.read_service_account_email()
             if exc.response is not None and exc.response.status_code in (403, 404):
@@ -222,7 +257,7 @@ class SheetsClient:
         except gspread.WorksheetNotFound:
             return by_row, by_key
 
-        values = ws.get("A2:J", value_render_option="FORMATTED_VALUE") or []
+        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
         for idx, row in enumerate(values, start=2):
             padded = list(row) + [""] * max(0, 10 - len(row))
             if padded[0].strip() != sheet_name:
@@ -254,29 +289,32 @@ class SheetsClient:
         return by_row, by_key
 
     def _read_column_a_green_rows_range(
-        self, sh: gspread.Spreadsheet, sheet_name: str, start_row: int, end_row: int
+        self,
+        sh: gspread.Spreadsheet,
+        sheet_name: str,
+        start_row: int,
+        end_row: int,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> set:
-        """Reads green fills on column A in safe 3000-row sub-batches using both backgroundColor and backgroundColorStyle."""
+        """Reads green fills on column A in large 10,000-row batches with automatic 429 quota recovery."""
         green_rows = set()
         if end_row < start_row:
             return green_rows
         safe_title = sheet_name.replace("'", "''")
-        sub_step = 3000
+        sub_step = 10000
         fields = (
             "sheets.data.rowData.values("
-            "effectiveFormat(backgroundColor,backgroundColorStyle),"
-            "userEnteredFormat(backgroundColor,backgroundColorStyle)"
+            "effectiveFormat(backgroundColor,backgroundColorStyle.rgbColor)"
             ")"
         )
         cur = start_row
         while cur <= end_row:
             sub_end = min(cur + sub_step - 1, end_row)
+            rng = f"'{safe_title}'!A{cur}:A{sub_end}"
             try:
-                meta = sh.fetch_sheet_metadata(
-                    params={
-                        "ranges": [f"'{safe_title}'!A{cur}:A{sub_end}"],
-                        "fields": fields,
-                    }
+                meta = _retry_on_quota(
+                    lambda r=rng: sh.fetch_sheet_metadata(params={"ranges": [r], "fields": fields}),
+                    progress_cb=progress_cb,
                 )
                 sheets_data = meta.get("sheets") or []
                 if sheets_data:
@@ -290,6 +328,8 @@ class SheetsClient:
             except Exception:
                 pass
             cur = sub_end + 1
+            if cur <= end_row:
+                time.sleep(0.35)
         return green_rows
 
     def _read_column_a_green_rows(self, sh: gspread.Spreadsheet, sheet_name: str, row_count: int) -> set:
@@ -305,7 +345,7 @@ class SheetsClient:
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
-        values = ws.get("A2:J", value_render_option="FORMATTED_VALUE") or []
+        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
         green_rows = self._read_column_a_green_rows(sh, active_year, len(values))
         details_by_row, details_by_key = self._read_details_map(sh, active_year)
 
@@ -358,6 +398,7 @@ class SheetsClient:
                 {
                     "row_num": idx,
                     "org": eff_org,
+                    "org_explicit": 1 if org_raw else 0,
                     "cartridge": cart,
                     "number": num,
                     "work": work,
@@ -388,14 +429,15 @@ class SheetsClient:
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Tuple[int, List[str]]:
         """
-        Loads all archive sheets into cache_db:
-        - Automatically normalizes all date formats (8/23/2023, 10/4/2023 -> 23.08.2023, 04.10.2023)
-        - Reads green billing background highlights from column A (both legacy & modern RGB style fields)
+        Quota-safe archive loader:
+        - Uses 25,000-row value chunks & 10,000-row color metadata chunks (~3.5x fewer API requests)
+        - Automatically waits & resumes on HTTP 429 Quota Exceeded
+        - Preserves 1-to-1 org_explicit flags and normalizes all dates to dd.MM.yyyy
         """
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         total_loaded = 0
         summary_lines: List[str] = []
-        chunk_size = 10000
+        chunk_size = 25000
 
         for ws in sh.worksheets():
             title = ws.title.strip()
@@ -424,7 +466,14 @@ class SheetsClient:
                             ",", " "
                         )
                     )
-                chunk = ws.get(f"A{start_row}:F{end_row}", value_render_option="FORMATTED_VALUE") or []
+                rng_vals = f"A{start_row}:F{end_row}"
+                chunk = (
+                    _retry_on_quota(
+                        lambda r=rng_vals: ws.get(r, value_render_option="FORMATTED_VALUE"),
+                        progress_cb=progress_cb,
+                    )
+                    or []
+                )
                 if not chunk:
                     empty_chunks_in_a_row += 1
                     if empty_chunks_in_a_row >= 2:
@@ -433,7 +482,15 @@ class SheetsClient:
                     continue
 
                 actual_end = start_row + len(chunk) - 1
-                green_rows = self._read_column_a_green_rows_range(sh, title, start_row, actual_end)
+                if progress_cb:
+                    progress_cb(
+                        f"Чтение зелёных счетов «{table_cfg['name']}» → «{title}» (строки {start_row:,}–{actual_end:,})...".replace(
+                            ",", " "
+                        )
+                    )
+                green_rows = self._read_column_a_green_rows_range(
+                    sh, title, start_row, actual_end, progress_cb=progress_cb
+                )
 
                 empty_chunks_in_a_row = 0
                 for offset, row in enumerate(chunk):
@@ -459,13 +516,13 @@ class SheetsClient:
                     if not (cart or num or work):
                         continue
 
-                    # If the client batch header row in col A was colored green, inherit green for empty continuation rows too
                     eff_billed = row_is_green or (not org_raw and last_batch_billed)
 
                     all_records.append(
                         {
                             "row_num": row_num,
                             "org": org_raw or last_org,
+                            "org_explicit": 1 if org_raw else 0,
                             "cartridge": cart,
                             "number": num,
                             "work": work,
@@ -482,6 +539,7 @@ class SheetsClient:
                 if end_row >= max_rows:
                     break
                 start_row = end_row + 1
+                time.sleep(0.35)
 
             loaded = cache_db.replace_sheet_records(
                 file_id=table_cfg["spreadsheet_id"],
@@ -530,7 +588,7 @@ class SheetsClient:
         return ws
 
     def _read_settings_map(self, ws: gspread.Worksheet) -> Dict[str, Tuple[int, str]]:
-        values = ws.get("A1:B50", value_render_option="FORMATTED_VALUE") or []
+        values = _retry_on_quota(lambda: ws.get("A1:B50", value_render_option="FORMATTED_VALUE")) or []
         result: Dict[str, Tuple[int, str]] = {}
         for idx, row in enumerate(values, start=1):
             if len(row) >= 1 and row[0].strip():
@@ -645,7 +703,7 @@ class SheetsClient:
                     ws.append_row([key, payload], value_input_option="USER_ENTERED")
 
     def _find_last_effective_org_and_date(self, ws: gspread.Worksheet) -> Tuple[str, str]:
-        values = ws.get("A2:F", value_render_option="FORMATTED_VALUE") or []
+        values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
         last_org = ""
         last_date = ""
         for row in values:
@@ -670,9 +728,17 @@ class SheetsClient:
         rec_date = normalize_date_str(str(record.get("date_str", "")))
 
         same_day = bool(last_date and rec_date and last_date == rec_date)
-        same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
+        org_explicit_flag = record.get("org_explicit", -1)
 
-        sheet_org = "" if same_org_batch else rec_org
+        # Honor explicit flag (e.g. re-selected 'Физ. лицо' -> org_explicit=1 -> write client name!)
+        if org_explicit_flag == 1:
+            sheet_org = rec_org
+        elif org_explicit_flag == 0 and same_day:
+            sheet_org = ""
+        else:
+            same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
+            sheet_org = "" if same_org_batch else rec_org
+
         sheet_date = "" if same_day else rec_date
 
         row_values = [
@@ -772,10 +838,18 @@ class SheetsClient:
         rec_org = str(record.get("org", "")).strip()
         rec_date = normalize_date_str(str(record.get("date_str", "")))
         same_day = bool(prev_date and rec_date and prev_date == rec_date)
-        same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
+        org_explicit_flag = record.get("org_explicit", -1)
+
+        if org_explicit_flag == 1:
+            sheet_org = rec_org
+        elif org_explicit_flag == 0 and same_day:
+            sheet_org = ""
+        else:
+            same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
+            sheet_org = "" if same_org else rec_org
 
         row_values = [
-            "" if same_org else rec_org,
+            sheet_org,
             record.get("cartridge", ""),
             record.get("number", ""),
             record.get("work", ""),

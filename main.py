@@ -75,14 +75,14 @@ QLineEdit, QSpinBox {{
     padding: 3px 7px;
     min-height: 22px;
 }}
-QComboBox, QDateEdit {{
+QComboBox {{
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
     padding: 3px 28px 3px 7px;
     min-height: 22px;
 }}
-QComboBox::drop-down, QDateEdit::drop-down {{
+QComboBox::drop-down {{
     subcontrol-origin: border;
     subcontrol-position: top right;
     width: 26px;
@@ -91,10 +91,10 @@ QComboBox::drop-down, QDateEdit::drop-down {{
     border-top-right-radius: 5px;
     border-bottom-right-radius: 5px;
 }}
-QComboBox::drop-down:hover, QDateEdit::drop-down:hover {{
+QComboBox::drop-down:hover {{
     background-color: #EAECEE;
 }}
-QComboBox::down-arrow, QDateEdit::down-arrow {{
+QComboBox::down-arrow {{
     image: url("{arrow_path}");
     width: 9px;
     height: 9px;
@@ -115,6 +115,23 @@ QPushButton#UnifiedDropLeft {{
 QPushButton#UnifiedDropLeft:hover {{
     background-color: #F4F6F7;
 }}
+QPushButton#UnifiedSelectLeft {{
+    background-color: #FFFFFF;
+    border: 1px solid #BDC3C7;
+    border-top-left-radius: 5px;
+    border-bottom-left-radius: 5px;
+    border-top-right-radius: 0px;
+    border-bottom-right-radius: 0px;
+    padding: 3px 8px;
+    text-align: left;
+}}
+QPushButton#UnifiedSelectLeft:hover {{
+    background-color: #F8F9F9;
+}}
+QPushButton#UnifiedSelectLeft:disabled {{
+    background-color: #F2F4F4;
+    color: #95A5A6;
+}}
 QPushButton#LiveSearchBtn {{
     background-color: #F8F9F9;
     border: 1px solid #BDC3C7;
@@ -131,7 +148,11 @@ QPushButton#LiveSearchBtn {{
 QPushButton#LiveSearchBtn:hover {{
     background-color: #EAECEE;
 }}
-QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {{
+QPushButton#LiveSearchBtn:disabled {{
+    background-color: #F2F4F4;
+    color: #BDC3C7;
+}}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
     border: 1.5px solid #198744;
 }}
 QPushButton {{

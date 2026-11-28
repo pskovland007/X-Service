@@ -6,9 +6,9 @@ from PySide6.QtGui import QBrush, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -49,6 +49,7 @@ from app.widgets import (
     ROLE_WEAR,
     StyledTableDelegate,
     TableGearOverlay,
+    UnifiedSelectBox,
     make_alert_icon,
     make_color_dot_icon,
     setup_persistent_header,
@@ -96,8 +97,19 @@ class GlobalSearchModel(QAbstractTableModel):
             scope = f"{rec.get('file_id')}|{rec.get('sheet_name')}"
             d_key = date_sort_key(str(rec.get("date_str") or ""))
             c_key = _norm_org_key(str(rec.get("org") or ""))
+            org_exp = int(rec.get("org_explicit", -1))
+
             is_new_day = (i > 0) and (scope != prev_scope or (bool(d_key and prev_day and d_key != prev_day)))
-            is_new_client = (i == 0) or is_new_day or (c_key != prev_client)
+
+            if i == 0 or is_new_day:
+                is_new_client = True
+            elif org_exp == 1:
+                is_new_client = True
+            elif org_exp == 0:
+                is_new_client = False
+            else:
+                is_new_client = c_key != prev_client
+
             if i > 0 and is_new_client:
                 parity = 1 - parity
             if is_new_day:
@@ -418,13 +430,13 @@ class MainWindow(QMainWindow):
         hdr_lay.addStretch()
 
         self.btn_settings = QPushButton("Настройки и справочники")
+        self.btn_settings.setFixedHeight(28)
         self.btn_settings.clicked.connect(self._open_settings)
         hdr_lay.addWidget(self.btn_settings)
 
         hdr_lay.addSpacing(10)
         hdr_lay.addWidget(QLabel("Мастер:"))
-        self.master_combo = QComboBox()
-        self.master_combo.setMinimumWidth(110)
+        self.master_combo = UnifiedSelectBox(min_width=112, accent_hex="#198744")
         self._populate_masters()
         self.master_combo.currentTextChanged.connect(self._on_master_changed)
         btn_add_master = QPushButton("+")
@@ -469,6 +481,33 @@ class MainWindow(QMainWindow):
 
     def _build_search_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("SearchTabPage")
+        page.setStyleSheet(
+            f"""
+            QWidget#SearchTabPage {{ background-color: {SEARCH_PALETTE['bg']}; }}
+            QTableView#SearchTable {{
+                background-color: {SEARCH_PALETTE['bg']};
+                border: none;
+                selection-background-color: {SEARCH_PALETTE['selection']};
+                selection-color: {SEARCH_PALETTE['selection_text']};
+            }}
+            QTableView#SearchTable QHeaderView {{
+                background-color: transparent;
+                border: none;
+            }}
+            QTableView#SearchTable QHeaderView::section {{
+                background-color: {SEARCH_PALETTE['header']};
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 6px 8px;
+                border: none;
+                border-right: 1px solid #1E8449;
+            }}
+            QTableView#SearchTable QHeaderView::section:first {{
+                border-top-left-radius: 5px;
+            }}
+            """
+        )
         lay = QVBoxLayout(page)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(8)
@@ -481,15 +520,13 @@ class MainWindow(QMainWindow):
             "Сквозной поиск по всем файлам и годам: № картриджа, клиент, модель, работа или дата..."
         )
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumHeight(30)
+        self.search_edit.setFixedHeight(28)
         self.search_edit.textChanged.connect(lambda _: self._search_debounce.start())
 
-        self.file_filter_combo = QComboBox()
-        self.file_filter_combo.setMinimumWidth(120)
+        self.file_filter_combo = UnifiedSelectBox(min_width=120, accent_hex="#198744")
         self.file_filter_combo.currentIndexChanged.connect(self._run_search)
 
-        self.sheet_filter_combo = QComboBox()
-        self.sheet_filter_combo.setMinimumWidth(96)
+        self.sheet_filter_combo = UnifiedSelectBox(min_width=96, accent_hex="#198744")
         self.sheet_filter_combo.currentIndexChanged.connect(self._run_search)
 
         self.chk_only_unbilled = QCheckBox("Без счёта")
@@ -502,9 +539,11 @@ class MainWindow(QMainWindow):
         self.chk_only_comments.toggled.connect(self._run_search)
 
         btn_info = QPushButton("ℹ Инфо")
+        btn_info.setFixedHeight(28)
         btn_info.clicked.connect(self._open_selected_search_info)
 
         btn_print = QPushButton("Печать / PDF")
+        btn_print.setFixedHeight(28)
         btn_print.clicked.connect(self._print_search_results)
 
         search_row.addWidget(self.search_edit, 1)
@@ -520,6 +559,7 @@ class MainWindow(QMainWindow):
 
         self.search_model = GlobalSearchModel(self._search_prefs, self)
         self.search_table = QTableView()
+        self.search_table.setObjectName("SearchTable")
         self.search_table.setModel(self.search_model)
         self.search_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.search_table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
@@ -559,26 +599,41 @@ class MainWindow(QMainWindow):
             is_search=True,
             parent=self,
         )
-        dlg.prefs_applied.connect(self._on_search_prefs_chosen)
+        dlg.prefs_changed.connect(self._on_search_prefs_live)
         dlg.exec()
 
-    def _on_search_prefs_chosen(self, prefs: Dict[str, Any]) -> None:
+    def _on_search_prefs_live(self, prefs: Dict[str, Any]) -> None:
         self.config.set_table_prefs("search", prefs)
         self._apply_search_prefs(prefs)
 
     def _apply_search_prefs(self, prefs: Dict[str, Any]) -> None:
         self._search_prefs = dict(prefs)
+        col_count = len(GlobalSearchModel.HEADERS)
         self.search_model.set_prefs(self._search_prefs)
-        self.search_delegate.set_prefs(self._search_prefs)
+        self.search_delegate.set_prefs(self._search_prefs, total_cols=col_count)
         self.search_table.setWordWrap(bool(prefs.get("word_wrap", False)))
 
+        hdr = self.search_table.horizontalHeader()
+        stretch_on = bool(prefs.get("stretch_to_window", False))
+        for c in range(col_count):
+            if stretch_on and c == 5:
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+            else:
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+
+        if not stretch_on:
+            saved = self.config.get_column_widths("global_search_table_v2")
+            if len(saved) == col_count:
+                for c, w in enumerate(saved):
+                    hdr.resizeSection(c, max(30, int(w)))
+
         hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
-        for c in range(len(GlobalSearchModel.HEADERS)):
+        for c in range(col_count):
             self.search_table.setColumnHidden(c, c in hidden)
 
         self._apply_search_row_heights()
         self.search_table.viewport().update()
-        self.search_gear.reposition()
+        QTimer.singleShot(0, self.search_gear.reposition)
 
     def _apply_search_row_heights(self) -> None:
         base = DENSITY_ROW_HEIGHT.get(str(self._search_prefs.get("density", "normal")), 29)
@@ -699,8 +754,7 @@ class MainWindow(QMainWindow):
         for tbl in self.config.get_tables():
             self.file_filter_combo.addItem(tbl["name"], tbl["spreadsheet_id"])
         idx = self.file_filter_combo.findData(cur_file)
-        if idx >= 0:
-            self.file_filter_combo.setCurrentIndex(idx)
+        self.file_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.file_filter_combo.blockSignals(False)
 
         cur_sheet = self.sheet_filter_combo.currentData()
@@ -710,8 +764,7 @@ class MainWindow(QMainWindow):
         for s in self.cache_db.get_distinct_sheets():
             self.sheet_filter_combo.addItem(s, s)
         idx_s = self.sheet_filter_combo.findData(cur_sheet)
-        if idx_s >= 0:
-            self.sheet_filter_combo.setCurrentIndex(idx_s)
+        self.sheet_filter_combo.setCurrentIndex(idx_s if idx_s >= 0 else 0)
         self.sheet_filter_combo.blockSignals(False)
 
     def _run_search(self) -> None:
@@ -999,7 +1052,6 @@ class MainWindow(QMainWindow):
     def _apply_update(self) -> None:
         ok, msg = apply_update_and_restart(self._pending_update_path)
         if ok:
-            # Ensure clean, fast process termination so the hidden PS updater swaps the file instantly
             QApplication.quit()
             QTimer.singleShot(450, lambda: os._exit(0))
         else:

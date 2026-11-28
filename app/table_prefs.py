@@ -15,11 +15,10 @@ DENSITY_ROW_HEIGHT = {
     "comfortable": 35,
 }
 
-# Client separation visual styles (matching the 3 approved mockups)
 CLIENT_SEP_STYLES = [
-    ("line", "Вариант 1: Тонкая линия между клиентами"),
-    ("blocks", "Вариант 2: Мягкий фон по блокам клиентов"),
-    ("rail", "Вариант 3: Тонкая боковая скобка слева"),
+    ("line", "Тонкая линия между клиентами"),
+    ("blocks", "Мягкий фон по блокам клиентов"),
+    ("rail", "Тонкая боковая скобка слева"),
     ("none", "Без разделения клиентов"),
 ]
 
@@ -60,8 +59,9 @@ def default_table_prefs(is_search: bool = False) -> Dict[str, Any]:
         "density": "normal",
         "grid_style": "horizontal",
         "word_wrap": False,
+        "stretch_to_window": False,
         "day_gap": True,
-        "client_sep": "line",  # "line" | "blocks" | "rail" | "none"
+        "client_sep": "line",
         "alignments": deepcopy(SEARCH_DEFAULT_ALIGNMENTS if is_search else EMPLOYEE_DEFAULT_ALIGNMENTS),
         "hidden_columns": [],
     }
@@ -71,7 +71,17 @@ def merge_table_prefs(saved: Any, is_search: bool = False) -> Dict[str, Any]:
     base = default_table_prefs(is_search=is_search)
     if not isinstance(saved, dict):
         return base
-    for k in ("scale_pct", "font_family", "mono_number", "density", "grid_style", "word_wrap", "day_gap", "client_sep"):
+    for k in (
+        "scale_pct",
+        "font_family",
+        "mono_number",
+        "density",
+        "grid_style",
+        "word_wrap",
+        "stretch_to_window",
+        "day_gap",
+        "client_sep",
+    ):
         if k in saved:
             base[k] = saved[k]
     if isinstance(saved.get("alignments"), dict):
