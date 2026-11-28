@@ -29,6 +29,7 @@ from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
 from app.paths import get_icon_png
+from app.price_tab import PriceTab
 from app.print_dialog import PrintPreviewDialog
 from app.settings_dialog import SettingsDialog
 from app.sheets_api import SheetsClient
@@ -269,8 +270,9 @@ class SyncWorker(QThread):
             active_year = str(self.config.get("active_year", "2027"))
             main_tbl = self.config.get_main_table()
             if main_tbl and not self.target_file_id:
-                self.progress.emit("Синхронизация общих справочников...")
+                self.progress.emit("Синхронизация общих справочников и прайса...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
+                self.sheets.sync_price_sheet(main_tbl, self.cache_db)
 
                 if len(self.config.get_reserved_numbers()) < 5:
                     self.progress.emit("Бронирование локального запаса номеров...")
@@ -363,7 +365,11 @@ class MainWindow(QMainWindow):
         self._run_search()
         self._update_status_indicators()
 
-        self._start_update_check()
+        self._update_busy: bool = False
+        self._start_update_check(manual=False)
+        self._upd_timer = QTimer(self)
+        self._upd_timer.timeout.connect(self._on_update_timer_tick)
+        self._upd_timer.start(30 * 60 * 1000)
 
         interval_ms = max(15, int(config.get("sync_interval_sec", 40))) * 1000
         self._bg_timer = QTimer(self)
@@ -400,11 +406,12 @@ class MainWindow(QMainWindow):
         ub_lay.setContentsMargins(12, 6, 12, 6)
         self.update_label = QLabel("")
         self.update_label.setStyleSheet("font-weight: 600; color: #145A32;")
-        btn_apply_upd = QPushButton("Перезапустить и обновиться")
-        btn_apply_upd.setObjectName("PrimaryBtn")
-        btn_apply_upd.clicked.connect(self._apply_update)
+        self.btn_apply_upd = QPushButton("Перезапустить и обновиться")
+        self.btn_apply_upd.setObjectName("PrimaryBtn")
+        self.btn_apply_upd.setVisible(False)
+        self.btn_apply_upd.clicked.connect(self._apply_update)
         ub_lay.addWidget(self.update_label, 1)
-        ub_lay.addWidget(btn_apply_upd)
+        ub_lay.addWidget(self.btn_apply_upd)
         root.addWidget(self.update_banner)
 
         header_card = QFrame()
@@ -470,6 +477,8 @@ class MainWindow(QMainWindow):
         root.addWidget(self.tabs, 1)
 
         self.search_page = self._build_search_tab()
+        self.price_tab = PriceTab(self.config, self.cache_db)
+        self.price_tab.price_changed.connect(self._on_price_changed)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
@@ -703,6 +712,8 @@ class MainWindow(QMainWindow):
             self.employee_tabs[tbl["spreadsheet_id"]] = emp_tab
             self.tabs.addTab(emp_tab, make_color_dot_icon(pal["dot"], size=11), tbl["name"])
 
+        self.tabs.addTab(self.price_tab, "Прайс")
+
         self._handling_tab_move = False
 
         restored = False
@@ -729,6 +740,11 @@ class MainWindow(QMainWindow):
             search_idx = self.tabs.indexOf(self.search_page)
             if search_idx > 0:
                 self.tabs.tabBar().moveTab(search_idx, 0)
+
+            price_idx = self.tabs.indexOf(self.price_tab)
+            last_idx = self.tabs.count() - 1
+            if 0 <= price_idx < last_idx:
+                self.tabs.tabBar().moveTab(price_idx, last_idx)
 
             ordered_ids = []
             for i in range(1, self.tabs.count()):
@@ -825,6 +841,8 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
+        dlg.update_downloaded.connect(self._on_update_ready)
+        dlg.update_install_requested.connect(self._install_update_from_path)
         res = dlg.exec()
         if res or dlg.catalog_was_modified:
             self._populate_masters()
@@ -843,6 +861,7 @@ class MainWindow(QMainWindow):
     def _on_archives_updated_from_settings(self) -> None:
         self._refresh_filter_combos()
         self._run_search()
+        self.price_tab.refresh_all()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
@@ -1033,21 +1052,46 @@ class MainWindow(QMainWindow):
         if not rows:
             QMessageBox.information(self, "Печать", "Нет строк для печати.")
             return
-        dlg = PrintPreviewDialog(rows, parent=self)
+        dlg = PrintPreviewDialog(rows, price_items=self.cache_db.get_price_items(), parent=self)
         dlg.exec()
 
-    def _start_update_check(self) -> None:
-        checker = UpdateCheckerThread()
+    def _on_price_changed(self) -> None:
+        self._update_status_indicators()
+        self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_update_timer_tick(self) -> None:
+        if not self._pending_update_path and not self._update_busy:
+            self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual: bool = False) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        checker = UpdateCheckerThread(manual=manual)
+        checker.download_progress.connect(self._on_update_downloading)
         checker.update_ready.connect(self._on_update_ready)
+        checker.up_to_date.connect(lambda _v: setattr(self, "_update_busy", False))
+        checker.check_failed.connect(lambda _e: setattr(self, "_update_busy", False))
         self._track_worker(checker)
         checker.start()
 
+    def _on_update_downloading(self, new_ver: str, pct: int) -> None:
+        self.update_label.setText(f"Обнаружена новая версия X-Сервис v{new_ver} — скачивание: {pct}%...")
+        self.btn_apply_upd.setVisible(False)
+        self.update_banner.setVisible(True)
+
     def _on_update_ready(self, new_ver: str, file_path: str) -> None:
+        self._update_busy = False
         self._pending_update_path = file_path
         self.update_label.setText(
-            f"Доступна новая версия X-Сервис v{new_ver} — обновление уже загружено в фоне."
+            f"Доступна новая версия X-Сервис v{new_ver} — обновление загружено и готово к установке."
         )
+        self.btn_apply_upd.setVisible(True)
         self.update_banner.setVisible(True)
+
+    def _install_update_from_path(self, file_path: str) -> None:
+        self._pending_update_path = file_path
+        self._apply_update()
 
     def _apply_update(self) -> None:
         ok, msg = apply_update_and_restart(self._pending_update_path)

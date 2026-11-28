@@ -35,6 +35,8 @@ from app.config import AppConfig, extract_spreadsheet_id, make_portable_path
 from app.paths import get_backups_dir
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
+from app.updater import UpdateCheckerThread
+from app.version import APP_VERSION
 from app.widgets import make_color_dot_icon
 
 
@@ -174,6 +176,8 @@ class TableEditDialog(QDialog):
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
+    update_install_requested = Signal(str)
+    update_downloaded = Signal(str, str)
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
         super().__init__(parent)
@@ -182,6 +186,8 @@ class SettingsDialog(QDialog):
         self.sheets = sheets_client
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
         self._archive_worker = None
+        self._update_worker = None
+        self._downloaded_update_path = ""
         self.catalog_was_modified = False
 
         self.setWindowTitle("Настройки X-Сервис")
@@ -354,6 +360,41 @@ class SettingsDialog(QDialog):
         form.addRow("Ежедневный бэкап (.xlsx):", bkp_row)
 
         t3_layout.addLayout(form)
+        t3_layout.addSpacing(10)
+
+        # ---- Manual Update Check Box ----
+        upd_box = QGroupBox("Обновления программы (GitHub Releases)")
+        u_lay = QVBoxLayout(upd_box)
+        u_lay.setSpacing(6)
+
+        u_row = QHBoxLayout()
+        self.upd_ver_lbl = QLabel(f"Текущая версия: <b>v{APP_VERSION}</b>")
+        self.btn_check_upd = QPushButton("Проверить обновления")
+        self.btn_check_upd.clicked.connect(self._check_updates_now)
+        self.btn_install_upd = QPushButton("Перезапустить и обновиться")
+        self.btn_install_upd.setObjectName("PrimaryBtn")
+        self.btn_install_upd.setVisible(False)
+        self.btn_install_upd.clicked.connect(self._install_downloaded_update)
+
+        u_row.addWidget(self.upd_ver_lbl)
+        u_row.addSpacing(10)
+        u_row.addWidget(self.btn_check_upd)
+        u_row.addWidget(self.btn_install_upd)
+        u_row.addStretch()
+        u_lay.addLayout(u_row)
+
+        self.upd_progress = QProgressBar()
+        self.upd_progress.setRange(0, 100)
+        self.upd_progress.setVisible(False)
+        self.upd_progress.setFixedHeight(16)
+        u_lay.addWidget(self.upd_progress)
+
+        self.upd_status_lbl = QLabel("Нажмите «Проверить обновления», чтобы проверить наличие новой версии прямо сейчас.")
+        self.upd_status_lbl.setWordWrap(True)
+        self.upd_status_lbl.setStyleSheet("color: #566573; font-size: 9pt;")
+        u_lay.addWidget(self.upd_status_lbl)
+
+        t3_layout.addWidget(upd_box)
         t3_layout.addStretch()
 
         tabs.addTab(tab_work, "Рабочее место и бэкап")
@@ -430,6 +471,57 @@ class SettingsDialog(QDialog):
         self.arch_progress.setVisible(False)
         self._update_arch_stats_label()
         QMessageBox.critical(self, "Ошибка загрузки архивов", err)
+
+    def _check_updates_now(self) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        self.btn_check_upd.setEnabled(False)
+        self.btn_install_upd.setVisible(False)
+        self.upd_progress.setRange(0, 0)
+        self.upd_progress.setVisible(True)
+        self.upd_status_lbl.setStyleSheet("color: #1B4F72; font-size: 9pt;")
+        self.upd_status_lbl.setText("Подключение к GitHub Releases...")
+
+        w = UpdateCheckerThread(manual=True)
+        w.status_update.connect(self.upd_status_lbl.setText)
+        w.download_progress.connect(self._on_upd_progress)
+        w.update_ready.connect(self._on_upd_ready)
+        w.up_to_date.connect(self._on_upd_uptodate)
+        w.check_failed.connect(self._on_upd_failed)
+        self._update_worker = w
+        w.start()
+
+    def _on_upd_progress(self, new_ver: str, pct: int) -> None:
+        self.upd_progress.setRange(0, 100)
+        self.upd_progress.setValue(pct)
+        self.upd_status_lbl.setText(f"Скачивание X-Сервис v{new_ver}: {pct}%...")
+
+    def _on_upd_ready(self, new_ver: str, file_path: str) -> None:
+        self._downloaded_update_path = file_path
+        self.btn_check_upd.setEnabled(True)
+        self.upd_progress.setRange(0, 100)
+        self.upd_progress.setValue(100)
+        self.upd_status_lbl.setStyleSheet("color: #145A32; font-weight: 600; font-size: 9.5pt;")
+        self.upd_status_lbl.setText(f"Версия v{new_ver} скачана и готова к установке!")
+        self.btn_install_upd.setVisible(True)
+        self.update_downloaded.emit(new_ver, file_path)
+
+    def _on_upd_uptodate(self, cur_ver: str) -> None:
+        self.btn_check_upd.setEnabled(True)
+        self.upd_progress.setVisible(False)
+        self.upd_status_lbl.setStyleSheet("color: #145A32; font-size: 9pt;")
+        self.upd_status_lbl.setText(f"Установлена самая актуальная версия X-Сервис v{cur_ver}.")
+
+    def _on_upd_failed(self, err: str) -> None:
+        self.btn_check_upd.setEnabled(True)
+        self.upd_progress.setVisible(False)
+        self.upd_status_lbl.setStyleSheet("color: #922B21; font-size: 9pt;")
+        self.upd_status_lbl.setText(err)
+
+    def _install_downloaded_update(self) -> None:
+        if self._downloaded_update_path:
+            self.update_install_requested.emit(self._downloaded_update_path)
+            self.accept()
 
     def _run_backup_now(self) -> None:
         active_year = self.year_edit.text().strip() or "2027"

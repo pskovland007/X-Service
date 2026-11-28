@@ -1738,5 +1738,5 @@ class EmployeeTab(QWidget):
         if not rows:
             QMessageBox.information(self, "Печать", "Нет строк для печати.")
             return
-        dlg = PrintPreviewDialog(rows, parent=self)
+        dlg = PrintPreviewDialog(rows, price_items=self.cache_db.get_price_items(), parent=self)
         dlg.exec()

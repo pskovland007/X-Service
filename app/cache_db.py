@@ -93,6 +93,26 @@ class CacheDB:
                     payload_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS price_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL DEFAULT 'laser_mono',
+                    brand TEXT NOT NULL DEFAULT '',
+                    cartridge TEXT NOT NULL DEFAULT '',
+                    printers TEXT NOT NULL DEFAULT '',
+                    construct_type TEXT NOT NULL DEFAULT 'Всё-в-одном',
+                    yield_pages INTEGER NOT NULL DEFAULT 0,
+                    volume_ml TEXT NOT NULL DEFAULT '',
+                    refill_price INTEGER NOT NULL DEFAULT 0,
+                    refill_orig_price INTEGER NOT NULL DEFAULT 0,
+                    refill_cogs INTEGER NOT NULL DEFAULT 0,
+                    repairs_json TEXT NOT NULL DEFAULT '{}',
+                    is_ours INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    sort_order INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_price_cat_brand ON price_items(category, brand);
                 """
             )
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
@@ -764,3 +784,191 @@ class CacheDB:
                 "models": int(models),
                 "last_sync": last_sync,
             }
+
+    # ---- Price Catalog Management (Прайс) ----
+    def count_price_items(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM price_items").fetchone()[0])
+
+    def ensure_default_price_seeded(self) -> bool:
+        """Seeds the 110 default items once if price_items table is empty."""
+        if self.count_price_items() > 0:
+            return False
+        from app.price_data import DEFAULT_PRICE_ITEMS
+
+        self.replace_all_price_items(DEFAULT_PRICE_ITEMS)
+        return True
+
+    def get_price_items(self, category: str = "", brand: str = "", query: str = "") -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        if brand:
+            clauses.append("brand = ?")
+            params.append(brand)
+        q = (query or "").strip().lower()
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM price_items {where_sql} ORDER BY sort_order ASC, id ASC",
+                params,
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if q:
+                hay = " ".join(
+                    [
+                        str(d.get("brand") or ""),
+                        str(d.get("cartridge") or ""),
+                        str(d.get("printers") or ""),
+                        str(d.get("construct_type") or ""),
+                        str(d.get("note") or ""),
+                    ]
+                ).lower()
+                if q not in hay:
+                    continue
+            out.append(d)
+        return out
+
+    def get_price_brands(self, category: str = "") -> List[str]:
+        with self._connect() as conn:
+            if category:
+                rows = conn.execute(
+                    """
+                    SELECT brand, MIN(sort_order) AS ord
+                    FROM price_items
+                    WHERE category = ? AND brand != ''
+                    GROUP BY brand
+                    ORDER BY ord ASC, brand ASC
+                    """,
+                    (category,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT brand, MIN(sort_order) AS ord
+                    FROM price_items
+                    WHERE brand != ''
+                    GROUP BY brand
+                    ORDER BY ord ASC, brand ASC
+                    """
+                ).fetchall()
+        return [str(r["brand"]) for r in rows]
+
+    def replace_all_price_items(self, items: List[Dict[str, Any]]) -> int:
+        rows_data = []
+        for idx, it in enumerate(items, start=1):
+            repairs = it.get("repairs_json")
+            if repairs is None:
+                repairs = json.dumps(it.get("repairs") or {}, ensure_ascii=False)
+            elif isinstance(repairs, dict):
+                repairs = json.dumps(repairs, ensure_ascii=False)
+            rows_data.append(
+                (
+                    str(it.get("category") or "laser_mono").strip(),
+                    str(it.get("brand") or "Прочие").strip(),
+                    str(it.get("cartridge") or "").strip(),
+                    str(it.get("printers") or "").strip(),
+                    str(it.get("construct_type") or "Всё-в-одном").strip(),
+                    int(it.get("yield_pages") or 0),
+                    str(it.get("volume_ml") or "").strip(),
+                    int(it.get("refill_price") or 0),
+                    int(it.get("refill_orig_price") or 0),
+                    int(it.get("refill_cogs") or 0),
+                    str(repairs),
+                    1 if it.get("is_ours") else 0,
+                    str(it.get("note") or "").strip(),
+                    int(it.get("sort_order") or idx * 10),
+                )
+            )
+        with self._connect() as conn:
+            conn.execute("DELETE FROM price_items")
+            if rows_data:
+                conn.executemany(
+                    """
+                    INSERT INTO price_items (
+                        category, brand, cartridge, printers, construct_type,
+                        yield_pages, volume_ml, refill_price, refill_orig_price,
+                        refill_cogs, repairs_json, is_ours, note, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_data,
+                )
+        return len(rows_data)
+
+    def upsert_price_item(self, item: Dict[str, Any]) -> int:
+        item_id = int(item.get("id") or 0)
+        repairs = item.get("repairs_json")
+        if repairs is None:
+            repairs = json.dumps(item.get("repairs") or {}, ensure_ascii=False)
+        elif isinstance(repairs, dict):
+            repairs = json.dumps(repairs, ensure_ascii=False)
+
+        vals = (
+            str(item.get("category") or "laser_mono").strip(),
+            str(item.get("brand") or "Прочие").strip(),
+            str(item.get("cartridge") or "").strip(),
+            str(item.get("printers") or "").strip(),
+            str(item.get("construct_type") or "Всё-в-одном").strip(),
+            int(item.get("yield_pages") or 0),
+            str(item.get("volume_ml") or "").strip(),
+            int(item.get("refill_price") or 0),
+            int(item.get("refill_orig_price") or 0),
+            int(item.get("refill_cogs") or 0),
+            str(repairs),
+            1 if item.get("is_ours") else 0,
+            str(item.get("note") or "").strip(),
+        )
+        with self._connect() as conn:
+            if item_id > 0:
+                conn.execute(
+                    """
+                    UPDATE price_items SET
+                        category = ?, brand = ?, cartridge = ?, printers = ?, construct_type = ?,
+                        yield_pages = ?, volume_ml = ?, refill_price = ?, refill_orig_price = ?,
+                        refill_cogs = ?, repairs_json = ?, is_ours = ?, note = ?
+                    WHERE id = ?
+                    """,
+                    vals + (item_id,),
+                )
+                return item_id
+            else:
+                max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM price_items").fetchone()[0]
+                cur = conn.execute(
+                    """
+                    INSERT INTO price_items (
+                        category, brand, cartridge, printers, construct_type,
+                        yield_pages, volume_ml, refill_price, refill_orig_price,
+                        refill_cogs, repairs_json, is_ours, note, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    vals + (int(max_ord) + 10,),
+                )
+                return int(cur.lastrowid)
+
+    def delete_price_item(self, item_id: int) -> None:
+        if item_id <= 0:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM price_items WHERE id = ?", (item_id,))
+
+    def replace_pending_price_sync(self, main_file_id: str, main_file_name: str) -> None:
+        """Deduplicates offline 'sync_price' ops so only one full push waits in queue."""
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pending_ops WHERE op_type = 'sync_price'")
+            conn.execute(
+                """
+                INSERT INTO pending_ops (op_type, file_id, file_name, sheet_name, local_record_id, payload_json, created_at)
+                VALUES ('sync_price', ?, ?, 'Прайс', 0, '{}', ?)
+                """,
+                (main_file_id, main_file_name, now_str),
+            )
+
+    def has_pending_price_sync(self) -> bool:
+        with self._connect() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_price'").fetchone()[0]
+            return int(cnt) > 0

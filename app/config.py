@@ -35,6 +35,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "table_prefs": {},
     "window_geometry": {},
     "last_backup_date": "",
+    # Branded A4 Price List Print defaults (all editable in Print dialog!)
+    "price_print_org": "ЭКСЕЛЕНТ-ПСКОВ",
+    "price_print_title": "ПРАЙС-ЛИСТ НА ЗАПРАВКУ И РЕМОНТ КАРТРИДЖЕЙ",
+    "price_print_address": "Псков, ул. Гагарина, д. 9",
+    "price_print_phones": "+7 (8112) 72-24-76, +7 (911) 6-911-911",
+    "price_print_email": "exelent-pskov@mail.ru",
+    "price_print_web": "exelent-pskov.ru • vk.com/exelentpskov",
+    "price_print_footer": "Цены указаны в рублях. Работаем с физическими и юридическими лицами. Гарантия на все выполненные работы.",
 }
 
 
@@ -224,7 +232,6 @@ class AppConfig:
         self.save()
         return True
 
-    # ---- Offline unique number reserve (Variant A) ----
     def get_reserved_numbers(self) -> List[int]:
         raw = self.data.get("reserved_numbers") or []
         nums = []
@@ -257,7 +264,6 @@ class AppConfig:
         self.data["reserved_numbers"] = []
         self.save()
 
-    # ---- Persistent column widths & table display prefs ----
     def get_column_widths(self, table_key: str) -> List[int]:
         cw = self.data.get("column_widths") or {}
         vals = cw.get(table_key) or []

@@ -108,9 +108,28 @@ def build_print_html(
 
 
 class PrintPreviewDialog(QDialog):
-    def __init__(self, rows: List[Dict[str, Any]], default_title: str = "", parent=None):
+    def __init__(
+        self,
+        rows: List[Dict[str, Any]],
+        default_title: str = "",
+        price_items: List[Dict[str, Any]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
-        self.rows = rows
+        if price_items:
+            from app.price_data import estimate_record_sale_price
+
+            enriched = []
+            for r in rows:
+                copy_r = dict(r)
+                if not copy_r.get("sale_price"):
+                    est = estimate_record_sale_price(copy_r, price_items)
+                    if est > 0:
+                        copy_r["sale_price"] = est
+                enriched.append(copy_r)
+            self.rows = enriched
+        else:
+            self.rows = rows
         self.setWindowTitle(f"Печать / PDF ({len(rows)} строк)")
         self.resize(860, 620)
 
@@ -152,7 +171,7 @@ class PrintPreviewDialog(QDialog):
         self.chk_comments.toggled.connect(self._refresh_preview)
 
         self.chk_prices = QCheckBox("Показать продажную стоимость")
-        self.chk_prices.setToolTip("Расчёт цен подключится на следующем этапе (вкладка Прайс)")
+        self.chk_prices.setToolTip("Автоматический расчёт стоимости по актуальной вкладке «Прайс»")
         self.chk_prices.toggled.connect(self._refresh_preview)
 
         self.chk_totals = QCheckBox("Строка «Итого»")

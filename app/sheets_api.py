@@ -38,6 +38,28 @@ DETAILS_HEADERS = [
 ]
 
 COUNTER_SHEET_NAME = "Счётчик"
+PRICE_SHEET_NAME = "Прайс"
+PRICE_HEADERS = [
+    "Категория",
+    "Производитель",
+    "Картридж",
+    "Модели аппаратов",
+    "Конструкция",
+    "Ресурс",
+    "Объём",
+    "Заправка",
+    "Заправка (ориг.)",
+    "Барабан",
+    "Ракель",
+    "Ролик заряда",
+    "Дозирующее",
+    "Магн. вал",
+    "Чип",
+    "Полный",
+    "Примечание",
+    "Наш",
+    "Себестоимость_JSON",
+]
 SERVICE_SHEETS = {"Настройки", "Справочники", "Прайс", "Отчёты", DETAILS_SHEET_NAME, COUNTER_SHEET_NAME}
 
 WEAR_TEXT_MAP = {
@@ -931,6 +953,152 @@ class SheetsClient:
             )
         sh.batch_update({"requests": requests_body})
 
+    # ---- Price Sheet Sync (`Прайс` in Main Spreadsheet) ----
+    def ensure_price_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+        try:
+            ws = sh.worksheet(PRICE_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=PRICE_SHEET_NAME, rows=300, cols=len(PRICE_HEADERS))
+            ws.update(range_name="A1:S1", values=[PRICE_HEADERS], value_input_option="USER_ENTERED")
+        return ws
+
+    def push_price_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        from app.price_data import CATEGORY_LABELS, parse_repairs_json
+
+        items = cache_db.get_price_items()
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_price_sheet(sh)
+
+        rows_out: List[List[Any]] = [PRICE_HEADERS]
+        for it in items:
+            cat_code = str(it.get("category") or "laser_mono")
+            cat_label = CATEGORY_LABELS.get(cat_code, "Лазерные Ч/Б")
+            repairs = parse_repairs_json(it.get("repairs_json") or it.get("repairs"))
+
+            def _rep_cell(rkey: str) -> Any:
+                if cat_code == "inkjet":
+                    return ""
+                entry = repairs.get(rkey) or {}
+                if entry.get("enabled") and int(entry.get("price") or 0) > 0:
+                    return int(entry["price"])
+                return ""
+
+            cogs_obj = {
+                "refill_cogs": int(it.get("refill_cogs") or 0),
+                "repairs_cogs": {k: int((repairs.get(k) or {}).get("cogs") or 0) for k in repairs},
+            }
+            has_cogs = cogs_obj["refill_cogs"] > 0 or any(v > 0 for v in cogs_obj["repairs_cogs"].values())
+            cogs_str = json.dumps(cogs_obj, ensure_ascii=False) if has_cogs else ""
+
+            rows_out.append(
+                [
+                    cat_label,
+                    str(it.get("brand") or ""),
+                    str(it.get("cartridge") or ""),
+                    str(it.get("printers") or ""),
+                    str(it.get("construct_type") or ""),
+                    int(it.get("yield_pages") or 0) or "",
+                    str(it.get("volume_ml") or ""),
+                    int(it.get("refill_price") or 0) or "",
+                    int(it.get("refill_orig_price") or 0) or "",
+                    _rep_cell("drum"),
+                    _rep_cell("blade"),
+                    _rep_cell("pcr"),
+                    _rep_cell("doctor"),
+                    _rep_cell("mag_roller"),
+                    _rep_cell("chip"),
+                    _rep_cell("full"),
+                    str(it.get("note") or ""),
+                    "Да" if it.get("is_ours") else "",
+                    cogs_str,
+                ]
+            )
+
+        needed_rows = max(len(rows_out) + 20, 150)
+        if ws.row_count < needed_rows:
+            ws.resize(rows=needed_rows, cols=len(PRICE_HEADERS))
+        elif ws.col_count < len(PRICE_HEADERS):
+            ws.resize(rows=ws.row_count, cols=len(PRICE_HEADERS))
+
+        ws.clear()
+        ws.update(range_name=f"A1:S{len(rows_out)}", values=rows_out, value_input_option="USER_ENTERED")
+        return len(items)
+
+    def sync_price_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        from app.price_data import CATEGORY_BY_LABEL
+
+        # If local edits are waiting to be pushed, do not overwrite them!
+        if cache_db.has_pending_price_sync():
+            return cache_db.count_price_items()
+
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_price_sheet(sh)
+        values = _retry_on_quota(lambda: ws.get("A2:S", value_render_option="FORMATTED_VALUE")) or []
+
+        # If Google Sheet `Прайс` is brand new / empty, seed local defaults and upload them once!
+        if not values or all(not any(str(c).strip() for c in r) for r in values):
+            cache_db.ensure_default_price_seeded()
+            return self.push_price_sheet(main_table, cache_db)
+
+        def _parse_int(raw: Any) -> int:
+            s = re.sub(r"[^0-9]", "", str(raw or ""))
+            return int(s) if s else 0
+
+        parsed_items: List[Dict[str, Any]] = []
+        repair_keys_order = ("drum", "blade", "pcr", "doctor", "mag_roller", "chip", "full")
+
+        for idx, row in enumerate(values, start=1):
+            padded = list(row) + [""] * max(0, 19 - len(row))
+            cart = padded[2].strip()
+            if not cart:
+                continue
+            cat_raw = padded[0].strip().lower()
+            cat_code = CATEGORY_BY_LABEL.get(cat_raw, "laser_mono")
+            if cat_raw in ("laser_mono", "laser_color", "inkjet"):
+                cat_code = cat_raw
+
+            cogs_raw = padded[18].strip()
+            cogs_data: Dict[str, Any] = {}
+            if cogs_raw:
+                try:
+                    cogs_data = json.loads(cogs_raw)
+                except Exception:
+                    cogs_data = {}
+            repairs_cogs = cogs_data.get("repairs_cogs") or {}
+
+            repairs: Dict[str, Dict[str, Any]] = {}
+            if cat_code != "inkjet":
+                for offset, rkey in enumerate(repair_keys_order):
+                    pv = _parse_int(padded[9 + offset])
+                    repairs[rkey] = {
+                        "enabled": pv > 0,
+                        "price": pv,
+                        "cogs": int(repairs_cogs.get(rkey) or 0),
+                    }
+
+            parsed_items.append(
+                {
+                    "category": cat_code,
+                    "brand": padded[1].strip() or "Прочие",
+                    "cartridge": cart,
+                    "printers": padded[3].strip(),
+                    "construct_type": padded[4].strip() or ("Струйный" if cat_code == "inkjet" else "Всё-в-одном"),
+                    "yield_pages": _parse_int(padded[5]),
+                    "volume_ml": padded[6].strip(),
+                    "refill_price": _parse_int(padded[7]),
+                    "refill_orig_price": _parse_int(padded[8]),
+                    "refill_cogs": int(cogs_data.get("refill_cogs") or 0),
+                    "repairs_json": json.dumps(repairs, ensure_ascii=False),
+                    "is_ours": padded[17].strip().lower() in ("да", "1", "true", "yes", "+", "★"),
+                    "note": padded[16].strip(),
+                    "sort_order": idx * 10,
+                }
+            )
+
+        if parsed_items:
+            return cache_db.replace_all_price_items(parsed_items)
+        return cache_db.count_price_items()
+
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         ops = cache_db.get_pending_ops()
         if not ops:
@@ -968,6 +1136,8 @@ class SheetsClient:
                     if target_row >= 2:
                         self.delete_work_record(tbl, sheet_name, target_row)
                         deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                elif op_type == "sync_price":
+                    self.push_price_sheet(tbl, cache_db)
                 elif op_type == "set_billed":
                     billed = bool(payload.get("billed", True))
                     rec_ids = payload.get("record_ids") or []
