@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.cache_db import is_individual_client
 from app.config import AppConfig
 from app.widgets import (
     FL_DISPLAY,
@@ -33,10 +34,11 @@ from app.widgets import (
 
 
 class InfoDialog(QDialog):
-    """`ℹ Инфо` card with view mode + FULL interactive work/repair editor."""
+    """`ℹ Инфо` card with view mode, Delete button (moved from toolbar!), and full work/repair editor."""
 
     show_history_requested = Signal(str)
     record_edited = Signal(dict)
+    delete_requested = Signal(dict)
 
     def __init__(
         self,
@@ -59,7 +61,7 @@ class InfoDialog(QDialog):
 
         num_title = f"№ {record.get('number')}" if record.get("number") else "без №"
         self.setWindowTitle(f"Инфо — {record.get('cartridge') or 'Запись'} ({num_title})")
-        self.resize(620, 500)
+        self.resize(630, 500)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -115,7 +117,7 @@ class InfoDialog(QDialog):
 
         dtype = "Струйный (без №)" if self.details.get("type") == "inkjet" else "Лазерный"
         org_txt = str(self.record.get("org") or "—")
-        if org_txt.lower() == "фл":
+        if is_individual_client(org_txt):
             org_txt = FL_DISPLAY
 
         form.addRow("Клиент:", self._val_label(f"<b>{org_txt}</b>"))
@@ -132,7 +134,6 @@ class InfoDialog(QDialog):
             self._val_label(f"{self.record.get('master') or '—'}  •  {self.record.get('date_str') or '—'}"),
         )
 
-        # Engineer-only materials block (Toner is ONLY shown here!)
         mat_lines = []
         if self.details.get("toner"):
             mat_lines.append(f"Тонер: <b>{self.details['toner']}</b>")
@@ -145,7 +146,6 @@ class InfoDialog(QDialog):
         if mat_lines:
             form.addRow("Для инженера:", self._val_label("<br>".join(mat_lines), wrap=True))
 
-        # Wear state row with 3 colored stars
         wear = int(self.record.get("wear") or 0)
         wear_row = QHBoxLayout()
         wear_row.setContentsMargins(0, 0, 0, 0)
@@ -173,7 +173,7 @@ class InfoDialog(QDialog):
             c_lay.setSpacing(10)
             ico = QLabel()
             ico.setPixmap(make_alert_icon(24).pixmap(24, 24))
-            c_txt = QLabel(f"<b>Важный комментарий для клиента:</b><br>{comment}")
+            c_txt = QLabel(f"<b>Комментарий для клиента:</b><br>{comment}")
             c_txt.setWordWrap(True)
             c_txt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             c_txt.setStyleSheet("color: #7E3507; border: none; background: transparent;")
@@ -190,9 +190,17 @@ class InfoDialog(QDialog):
             btn_row.addWidget(btn_hist)
 
         if self.can_edit:
-            btn_edit = QPushButton("Редактировать запись")
+            btn_edit = QPushButton("Редактировать")
             btn_edit.clicked.connect(lambda: self.stack.setCurrentIndex(1))
             btn_row.addWidget(btn_edit)
+
+            btn_del = QPushButton("Удалить запись")
+            btn_del.setStyleSheet(
+                "QPushButton { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; font-weight: 600; }"
+                "QPushButton:hover { background: #FADBD8; }"
+            )
+            btn_del.clicked.connect(self._request_delete)
+            btn_row.addWidget(btn_del)
 
         btn_row.addStretch()
         btn_close = QPushButton("Закрыть")
@@ -215,11 +223,10 @@ class InfoDialog(QDialog):
         form.setContentsMargins(12, 10, 12, 10)
 
         org_val = str(self.record.get("org") or "")
-        self.ed_org = QLineEdit(FL_DISPLAY if org_val.lower() == "фл" else org_val)
+        self.ed_org = QLineEdit(FL_DISPLAY if is_individual_client(org_val) else org_val)
         self.ed_cart = QLineEdit(str(self.record.get("cartridge") or ""))
         self.ed_num = QLineEdit(str(self.record.get("number") or ""))
 
-        # Type selector
         type_row = QHBoxLayout()
         self.ed_rb_laser = QRadioButton("Лазерный")
         self.ed_rb_inkjet = QRadioButton("Струйный (без №)")
@@ -230,7 +237,6 @@ class InfoDialog(QDialog):
         type_row.addWidget(self.ed_rb_inkjet)
         type_row.addStretch()
 
-        # Works stack: Laser vs Inkjet with full checkboxes so user can add/remove works!
         work_low = str(self.record.get("work") or "").lower()
         existing_parts_low = {p.lower() for p in (self.details.get("parts") or [])}
         existing_flags_low = {f.lower() for f in (self.details.get("flags") or [])}
@@ -251,6 +257,11 @@ class InfoDialog(QDialog):
         self.ed_l_toner.addItems(list(self.config.get("toners") or ["ХБ", "Handan", "SC", "3190", "Cactus"]))
         if self.details.get("toner"):
             self.ed_l_toner.setCurrentText(str(self.details["toner"]))
+
+        self.ed_l_chip = QCheckBox("Чип")
+        self.ed_l_chip.setChecked(
+            bool(self.details.get("chip")) or ("чип" in existing_parts_low) or ("чип" in work_low)
+        )
         self.ed_l_full = QCheckBox("Полный")
         self.ed_l_full.setChecked(
             "полный" in existing_flags_low or "полный" in work_low or "замена полностью" in work_low
@@ -263,7 +274,8 @@ class InfoDialog(QDialog):
         l_top.addWidget(self.ed_l_refill)
         l_top.addWidget(QLabel("Тонер:"))
         l_top.addWidget(self.ed_l_toner)
-        l_top.addSpacing(8)
+        l_top.addWidget(self.ed_l_chip)
+        l_top.addSpacing(6)
         l_top.addWidget(self.ed_l_full)
         l_top.addWidget(self.ed_l_new)
         l_top.addWidget(self.ed_l_writeoff)
@@ -275,6 +287,8 @@ class InfoDialog(QDialog):
         p_flow = FlowLayout(parts_frame, margin=6, h_spacing=10, v_spacing=4)
         self.ed_repair_cbs: List[QCheckBox] = []
         for pname in list(self.config.get("repair_parts") or []):
+            if str(pname).strip().lower() == "чип":
+                continue
             cb = QCheckBox(pname)
             if pname.lower() in existing_parts_low or pname.lower() in work_low:
                 cb.setChecked(True)
@@ -406,9 +420,20 @@ class InfoDialog(QDialog):
             self.show_history_requested.emit(num)
             self.accept()
 
+    def _request_delete(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Удаление записи",
+            "Удалить эту запись? (Отменить можно по Ctrl+Z)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.delete_requested.emit(dict(self.record))
+            self.accept()
+
     def _save_edits(self) -> None:
         org_raw = self.ed_org.text().strip()
-        org = "фл" if org_raw.lower() in ("фл", "физ. лицо", "физ. лицо (фл)") else org_raw
+        org = FL_DISPLAY if is_individual_client(org_raw) else org_raw
         cart = self.ed_cart.text().strip()
         is_laser = self.ed_rb_laser.isChecked()
         num = self.ed_num.text().strip() if is_laser else ""
@@ -423,6 +448,9 @@ class InfoDialog(QDialog):
                 toner_val = self.ed_l_toner.currentText().strip()
                 if toner_val:
                     new_details["toner"] = toner_val
+            if self.ed_l_chip.isChecked():
+                work_parts.append("Чип")
+                new_details["chip"] = True
             parts = [cb.text() for cb in self.ed_repair_cbs if cb.isChecked()]
             work_parts.extend(parts)
             new_details["parts"] = parts

@@ -1,12 +1,15 @@
 import math
-from typing import List, Optional
+import re
+from typing import Callable, List, Optional, Set
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QDate, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QPolygonF, QTextCharFormat
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
+    QCalendarWidget,
+    QCheckBox,
     QDateEdit,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLayout,
@@ -14,10 +17,10 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
-    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -28,7 +31,45 @@ WEAR_LABELS = {
     1: "Удовлетворительное",
 }
 
-FL_DISPLAY = "Физ. лицо (фл)"
+FL_DISPLAY = "Физ. лицо"
+
+
+def parse_flexible_date(date_str: str) -> Optional[QDate]:
+    """Parses dd.MM.yyyy, d.M.yyyy, MM/dd/yyyy, M/d/yyyy, and yyyy-MM-dd."""
+    s = (date_str or "").strip()
+    if not s:
+        return None
+
+    # dd.MM.yyyy or dd.MM.yy
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$", s)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 100:
+            y += 2000
+        qd = QDate(y, mo, d)
+        return qd if qd.isValid() else None
+
+    # MM/dd/yyyy (common US Google Sheets export format seen in archive sheets like 10/20/2026)
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})$", s)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 100:
+            y += 2000
+        # If first number > 12, it's dd/MM/yyyy; otherwise standard Google MM/dd/yyyy
+        if a > 12:
+            qd = QDate(y, b, a)
+        else:
+            qd = QDate(y, a, b)
+        return qd if qd.isValid() else None
+
+    # yyyy-MM-dd
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        qd = QDate(y, mo, d)
+        return qd if qd.isValid() else None
+
+    return None
 
 
 def _star_polygon(cx: float, cy: float, r_outer: float, r_inner: float) -> QPolygonF:
@@ -208,7 +249,6 @@ class CartridgeAlertDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
 
-        # Draw cell background / selection highlight without text
         opt.text = ""
         style = opt.widget.style() if opt.widget else QApplication.style()
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
@@ -369,10 +409,277 @@ class FlowLayout(QLayout):
         return y + line_h - rect.y() + m.bottom()
 
 
+class RepairPopupButton(QPushButton):
+    """
+    Floating popup button for Repair checkboxes.
+    Floats OVER the table (Qt.WindowType.Popup) so opening/closing NEVER shifts the table layout!
+    """
+
+    add_part_requested = Signal()
+    selection_changed = Signal()
+
+    def __init__(self, title: str = "Ремонт", parent: Optional[QWidget] = None):
+        super().__init__(f"{title} ▾", parent)
+        self._base_title = title
+        self._checkboxes: List[QCheckBox] = []
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setProperty("repairMenuBtn", True)
+
+        self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup.setObjectName("FloatingPopup")
+        self._popup.setStyleSheet(
+            """
+            QFrame#FloatingPopup {
+                background-color: #FFFFFF;
+                border: 1.5px solid #198744;
+                border-radius: 7px;
+            }
+            """
+        )
+        self._popup_lay = QVBoxLayout(self._popup)
+        self._popup_lay.setContentsMargins(10, 8, 10, 8)
+        self._popup_lay.setSpacing(6)
+
+        self._grid_host = QWidget()
+        self._flow = FlowLayout(self._grid_host, margin=2, h_spacing=12, v_spacing=6)
+        self._popup_lay.addWidget(self._grid_host)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 2, 0, 0)
+        self._btn_add_part = QPushButton("+ Добавить деталь")
+        self._btn_add_part.setProperty("smallBtn", True)
+        self._btn_add_part.clicked.connect(self._on_add_part)
+        self._btn_clear = QPushButton("Сбросить")
+        self._btn_clear.setProperty("smallBtn", True)
+        self._btn_clear.clicked.connect(self.clear_selection)
+        bottom_row.addWidget(self._btn_add_part)
+        bottom_row.addStretch()
+        bottom_row.addWidget(self._btn_clear)
+        self._popup_lay.addLayout(bottom_row)
+
+        self.clicked.connect(self._toggle_popup)
+
+    def set_parts(self, parts: List[str], keep_checked: bool = True) -> None:
+        prev = {cb.text().lower() for cb in self._checkboxes if cb.isChecked()} if keep_checked else set()
+        while self._flow.count():
+            item = self._flow.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._checkboxes.clear()
+
+        for name in parts:
+            clean = str(name or "").strip()
+            if not clean:
+                continue
+            cb = QCheckBox(clean)
+            if clean.lower() in prev:
+                cb.setChecked(True)
+            cb.toggled.connect(self._on_cb_toggled)
+            self._checkboxes.append(cb)
+            self._flow.addWidget(cb)
+
+        self._update_button_label()
+
+    def selected_parts(self) -> List[str]:
+        return [cb.text() for cb in self._checkboxes if cb.isChecked()]
+
+    def set_selected_parts(self, names: List[str]) -> None:
+        target_low = {str(n).strip().lower() for n in names}
+        for cb in self._checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(cb.text().lower() in target_low)
+            cb.blockSignals(False)
+        self._update_button_label()
+
+    def check_by_name(self, name: str) -> None:
+        low = (name or "").strip().lower()
+        for cb in self._checkboxes:
+            if cb.text().lower() == low:
+                cb.setChecked(True)
+                break
+        self._update_button_label()
+
+    def clear_selection(self) -> None:
+        for cb in self._checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+        self._update_button_label()
+        self.selection_changed.emit()
+
+    def _on_cb_toggled(self, _checked: bool) -> None:
+        self._update_button_label()
+        self.selection_changed.emit()
+
+    def _on_add_part(self) -> None:
+        self._popup.hide()
+        self.add_part_requested.emit()
+
+    def _update_button_label(self) -> None:
+        cnt = len(self.selected_parts())
+        if cnt > 0:
+            self.setText(f"{self._base_title} ({cnt}) ▾")
+            self.setStyleSheet(
+                "QPushButton { background-color: #EAFAF1; color: #145A32; border: 1.5px solid #198744; font-weight: 700; }"
+                "QPushButton:hover { background-color: #D4EFDF; }"
+            )
+            self.setToolTip("Выбрано: " + ", ".join(self.selected_parts()))
+        else:
+            self.setText(f"{self._base_title} ▾")
+            self.setStyleSheet("")
+            self.setToolTip("Открыть список работ по ремонту (не смещает таблицу)")
+
+    def _toggle_popup(self) -> None:
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        popup_w = 370
+        self._grid_host.setFixedWidth(popup_w - 22)
+        h_needed = self._flow.heightForWidth(popup_w - 22) + 56
+        pos = self.mapToGlobal(QPoint(0, self.height() + 3))
+        # Keep popup inside screen right edge
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + popup_w > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - popup_w - 4))
+        self._popup.setGeometry(pos.x(), pos.y(), popup_w, max(96, h_needed))
+        self._popup.show()
+
+
+class CalendarJumpButton(QPushButton):
+    """Compact calendar popup button for jumping directly to any day in the sheet."""
+
+    date_selected = Signal(QDate)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__("📅 Календарь", parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Открыть календарь и перейти к выбранному дню")
+
+        self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup.setObjectName("CalPopup")
+        self._popup.setStyleSheet(
+            "QFrame#CalPopup { background: #FFFFFF; border: 1.5px solid #198744; border-radius: 7px; }"
+        )
+        p_lay = QVBoxLayout(self._popup)
+        p_lay.setContentsMargins(6, 6, 6, 6)
+        p_lay.setSpacing(4)
+
+        self._cal = QCalendarWidget()
+        self._cal.setGridVisible(True)
+        self._cal.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
+        self._cal.clicked.connect(self._on_date_clicked)
+        p_lay.addWidget(self._cal)
+
+        self._highlighted_dates: Set[QDate] = set()
+        self._latest_date: Optional[QDate] = None
+        self.clicked.connect(self._toggle_popup)
+
+    def set_available_dates(self, date_strings: List[str]) -> None:
+        # Clear previous highlights
+        default_fmt = QTextCharFormat()
+        for old_d in self._highlighted_dates:
+            self._cal.setDateTextFormat(old_d, default_fmt)
+        self._highlighted_dates.clear()
+
+        hl_fmt = QTextCharFormat()
+        hl_fmt.setBackground(QBrush(QColor("#D4EFDF")))
+        hl_fmt.setForeground(QBrush(QColor("#145A32")))
+        hl_fmt.setFontWeight(QFont.Weight.Bold)
+
+        latest: Optional[QDate] = None
+        for ds in date_strings:
+            qd = parse_flexible_date(ds)
+            if qd and qd.isValid():
+                self._highlighted_dates.add(qd)
+                self._cal.setDateTextFormat(qd, hl_fmt)
+                if latest is None or qd > latest:
+                    latest = qd
+
+        self._latest_date = latest
+        if latest is not None:
+            self._cal.setSelectedDate(latest)
+            self._cal.setCurrentPage(latest.year(), latest.month())
+
+    def _toggle_popup(self) -> None:
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        if self._latest_date is not None:
+            self._cal.setCurrentPage(self._latest_date.year(), self._latest_date.month())
+        pos = self.mapToGlobal(QPoint(0, self.height() + 3))
+        self._popup.adjustSize()
+        self._popup.move(pos)
+        self._popup.show()
+
+    def _on_date_clicked(self, qdate: QDate) -> None:
+        self._popup.hide()
+        self.setText(f"📅 {qdate.toString('dd.MM.yyyy')}")
+        self.date_selected.emit(qdate)
+
+    def reset_label(self) -> None:
+        self.setText("📅 Календарь")
+
+
+class InlineNumberPopup(QFrame):
+    """Tiny floating popup over a table '№' cell: type manually or press '+ Новый №'."""
+
+    number_confirmed = Signal(str)
+
+    def __init__(self, initial_num: str, grab_new_number_cb: Callable[[], Optional[int]], parent=None):
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._grab_cb = grab_new_number_cb
+        self.setObjectName("InlineNumPopup")
+        self.setStyleSheet(
+            "QFrame#InlineNumPopup { background: #FFFFFF; border: 1.5px solid #198744; border-radius: 6px; }"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 5, 6, 5)
+        lay.setSpacing(5)
+
+        self.edit = QLineEdit(initial_num or "")
+        self.edit.setPlaceholderText("№ картриджа")
+        self.edit.setFixedWidth(96)
+        self.edit.returnPressed.connect(self._accept_manual)
+
+        btn_new = QPushButton("+ Новый №")
+        btn_new.setObjectName("AccentSecondaryBtn")
+        btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_new.clicked.connect(self._use_new_number)
+
+        btn_ok = QPushButton("✓")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.setFixedWidth(30)
+        btn_ok.clicked.connect(self._accept_manual)
+
+        lay.addWidget(self.edit)
+        lay.addWidget(btn_new)
+        lay.addWidget(btn_ok)
+
+    def show_at(self, global_pos: QPoint) -> None:
+        self.adjustSize()
+        self.move(global_pos)
+        self.show()
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def _accept_manual(self) -> None:
+        val = self.edit.text().strip()
+        self.hide()
+        self.number_confirmed.emit(val)
+
+    def _use_new_number(self) -> None:
+        num = self._grab_cb()
+        if num is not None:
+            self.hide()
+            self.number_confirmed.emit(str(num))
+
+
 class LiveSearchBox(QWidget):
     """
-    Bulletproof live-search input with pinned top items (e.g. 'Физ. лицо (фл)')
-    and instant substring filtering popup that never steals keyboard focus.
+    Live-search input with pinned top items (e.g. 'Физ. лицо'),
+    popularity-ordered substring filtering, and optional select-all on focus/click.
     """
 
     textChanged = Signal(str)
@@ -382,11 +689,13 @@ class LiveSearchBox(QWidget):
         self,
         placeholder: str = "",
         pinned_items: Optional[List[str]] = None,
+        select_all_on_focus: bool = False,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self._pinned: List[str] = list(pinned_items or [])
         self._all_items: List[str] = []
+        self._select_all_on_focus: bool = select_all_on_focus
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -405,7 +714,6 @@ class LiveSearchBox(QWidget):
         lay.addWidget(self.line_edit, 1)
         lay.addWidget(self.drop_btn)
 
-        # Frameless non-activating popup list
         self.popup = QListWidget(None)
         self.popup.setWindowFlags(
             Qt.WindowType.Tool
@@ -478,7 +786,7 @@ class LiveSearchBox(QWidget):
         q = (query or "").strip().lower()
         self.popup.clear()
 
-        matches: List[tuple] = []  # (text, is_pinned)
+        matches: List[tuple] = []
         if show_all or not q:
             for p in self._pinned:
                 matches.append((p, True))
@@ -486,20 +794,23 @@ class LiveSearchBox(QWidget):
                 matches.append((it, False))
         else:
             for p in self._pinned:
-                if q in p.lower() or ("фл" in p.lower() and q in ("фл", "физ", "физ.", "физлицо")):
+                if q in p.lower() or ("физ" in p.lower() and q in ("фл", "физ", "физ.", "физлицо")):
                     matches.append((p, True))
-            starts = []
-            contains = []
+
+            # Strictly preserve popularity order (self._all_items is sorted by total DB frequency DESC!)
+            # Put exact match first if any, then ALL matching items in popularity order!
+            exact = []
+            popular_matches = []
             for it in self._all_items:
                 low = it.lower()
-                if low.startswith(q):
-                    starts.append((it, False))
+                if low == q:
+                    exact.append((it, False))
                 elif q in low:
-                    contains.append((it, False))
-                if len(starts) + len(contains) >= 60:
+                    popular_matches.append((it, False))
+                if len(exact) + len(popular_matches) >= 60:
                     break
-            matches.extend(starts)
-            matches.extend(contains)
+            matches.extend(exact)
+            matches.extend(popular_matches)
 
         if not matches:
             self.popup.hide()
@@ -537,11 +848,17 @@ class LiveSearchBox(QWidget):
     def eventFilter(self, obj, event) -> bool:
         if obj is self.line_edit:
             etype = event.type()
-            if etype == QEvent.Type.KeyPress:
+            if etype == QEvent.Type.FocusIn and self._select_all_on_focus:
+                if self.line_edit.text():
+                    QTimer.singleShot(0, self.line_edit.selectAll)
+            elif etype == QEvent.Type.KeyPress:
                 key = event.key()
                 if key == Qt.Key.Key_Down:
                     if not self.popup.isVisible():
-                        self._populate_and_show(query=self.line_edit.text(), show_all=(not self.line_edit.text().strip()))
+                        self._populate_and_show(
+                            query=self.line_edit.text(),
+                            show_all=(not self.line_edit.text().strip()),
+                        )
                     else:
                         nxt = min(self.popup.count() - 1, self.popup.currentRow() + 1)
                         self.popup.setCurrentRow(nxt)
@@ -604,7 +921,6 @@ class ArrowTabNavigator(QObject):
                 if idx < 0:
                     return False
 
-                # For QLineEdit, only jump when cursor is at the edge (or text empty/all selected)
                 if isinstance(obj, QLineEdit):
                     txt = obj.text()
                     pos = obj.cursorPosition()
@@ -618,11 +934,9 @@ class ArrowTabNavigator(QObject):
                             return False
                         return self._move(idx, -1)
 
-                # For QDateEdit, keep Left/Right inside date sections unless at boundaries? Better: allow jump with Ctrl or direct for non-date
                 if isinstance(obj, QDateEdit):
                     return False
 
-                # For checkboxes, buttons, combos -> jump directly
                 return self._move(idx, +1 if key == Qt.Key.Key_Right else -1)
         return super().eventFilter(obj, event)
 

@@ -7,6 +7,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.paths import get_db_path
 
+FL_SYNONYMS = {"фл", "физ. лицо", "физ лицо", "физ. лицо (фл)", "физлицо"}
+
+
+def is_individual_client(name: str) -> bool:
+    return (name or "").strip().lower() in FL_SYNONYMS
+
 
 class CacheDB:
     def __init__(self, db_path: Optional[Path] = None):
@@ -87,7 +93,6 @@ class CacheDB:
                 );
                 """
             )
-            # Safe schema migrations from v0.1.0 / v0.1.1
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
             if "pending" not in rec_cols:
                 conn.execute("ALTER TABLE records ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
@@ -99,6 +104,29 @@ class CacheDB:
             mod_cols = {row["name"] for row in conn.execute("PRAGMA table_info(catalog_models)").fetchall()}
             if "usage_count" not in mod_cols:
                 conn.execute("ALTER TABLE catalog_models ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 1")
+
+    def _recalculate_catalog_counts(self, conn: sqlite3.Connection) -> None:
+        """Sums total usage frequencies across ALL loaded sheets so popular items are strictly at the top."""
+        # Update org counts across all records (case-insensitive grouping)
+        conn.execute(
+            """
+            UPDATE catalog_orgs
+            SET usage_count = COALESCE(
+                (SELECT COUNT(*) FROM records WHERE records.org_lower = catalog_orgs.org_lower),
+                1
+            )
+            """
+        )
+        # Update model counts across all records (case-insensitive grouping)
+        conn.execute(
+            """
+            UPDATE catalog_models
+            SET usage_count = COALESCE(
+                (SELECT COUNT(*) FROM records WHERE records.cartridge_lower = catalog_models.model_lower),
+                1
+            )
+            """
+        )
 
     def replace_sheet_records(
         self,
@@ -151,7 +179,7 @@ class CacheDB:
                     0,
                 )
             )
-            if org and org.lower() not in ("фл", "физ. лицо", "физ. лицо (фл)"):
+            if org and not is_individual_client(org):
                 org_counts[org] += 1
             if cart:
                 model_counts[cart] += 1
@@ -195,24 +223,16 @@ class CacheDB:
 
             if org_counts:
                 conn.executemany(
-                    """
-                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(org) DO UPDATE SET
-                        usage_count = MAX(catalog_orgs.usage_count, excluded.usage_count)
-                    """,
+                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)",
                     [(o, o.lower(), cnt) for o, cnt in org_counts.items()],
                 )
             if model_counts:
                 conn.executemany(
-                    """
-                    INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(model) DO UPDATE SET
-                        usage_count = MAX(catalog_models.usage_count, excluded.usage_count)
-                    """,
+                    "INSERT OR IGNORE INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, ?)",
                     [(m, m.lower(), int(model_inkjet.get(m, 0)), cnt) for m, cnt in model_counts.items()],
                 )
+
+            self._recalculate_catalog_counts(conn)
 
         return len(rows_to_insert)
 
@@ -271,7 +291,7 @@ class CacheDB:
             )
             local_id = int(cur.lastrowid)
 
-            if org and org.lower() not in ("фл", "физ. лицо", "физ. лицо (фл)"):
+            if org and not is_individual_client(org):
                 conn.execute(
                     """
                     INSERT INTO catalog_orgs (org, org_lower, usage_count)
@@ -356,7 +376,7 @@ class CacheDB:
                     record_id,
                 ),
             )
-            if org and org.lower() not in ("фл", "физ. лицо", "физ. лицо (фл)"):
+            if org and not is_individual_client(org):
                 conn.execute(
                     "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
                     (org, org.lower()),
@@ -401,6 +421,23 @@ class CacheDB:
             )
             return int(cur.lastrowid)
 
+    def update_pending_add_payload(self, local_record_id: int, new_payload: Dict[str, Any]) -> bool:
+        """If an added row is still in pending queue, update its queued payload directly."""
+        if local_record_id <= 0:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM pending_ops WHERE local_record_id = ? AND op_type = 'add_record' ORDER BY id DESC LIMIT 1",
+                (local_record_id,),
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                "UPDATE pending_ops SET payload_json = ? WHERE id = ?",
+                (json.dumps(new_payload, ensure_ascii=False), row["id"]),
+            )
+            return True
+
     def remove_pending_ops_for_record(self, local_record_id: int) -> int:
         if local_record_id <= 0:
             return 0
@@ -436,7 +473,6 @@ class CacheDB:
                 "SELECT row_count FROM sync_meta WHERE file_id = ? AND sheet_name = ? AND is_archive = 1",
                 (file_id, sheet_name),
             ).fetchone()
-            # Only treat as synced if it actually loaded > 0 rows
             return row is not None and int(row["row_count"] or 0) > 0
 
     def get_distinct_sheets(self, file_id: str = "") -> List[str]:
@@ -567,16 +603,16 @@ class CacheDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # ---- Catalog Management (Directories / Справочники) ----
+    # ---- Catalog Management (Справочники) ----
     def get_all_orgs(self, by_frequency: bool = True) -> List[str]:
         order = "ORDER BY usage_count DESC, org_lower ASC" if by_frequency else "ORDER BY org_lower ASC"
         with self._connect() as conn:
             rows = conn.execute(f"SELECT org FROM catalog_orgs {order}").fetchall()
-            return [r["org"] for r in rows]
+            return [r["org"] for r in rows if not is_individual_client(r["org"])]
 
     def upsert_org(self, org: str) -> None:
         val = (org or "").strip()
-        if not val or val.lower() in ("фл", "физ. лицо", "физ. лицо (фл)"):
+        if not val or is_individual_client(val):
             return
         with self._connect() as conn:
             conn.execute(

@@ -39,8 +39,6 @@ from app.widgets import make_color_dot_icon
 
 
 class ArchiveLoadWorker(QThread):
-    """Dedicated archive loader inside Settings — never silently blocked by background sync."""
-
     progress = Signal(str)
     finished_ok = Signal(int, list)
     failed = Signal(str)
@@ -175,6 +173,7 @@ class TableEditDialog(QDialog):
 
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
+    toners_updated = Signal()
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
         super().__init__(parent)
@@ -186,7 +185,7 @@ class SettingsDialog(QDialog):
         self.catalog_was_modified = False
 
         self.setWindowTitle("Настройки X-Сервис")
-        self.resize(840, 610)
+        self.resize(880, 620)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -248,14 +247,13 @@ class SettingsDialog(QDialog):
         tbl_lay.addLayout(btn_row)
         t1_layout.addWidget(tbl_box, 1)
 
-        # ---- Archives Loading Box (moved here from main window + fixed!) ----
-        arch_box = QGroupBox("Архивы прошлых лет (только чтение + автоподсказки фирм и картриджей)")
+        arch_box = QGroupBox("Архивы прошлых лет (только чтение + зелёные счета + подсказки)")
         arch_lay = QVBoxLayout(arch_box)
         arch_row = QHBoxLayout()
         self.btn_load_arch = QPushButton("Загрузить архивы из Google")
         self.btn_load_arch.setObjectName("PrimaryBtn")
         self.btn_load_arch.clicked.connect(self._start_archive_load)
-        self.chk_force_arch = QCheckBox("Перезагрузить все листы заново")
+        self.chk_force_arch = QCheckBox("Перезагрузить все листы заново (обновит цвета счетов и частоты)")
         self.arch_progress = QProgressBar()
         self.arch_progress.setRange(0, 0)
         self.arch_progress.setFixedWidth(150)
@@ -275,9 +273,10 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(tab_google, "Google Таблицы и архивы")
 
-        # ==================== Tab 2: Справочники (moved from main tabs!) ====================
-        self.catalog_tab = CatalogTab(self.cache_db)
+        # ==================== Tab 2: Справочники (Модели, Клиенты, Тонеры) ====================
+        self.catalog_tab = CatalogTab(self.cache_db, self.config)
         self.catalog_tab.catalog_changed.connect(self._on_catalog_modified)
+        self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
         tabs.addTab(self.catalog_tab, "Справочники")
 
         # ==================== Tab 3: Workstation, Counter, Backup, Password ====================
@@ -345,7 +344,6 @@ class SettingsDialog(QDialog):
         pwd_row.addStretch()
         form.addRow("Пароль на прайс:", pwd_row)
 
-        # Daily backup info + manual trigger
         bkp_row = QHBoxLayout()
         last_bkp = str(config.get("last_backup_date") or "ещё не создавался")
         self.bkp_lbl = QLabel(f"Последний бэкап: <b>{last_bkp}</b> (папка <code>{get_backups_dir().name}/</code>)")

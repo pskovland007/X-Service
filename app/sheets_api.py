@@ -117,12 +117,14 @@ def _is_header_row(row: List[str]) -> bool:
 
 
 def _is_green_fill(bg: Dict[str, Any]) -> bool:
+    """Detects Excel/Google Sheets green highlights (#92D050, #B6D7A8, #93C47D, #D9EAD3, #CCFFCC, etc.)."""
     if not isinstance(bg, dict) or not bg:
         return False
     r = float(bg.get("red", 0.0) or 0.0)
     g = float(bg.get("green", 0.0) or 0.0)
     b = float(bg.get("blue", 0.0) or 0.0)
-    return g >= 0.55 and (g - r) >= 0.08 and (g - b) >= 0.14
+    # Exclude pure white/gray (where r, g, b are almost equal)
+    return g >= 0.45 and (g - r) >= 0.05 and (g - b) >= 0.05
 
 
 class SheetsClient:
@@ -231,14 +233,18 @@ class SheetsClient:
                 by_key[(num, cart.lower(), date_str)] = entry
         return by_row, by_key
 
-    def _read_column_a_green_rows(self, sh: gspread.Spreadsheet, sheet_name: str, row_count: int) -> set:
+    def _read_column_a_green_rows_range(
+        self, sh: gspread.Spreadsheet, sheet_name: str, start_row: int, end_row: int
+    ) -> set:
+        """Reads green background colors on column A for rows start_row..end_row (1-indexed)."""
         green_rows = set()
-        if row_count <= 0:
+        if end_row < start_row:
             return green_rows
         try:
+            safe_title = sheet_name.replace("'", "''")
             meta = sh.fetch_sheet_metadata(
                 params={
-                    "ranges": [f"'{sheet_name}'!A2:A{row_count + 1}"],
+                    "ranges": [f"'{safe_title}'!A{start_row}:A{end_row}"],
                     "fields": "sheets.data.rowData.values.effectiveFormat.backgroundColor",
                 }
             )
@@ -252,10 +258,15 @@ class SheetsClient:
                         if vals:
                             bg = (vals[0].get("effectiveFormat") or {}).get("backgroundColor") or {}
                             if _is_green_fill(bg):
-                                green_rows.add(offset + 2)
+                                green_rows.add(start_row + offset)
         except Exception:
             pass
         return green_rows
+
+    def _read_column_a_green_rows(self, sh: gspread.Spreadsheet, sheet_name: str, row_count: int) -> set:
+        if row_count <= 0:
+            return set()
+        return self._read_column_a_green_rows_range(sh, sheet_name, 2, row_count + 1)
 
     def sync_active_sheet(
         self,
@@ -348,13 +359,13 @@ class SheetsClient:
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Tuple[int, List[str]]:
         """
-        Loads all archive sheets from a spreadsheet into cache_db.
-        Returns (total_rows_loaded, per_sheet_summary_lines).
+        Loads all archive sheets from a spreadsheet into cache_db,
+        INCLUDING green billing background fills on column A!
         """
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         total_loaded = 0
         summary_lines: List[str] = []
-        chunk_size = 15000
+        chunk_size = 10000
 
         for ws in sh.worksheets():
             title = ws.title.strip()
@@ -390,6 +401,10 @@ class SheetsClient:
                     start_row = end_row + 1
                     continue
 
+                # Also fetch green billing highlights for the actual rows returned in this chunk
+                actual_end = start_row + len(chunk) - 1
+                green_rows = self._read_column_a_green_rows_range(sh, title, start_row, actual_end)
+
                 empty_chunks_in_a_row = 0
                 for offset, row in enumerate(chunk):
                     row_num = start_row + offset
@@ -423,7 +438,7 @@ class SheetsClient:
                             "date_str": date_raw or last_date,
                             "wear": 0,
                             "comment": "",
-                            "billed": False,
+                            "billed": (row_num in green_rows),
                             "details_json": "",
                             "is_inkjet": False,
                         }
@@ -567,13 +582,20 @@ class SheetsClient:
                 except Exception:
                     remote_list = []
 
-            merged: List[str] = []
-            seen = set()
-            source_order = (local_list + remote_list) if push_local else (remote_list + local_list)
-            for item in source_order:
-                if item.lower() not in seen:
-                    seen.add(item.lower())
-                    merged.append(item)
+            if push_local:
+                merged = local_list
+            else:
+                merged = []
+                seen = set()
+                for item in remote_list + local_list:
+                    if key == "repair_parts" and item.lower() == "чип":
+                        continue
+                    if item.lower() not in seen:
+                        seen.add(item.lower())
+                        merged.append(item)
+
+            if key == "repair_parts":
+                merged = [x for x in merged if x.lower() != "чип"]
 
             if merged != local_list:
                 self.config.set(key, merged)
@@ -701,13 +723,29 @@ class SheetsClient:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
 
+        # Preserve batch blank org/date if row_num continues same client/day above
+        prev_org, prev_date = "", ""
+        if row_num > 2:
+            above = ws.get(f"A2:F{row_num - 1}", value_render_option="FORMATTED_VALUE") or []
+            for r in above:
+                pad = list(r) + [""] * max(0, 6 - len(r))
+                if pad[0].strip():
+                    prev_org = pad[0].strip()
+                if pad[5].strip():
+                    prev_date = pad[5].strip()
+
+        rec_org = str(record.get("org", "")).strip()
+        rec_date = str(record.get("date_str", "")).strip()
+        same_day = bool(prev_date and rec_date and prev_date == rec_date)
+        same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
+
         row_values = [
-            record.get("org", ""),
+            "" if same_org else rec_org,
             record.get("cartridge", ""),
             record.get("number", ""),
             record.get("work", ""),
             record.get("master", ""),
-            record.get("date_str", ""),
+            "" if same_day else rec_date,
         ]
         ws.update(range_name=f"A{row_num}:F{row_num}", values=[row_values], value_input_option="USER_ENTERED")
         self._upsert_details_row(sh, sheet_name, row_num, record)
@@ -724,7 +762,6 @@ class SheetsClient:
         ws = sh.worksheet(sheet_name)
         ws.delete_rows(row_num)
 
-        # Keep `Детали` row references consistent after row deletion
         try:
             ws_det = sh.worksheet(DETAILS_SHEET_NAME)
             vals = ws_det.get("A2:B", value_render_option="FORMATTED_VALUE") or []
@@ -839,7 +876,6 @@ class SheetsClient:
                 remaining = cache_db.count_pending_ops()
                 return flushed, remaining, str(exc)
 
-        # Re-sync any sheet where a row was deleted so local row_num indices stay 100% aligned
         for sid, sname in deleted_sheets:
             tbl = tables_by_id.get(sid)
             if tbl:

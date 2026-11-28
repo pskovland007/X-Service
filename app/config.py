@@ -18,7 +18,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "Ракель",
         "Дозирующее",
         "Магнитный вал",
-        "Чип",
         "Чистка",
         "Бункер",
         "Флажок",
@@ -86,10 +85,21 @@ class AppConfig:
         else:
             self.save()
 
+        # Migrate old configs: ensure "Чип" is NOT inside repair_parts (it is now a standalone checkbox)
+        rparts = list(self.data.get("repair_parts") or [])
+        cleaned_rparts = [p for p in rparts if str(p).strip().lower() != "чип"]
+        changed = False
+        if cleaned_rparts != rparts:
+            self.data["repair_parts"] = cleaned_rparts
+            changed = True
+
         cur_cred = str(self.data.get("credentials_path", "credentials.json"))
         portable = make_portable_path(cur_cred)
         if portable != cur_cred:
             self.data["credentials_path"] = portable
+            changed = True
+
+        if changed:
             self.save()
 
     def save(self) -> None:
@@ -186,6 +196,31 @@ class AppConfig:
             return False
         items.append(val)
         self.data[key] = items
+        self.save()
+        return True
+
+    def rename_list_item(self, key: str, old_val: str, new_val: str) -> bool:
+        clean_new = (new_val or "").strip()
+        if not clean_new:
+            return False
+        items: List[str] = list(self.data.get(key) or [])
+        updated = []
+        seen = set()
+        for it in items:
+            v = clean_new if it == old_val else it
+            if v.lower() not in seen:
+                seen.add(v.lower())
+                updated.append(v)
+        self.data[key] = updated
+        self.save()
+        return True
+
+    def delete_list_item(self, key: str, value: str) -> bool:
+        items: List[str] = list(self.data.get(key) or [])
+        filtered = [x for x in items if x != value]
+        if len(filtered) == len(items):
+            return False
+        self.data[key] = filtered
         self.save()
         return True
 

@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.backup import DailyBackupThread
-from app.cache_db import CacheDB
+from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
 from app.employee_tab import EmployeeTab
 from app.info_dialog import InfoDialog
@@ -35,9 +35,9 @@ from app.updater import UpdateCheckerThread, apply_update_and_restart
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
     FL_DISPLAY,
-    WEAR_LABELS,
     CartridgeAlertDelegate,
     WearStarsDelegate,
+    make_alert_icon,
     make_color_dot_icon,
     setup_persistent_header,
 )
@@ -81,8 +81,8 @@ class GlobalSearchModel(QAbstractTableModel):
         col = index.column()
 
         if role == Qt.ItemDataRole.DisplayRole:
-            org = str(rec.get("org", ""))
-            org_disp = FL_DISPLAY if org.lower() == "фл" else org
+            org = str(rec.get("org") or "")
+            org_disp = FL_DISPLAY if is_individual_client(org) else org
             mapping = (
                 rec.get("file_name", ""),
                 rec.get("sheet_name", ""),
@@ -111,18 +111,10 @@ class GlobalSearchModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.TextAlignmentRole and col in (0, 1, 4, 6, 7):
             return int(Qt.AlignmentFlag.AlignCenter)
 
+        # Tooltip shows ONLY the client comment text, nothing else!
         if role == Qt.ItemDataRole.ToolTipRole:
-            parts = []
-            wear = int(rec.get("wear") or 0)
-            if wear in (1, 2, 3):
-                parts.append(f"Износ: {WEAR_LABELS[wear]}")
             comment = str(rec.get("comment") or "").strip()
-            if comment:
-                parts.append(f"! Важно для клиента: {comment}")
-            if rec.get("pending"):
-                parts.append("Ожидает отправки в Google (офлайн-очередь)")
-            if parts:
-                return "\n".join(parts)
+            return comment if comment else None
 
         return None
 
@@ -261,13 +253,11 @@ class MainWindow(QMainWindow):
 
         self._start_update_check()
 
-        # Background periodic sync + offline queue retry
         interval_ms = max(15, int(config.get("sync_interval_sec", 40))) * 1000
         self._bg_timer = QTimer(self)
         self._bg_timer.timeout.connect(self._on_background_tick)
         self._bg_timer.start(interval_ms)
 
-        # Daily background .xlsx backup (checks on start + every 4 hours)
         self._backup_timer = QTimer(self)
         self._backup_timer.timeout.connect(self._trigger_daily_backup)
         self._backup_timer.start(4 * 60 * 60 * 1000)
@@ -291,7 +281,6 @@ class MainWindow(QMainWindow):
         root.setSpacing(6)
         root.setContentsMargins(10, 8, 10, 6)
 
-        # ---- Silent Update Ready Banner ----
         self.update_banner = QFrame()
         self.update_banner.setObjectName("UpdateBanner")
         self.update_banner.setVisible(False)
@@ -306,7 +295,6 @@ class MainWindow(QMainWindow):
         ub_lay.addWidget(btn_apply_upd)
         root.addWidget(self.update_banner)
 
-        # ---- Clean Top Bar ----
         header_card = QFrame()
         header_card.setObjectName("HeaderCard")
         hdr_lay = QHBoxLayout(header_card)
@@ -349,7 +337,6 @@ class MainWindow(QMainWindow):
 
         root.addWidget(header_card)
 
-        # ---- Setup Notice Banner ----
         self.setup_banner = QFrame()
         self.setup_banner.setObjectName("SetupBanner")
         sb_lay = QHBoxLayout(self.setup_banner)
@@ -365,7 +352,6 @@ class MainWindow(QMainWindow):
         sb_lay.addWidget(btn_go_setup)
         root.addWidget(self.setup_banner)
 
-        # ==================== MOVABLE TABS (PINNED SEARCH AT 0) ====================
         self.tabs = QTabWidget()
         self.tabs.setMovable(True)
         self.tabs.tabBar().tabMoved.connect(self._on_tab_moved)
@@ -373,7 +359,6 @@ class MainWindow(QMainWindow):
 
         self.search_page = self._build_search_tab()
 
-        # ---- Status bar ----
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setFixedWidth(130)
@@ -410,7 +395,11 @@ class MainWindow(QMainWindow):
         self.chk_only_unbilled = QCheckBox("Без счёта")
         self.chk_only_unbilled.toggled.connect(self._run_search)
 
-        self.chk_only_comments = QCheckBox("С !")
+        # Orange '!' bubble icon checkbox (matching EmployeeTab!)
+        self.chk_only_comments = QCheckBox("")
+        self.chk_only_comments.setIcon(make_alert_icon(17))
+        self.chk_only_comments.setIconSize(QSize(18, 18))
+        self.chk_only_comments.setToolTip("Показать только записи с комментарием (!)")
         self.chk_only_comments.toggled.connect(self._run_search)
 
         btn_info = QPushButton("ℹ Инфо")
@@ -492,10 +481,8 @@ class MainWindow(QMainWindow):
             (len(tables) == 0) or (not self.config.resolve_credentials_path().exists())
         )
 
-        # Pinned tab 0: Global Search
         self.tabs.addTab(self.search_page, "Поиск по всей базе")
 
-        # Movable employee tabs
         for tbl in tables:
             pal = get_theme_palette(tbl.get("theme", "mint"), tbl.get("custom_color", ""))
             emp_tab = EmployeeTab(tbl, self.config, self.cache_db)
@@ -504,6 +491,7 @@ class MainWindow(QMainWindow):
             emp_tab.request_reserve_numbers.connect(self._reserve_numbers_async)
             emp_tab.request_push_lists.connect(self._push_lists_async)
             emp_tab.request_global_history.connect(self._jump_to_global_history)
+            emp_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             emp_tab.data_changed.connect(self._on_any_data_changed)
             self.employee_tabs[tbl["spreadsheet_id"]] = emp_tab
             self.tabs.addTab(emp_tab, make_color_dot_icon(pal["dot"], size=11), tbl["name"])
@@ -525,12 +513,10 @@ class MainWindow(QMainWindow):
             return
         self._handling_tab_move = True
         try:
-            # Keep "Поиск по всей базе" strictly pinned at index 0
             search_idx = self.tabs.indexOf(self.search_page)
             if search_idx > 0:
                 self.tabs.tabBar().moveTab(search_idx, 0)
 
-            # Persist new employee tab order into config.json
             ordered_ids = []
             for i in range(1, self.tabs.count()):
                 w = self.tabs.widget(i)
@@ -623,6 +609,7 @@ class MainWindow(QMainWindow):
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
+        dlg.toners_updated.connect(self._on_toners_updated_from_settings)
         res = dlg.exec()
         if res or dlg.catalog_was_modified:
             self._populate_masters()
@@ -633,12 +620,18 @@ class MainWindow(QMainWindow):
             if res and self.config.get_tables() and self.config.resolve_credentials_path().exists():
                 self._start_sync()
 
+    def _on_toners_updated_from_settings(self) -> None:
+        self._push_lists_async()
+        for tab in self.employee_tabs.values():
+            tab.reload_autocomplete()
+
     def _on_archives_updated_from_settings(self) -> None:
         self._refresh_filter_combos()
         self._run_search()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
+            tab.reload_table(scroll_to_bottom=False)
         self._update_status_indicators()
 
     def _on_background_tick(self) -> None:
@@ -760,18 +753,47 @@ class MainWindow(QMainWindow):
             self._open_search_info_for(rec)
 
     def _open_selected_search_info(self) -> None:
-        recs = self._selected_search_records()
+        recs = self._selected_records_search()
         if not recs:
             QMessageBox.information(self, "Инфо", "Выберите строку в таблице поиска.")
             return
         self._open_search_info_for(recs[0])
+
+    def _selected_records_search(self) -> List[Dict[str, Any]]:
+        return self._selected_search_records()
 
     def _open_search_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = not bool(rec.get("is_archive"))
         dlg = InfoDialog(rec, self.config, can_edit=can_edit, parent=self)
         dlg.show_history_requested.connect(self._jump_to_global_history)
         dlg.record_edited.connect(self._on_search_record_edited)
+        dlg.delete_requested.connect(self._on_search_record_deleted)
         dlg.exec()
+
+    def _on_search_record_deleted(self, rec: Dict[str, Any]) -> None:
+        fid = str(rec.get("file_id") or "")
+        tab = self.employee_tabs.get(fid)
+        if tab:
+            tab._delete_records([rec])
+            return
+        rec_id = int(rec.get("id") or 0)
+        if rec_id <= 0:
+            return
+        snap = self.cache_db.delete_local_record(rec_id)
+        if snap:
+            if snap.get("pending"):
+                self.cache_db.remove_pending_ops_for_record(rec_id)
+            elif int(snap.get("row_num") or 0) >= 2:
+                self.cache_db.enqueue_op(
+                    op_type="delete_record",
+                    file_id=fid,
+                    file_name=str(snap.get("file_name") or ""),
+                    sheet_name=str(snap.get("sheet_name") or self.config.get("active_year", "2027")),
+                    local_record_id=rec_id,
+                    payload={"row_num": int(snap["row_num"])},
+                )
+        self._on_any_data_changed()
+        self._start_sync(only_flush_queue=True, silent=True)
 
     def _on_search_record_edited(self, updated: Dict[str, Any]) -> None:
         rec_id = int(updated.get("id") or 0)

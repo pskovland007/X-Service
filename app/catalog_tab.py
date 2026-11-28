@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.cache_db import CacheDB
+from app.config import AppConfig
 
 
 class ModelEditDialog(QDialog):
@@ -58,13 +59,15 @@ class ModelEditDialog(QDialog):
 
 
 class CatalogTab(QWidget):
-    """'Справочники' widget (embedded inside Settings) for cartridge models and client organizations."""
+    """'Справочники' widget (inside Settings): Models, Clients, and Toners."""
 
     catalog_changed = Signal()
+    toners_changed = Signal()
 
-    def __init__(self, cache_db: CacheDB, parent=None):
+    def __init__(self, cache_db: CacheDB, config: AppConfig, parent=None):
         super().__init__(parent)
         self.cache_db = cache_db
+        self.config = config
         self._build_ui()
         self.refresh_all()
 
@@ -74,8 +77,8 @@ class CatalogTab(QWidget):
         root.setSpacing(8)
 
         hint = QLabel(
-            "Справочники моделей картриджей (тип <b>Лазерный / Струйный</b>) и клиентов для автоподсказок. "
-            "Заполняются автоматически из ваших таблиц и архивов, а также правятся вручную."
+            "Справочники моделей картриджей (тип <b>Лазерный / Струйный</b>), клиентов и <b>тонеров</b>. "
+            "Модели и клиенты заполняются автоматически из ваших таблиц и архивов, популярные показываются сверху."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #566573;")
@@ -83,7 +86,7 @@ class CatalogTab(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # ---- Left: Models ----
+        # ---- 1. Models ----
         models_box = QGroupBox("Модели картриджей")
         m_lay = QVBoxLayout(models_box)
 
@@ -109,10 +112,12 @@ class CatalogTab(QWidget):
         m_lay.addWidget(self.models_table, 1)
 
         m_btns = QHBoxLayout()
-        btn_m_add = QPushButton("+ Добавить")
-        btn_m_toggle = QPushButton("Лазер ↔ Струйный")
-        btn_m_edit = QPushButton("Изменить")
-        btn_m_del = QPushButton("Удалить")
+        btn_m_add = QPushButton("+")
+        btn_m_add.setToolTip("Добавить модель")
+        btn_m_add.setFixedWidth(30)
+        btn_m_toggle = QPushButton("Лазер ↔ Стр.")
+        btn_m_edit = QPushButton("Изм.")
+        btn_m_del = QPushButton("Удал.")
         btn_m_add.clicked.connect(self._add_model)
         btn_m_toggle.clicked.connect(self._toggle_model_type)
         btn_m_edit.clicked.connect(self._edit_model)
@@ -123,8 +128,8 @@ class CatalogTab(QWidget):
         m_btns.addWidget(btn_m_del)
         m_lay.addLayout(m_btns)
 
-        # ---- Right: Organizations ----
-        orgs_box = QGroupBox("Клиенты (организации)")
+        # ---- 2. Clients ----
+        orgs_box = QGroupBox("Клиенты")
         o_lay = QVBoxLayout(orgs_box)
 
         o_top = QHBoxLayout()
@@ -145,8 +150,8 @@ class CatalogTab(QWidget):
 
         o_btns = QHBoxLayout()
         btn_o_add = QPushButton("+ Добавить")
-        btn_o_ren = QPushButton("Переименовать")
-        btn_o_del = QPushButton("Удалить")
+        btn_o_ren = QPushButton("Изм.")
+        btn_o_del = QPushButton("Удал.")
         btn_o_add.clicked.connect(self._add_org)
         btn_o_ren.clicked.connect(self._rename_org)
         btn_o_del.clicked.connect(self._delete_org)
@@ -156,14 +161,37 @@ class CatalogTab(QWidget):
         o_btns.addStretch()
         o_lay.addLayout(o_btns)
 
+        # ---- 3. Toners (moved here from "+" button in form!) ----
+        toners_box = QGroupBox("Тонеры")
+        t_lay = QVBoxLayout(toners_box)
+
+        self.toners_list = QListWidget()
+        self.toners_list.setAlternatingRowColors(True)
+        self.toners_list.doubleClicked.connect(self._rename_toner)
+        t_lay.addWidget(self.toners_list, 1)
+
+        t_btns = QHBoxLayout()
+        btn_t_add = QPushButton("+ Добавить")
+        btn_t_ren = QPushButton("Изм.")
+        btn_t_del = QPushButton("Удал.")
+        btn_t_add.clicked.connect(self._add_toner)
+        btn_t_ren.clicked.connect(self._rename_toner)
+        btn_t_del.clicked.connect(self._delete_toner)
+        t_btns.addWidget(btn_t_add)
+        t_btns.addWidget(btn_t_ren)
+        t_btns.addWidget(btn_t_del)
+        t_lay.addLayout(t_btns)
+
         splitter.addWidget(models_box)
         splitter.addWidget(orgs_box)
-        splitter.setSizes([380, 380])
+        splitter.addWidget(toners_box)
+        splitter.setSizes([310, 310, 190])
         root.addWidget(splitter, 1)
 
     def refresh_all(self) -> None:
         self._refresh_models()
         self._refresh_orgs()
+        self._refresh_toners()
 
     def _refresh_models(self) -> None:
         q = self.model_search.text().strip().lower()
@@ -185,6 +213,10 @@ class CatalogTab(QWidget):
         self.orgs_list.clear()
         self.orgs_list.addItems(filtered)
         self.org_count_lbl.setText(f"{len(filtered)} / {len(all_orgs)}")
+
+    def _refresh_toners(self) -> None:
+        self.toners_list.clear()
+        self.toners_list.addItems(list(self.config.get("toners") or []))
 
     def _add_model(self) -> None:
         dlg = ModelEditDialog(parent=self)
@@ -254,3 +286,34 @@ class CatalogTab(QWidget):
             self.cache_db.delete_org(name)
             self._refresh_orgs()
             self.catalog_changed.emit()
+
+    def _add_toner(self) -> None:
+        name, ok = QInputDialog.getText(self, "Новый тонер", "Название тонера:")
+        if ok and name.strip():
+            self.config.add_unique_list_item("toners", name.strip())
+            self._refresh_toners()
+            self.catalog_changed.emit()
+            self.toners_changed.emit()
+
+    def _rename_toner(self) -> None:
+        item = self.toners_list.currentItem()
+        if not item:
+            return
+        old_name = item.text()
+        new_name, ok = QInputDialog.getText(self, "Изменить тонер", "Новое название:", text=old_name)
+        if ok and new_name.strip():
+            self.config.rename_list_item("toners", old_name, new_name.strip())
+            self._refresh_toners()
+            self.catalog_changed.emit()
+            self.toners_changed.emit()
+
+    def _delete_toner(self) -> None:
+        item = self.toners_list.currentItem()
+        if not item:
+            return
+        name = item.text()
+        if QMessageBox.question(self, "Удалить тонер", f"Удалить тонер «{name}» из списка?") == QMessageBox.StandardButton.Yes:
+            self.config.delete_list_item("toners", name)
+            self._refresh_toners()
+            self.catalog_changed.emit()
+            self.toners_changed.emit()

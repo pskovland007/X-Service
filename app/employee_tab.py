@@ -1,8 +1,8 @@
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QAbstractTableModel, QDate, QEvent, QModelIndex, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -24,23 +24,39 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.cache_db import CacheDB
+from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
 from app.info_dialog import InfoDialog
 from app.print_dialog import PrintPreviewDialog
 from app.themes import get_theme_palette
 from app.widgets import (
     FL_DISPLAY,
-    WEAR_LABELS,
     ArrowTabNavigator,
+    CalendarJumpButton,
     CartridgeAlertDelegate,
-    FlowLayout,
+    InlineNumberPopup,
     LiveSearchBox,
+    RepairPopupButton,
     StarWearSelector,
     WearStarsDelegate,
     make_alert_icon,
+    parse_flexible_date,
     setup_persistent_header,
 )
+
+
+def _norm_org_key(org: str) -> str:
+    s = (org or "").strip()
+    if is_individual_client(s):
+        return "__fl__"
+    return s.lower()
+
+
+def _norm_date_key(date_str: str) -> str:
+    qd = parse_flexible_date(date_str)
+    if qd and qd.isValid():
+        return qd.toString("yyyy-MM-dd")
+    return (date_str or "").strip()
 
 
 class EmployeeTableModel(QAbstractTableModel):
@@ -49,12 +65,12 @@ class EmployeeTableModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: List[Dict[str, Any]] = []
-        self._show_every_date: bool = False
+        self._show_every_row_meta: bool = False
 
-    def set_rows(self, rows: List[Dict[str, Any]], show_every_date: bool = False) -> None:
+    def set_rows(self, rows: List[Dict[str, Any]], show_every_row_meta: bool = False) -> None:
         self.beginResetModel()
         self._rows = rows
-        self._show_every_date = show_every_date
+        self._show_every_row_meta = show_every_row_meta
         self.endResetModel()
 
     def all_rows(self) -> List[Dict[str, Any]]:
@@ -65,14 +81,25 @@ class EmployeeTableModel(QAbstractTableModel):
             return self._rows[row]
         return None
 
-    def find_first_row_for_date(self, date_str: str) -> int:
-        target = (date_str or "").strip()
-        if not target:
+    def find_first_row_for_qdate(self, target: QDate) -> int:
+        if not target or not target.isValid() or not self._rows:
             return -1
+        # Exact match first
         for i, rec in enumerate(self._rows):
-            if str(rec.get("date_str") or "").strip() == target:
+            qd = parse_flexible_date(str(rec.get("date_str") or ""))
+            if qd and qd == target:
                 return i
-        return -1
+        # Closest available date if chosen day has no records
+        best_idx = -1
+        best_diff = 10**9
+        for i, rec in enumerate(self._rows):
+            qd = parse_flexible_date(str(rec.get("date_str") or ""))
+            if qd:
+                diff = abs(qd.daysTo(target))
+                if diff < best_diff:
+                    best_diff = diff
+                    best_idx = i
+        return best_idx
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self._rows)
@@ -94,8 +121,17 @@ class EmployeeTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.DisplayRole:
             if col == 0:
-                org = str(rec.get("org", ""))
-                return FL_DISPLAY if org.lower() == "фл" else org
+                org = str(rec.get("org") or "").strip()
+                disp = FL_DISPLAY if is_individual_client(org) else org
+                if not self._show_every_row_meta and row_idx > 0:
+                    prev = self._rows[row_idx - 1]
+                    same_client = _norm_org_key(org) == _norm_org_key(str(prev.get("org") or ""))
+                    same_day = _norm_date_key(str(rec.get("date_str") or "")) == _norm_date_key(
+                        str(prev.get("date_str") or "")
+                    )
+                    if same_client and same_day:
+                        return ""
+                return disp
             if col == 1:
                 return rec.get("cartridge", "")
             if col == 2:
@@ -105,10 +141,10 @@ class EmployeeTableModel(QAbstractTableModel):
             if col == 4:
                 return rec.get("master", "")
             if col == 5:
-                cur_d = str(rec.get("date_str") or "")
-                if not self._show_every_date and row_idx > 0:
-                    prev_d = str(self._rows[row_idx - 1].get("date_str") or "")
-                    if cur_d and cur_d == prev_d:
+                cur_d = str(rec.get("date_str") or "").strip()
+                if not self._show_every_row_meta and row_idx > 0:
+                    prev_d = str(self._rows[row_idx - 1].get("date_str") or "").strip()
+                    if cur_d and _norm_date_key(cur_d) == _norm_date_key(prev_d):
                         return ""
                 return cur_d
             return ""
@@ -131,33 +167,23 @@ class EmployeeTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.TextAlignmentRole and col in (2, 4, 5):
             return int(Qt.AlignmentFlag.AlignCenter)
 
+        # Tooltip shows ONLY the client comment text, nothing else!
         if role == Qt.ItemDataRole.ToolTipRole:
-            parts = []
-            d_str = str(rec.get("date_str") or "").strip()
-            if d_str:
-                parts.append(f"Дата: {d_str}")
-            wear = int(rec.get("wear") or 0)
-            if wear in (1, 2, 3):
-                parts.append(f"Износ: {WEAR_LABELS[wear]}")
             comment = str(rec.get("comment") or "").strip()
-            if comment:
-                parts.append(f"! Важно для клиента: {comment}")
-            if rec.get("pending"):
-                parts.append("Ожидает отправки в Google (офлайн-очередь)")
-            if parts:
-                return "\n".join(parts)
+            return comment if comment else None
 
         return None
 
 
 class EmployeeTab(QWidget):
-    """Tabbed workspace for one employee's sheet with 3-row sketch layout, Undo, Ctrl+P duplicate, and read-only archives."""
+    """Tabbed workspace with zero-shift floating Repair menu, Calendar jump, EN/RU Ctrl+D/Z/C/V, and inline № editing."""
 
     request_flush_queue = Signal()
     request_sync_table = Signal(str)
     request_reserve_numbers = Signal()
     request_push_lists = Signal()
     request_global_history = Signal(str)
+    status_message = Signal(str)
     data_changed = Signal()
 
     def __init__(
@@ -181,15 +207,19 @@ class EmployeeTab(QWidget):
         self._duplicate_mode: bool = False
         self._undo_stack: List[Dict[str, Any]] = []
         self._clipboard_records: List[Dict[str, Any]] = []
+        self._inline_num_popup: Optional[InlineNumberPopup] = None
 
         self._build_ui()
         self._apply_pastel_theme()
-        self._setup_shortcuts()
         self._setup_keyboard_navigation()
         self.reload_autocomplete()
         self.refresh_sheet_combo()
         self.reload_table(scroll_to_bottom=True)
         self.update_reserve_badge()
+
+        # Install global-for-tab shortcut handler (works on BOTH EN and RU keyboard layouts!)
+        self.installEventFilter(self)
+        self.table_view.installEventFilter(self)
 
     def _is_active_sheet_selected(self) -> bool:
         return (self.sheet_combo.currentText() or self.active_year) == self.active_year
@@ -199,14 +229,14 @@ class EmployeeTab(QWidget):
         root.setSpacing(7)
         root.setContentsMargins(10, 8, 10, 8)
 
-        # ==================== 3-ROW ENTRY CARD (MATCHING USER SKETCH) ====================
+        # ==================== FIXED-HEIGHT 3-ROW ENTRY CARD (ZERO LAYOUT SHIFT!) ====================
         self.form_card = QFrame()
         self.form_card.setObjectName("EmployeeFormCard")
         card_lay = QVBoxLayout(self.form_card)
         card_lay.setSpacing(7)
         card_lay.setContentsMargins(12, 9, 12, 9)
 
-        # ---- ROW 1: Клиент (pinned "Физ. лицо (фл)" at top of dropdown!) ----
+        # ---- ROW 1: Клиент (select-all on focus/click; pinned "Физ. лицо" at top) ----
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
@@ -215,12 +245,13 @@ class EmployeeTab(QWidget):
         lbl_client.setStyleSheet("font-weight: 600;")
 
         self.client_box = LiveSearchBox(
-            placeholder="Введите название фирмы или выберите «Физ. лицо (фл)» сверху списка...",
+            placeholder="Введите название фирмы или выберите «Физ. лицо» сверху списка...",
             pinned_items=[FL_DISPLAY],
+            select_all_on_focus=True,
         )
 
         self.btn_new_client = QPushButton("Новый клиент")
-        self.btn_new_client.setToolTip("Очистить поле клиента (пока не нажата — продолжаем этого же клиента)")
+        self.btn_new_client.setToolTip("Очистить поле клиента (пока не меняете — продолжаем этого клиента)")
         self.btn_new_client.clicked.connect(self._clear_client)
 
         row1.addWidget(lbl_client)
@@ -228,7 +259,7 @@ class EmployeeTab(QWidget):
         row1.addWidget(self.btn_new_client)
         card_lay.addLayout(row1)
 
-        # ---- ROW 2: Картридж | Номер | Тонер | Ремонт (+ Полный, Новый, Списать) ----
+        # ---- ROW 2: Картридж | Номер | Заправка + Тонер | Чип | Ремонт ▾ | Полный / Новый / Списать ----
         row2 = QHBoxLayout()
         row2.setSpacing(6)
 
@@ -236,18 +267,17 @@ class EmployeeTab(QWidget):
         lbl_cart.setFixedWidth(68)
         lbl_cart.setStyleSheet("font-weight: 600;")
 
-        self.cart_box = LiveSearchBox(placeholder="Модель (85A, 211...)")
-        self.cart_box.setMinimumWidth(165)
-        self.cart_box.setMaximumWidth(230)
+        self.cart_box = LiveSearchBox(placeholder="Модель (211, 85A...)")
+        self.cart_box.setMinimumWidth(160)
+        self.cart_box.setMaximumWidth(220)
         self.cart_box.textChanged.connect(self._on_cartridge_changed)
 
-        # Subtle inline type pill (expands automatically for brand-new models)
         self.type_frame = QFrame()
         self.type_frame.setObjectName("TypePill")
         tf_lay = QHBoxLayout(self.type_frame)
         tf_lay.setContentsMargins(5, 1, 5, 1)
         tf_lay.setSpacing(4)
-        self.type_hint_lbl = QLabel("Лазер")
+        self.type_hint_lbl = QLabel("Лаз.")
         self.type_hint_lbl.setStyleSheet("font-size: 8.5pt; color: #566573; font-weight: 600;")
         self.rb_laser = QRadioButton("Лаз.")
         self.rb_inkjet = QRadioButton("Стр.")
@@ -264,7 +294,6 @@ class EmployeeTab(QWidget):
         tf_lay.addWidget(self.rb_inkjet)
         tf_lay.addWidget(self.btn_switch_type)
 
-        # Laser vs Inkjet inline segment inside Row 2
         self.row2_mode_stack = QStackedWidget()
         self.row2_mode_stack.addWidget(self._build_laser_row2())
         self.row2_mode_stack.addWidget(self._build_inkjet_row2())
@@ -275,31 +304,6 @@ class EmployeeTab(QWidget):
         row2.addSpacing(4)
         row2.addWidget(self.row2_mode_stack, 1)
         card_lay.addLayout(row2)
-
-        # Compact expandable repair checkboxes strip (FlowLayout — neat & tight!)
-        self.repair_frame = QFrame()
-        self.repair_frame.setObjectName("SubPanel")
-        self.repair_frame.setVisible(False)
-        self.repair_flow = FlowLayout(self.repair_frame, margin=6, h_spacing=12, v_spacing=4)
-        self.repair_checkboxes: List[QCheckBox] = []
-        self._rebuild_repair_checkboxes()
-        self.chk_laser_repair.toggled.connect(self.repair_frame.setVisible)
-        card_lay.addWidget(self.repair_frame)
-
-        # Compact inkjet extra works strip (only visible in inkjet mode)
-        self.inkjet_sub_frame = QFrame()
-        self.inkjet_sub_frame.setObjectName("SubPanel")
-        self.inkjet_sub_frame.setVisible(False)
-        self.inkjet_sub_flow = FlowLayout(self.inkjet_sub_frame, margin=6, h_spacing=12, v_spacing=4)
-        self.inkjet_checkboxes: List[QCheckBox] = []
-        self._rebuild_inkjet_checkboxes()
-        card_lay.addWidget(self.inkjet_sub_frame)
-
-        # History / duplicate hint banner
-        self.history_hint = QLabel("")
-        self.history_hint.setWordWrap(True)
-        self.history_hint.setVisible(False)
-        card_lay.addWidget(self.history_hint)
 
         # ---- ROW 3: Износ (3 colored stars only) | Комментарий | Дата | Добавить ----
         row3 = QHBoxLayout()
@@ -313,7 +317,7 @@ class EmployeeTab(QWidget):
 
         alert_lbl = QLabel()
         alert_lbl.setPixmap(make_alert_icon(18).pixmap(18, 18))
-        alert_lbl.setToolTip("Важный комментарий для клиента (появится оранжевый ! рядом с моделью)")
+        alert_lbl.setToolTip("Комментарий для клиента (появится оранжевый ! рядом с моделью)")
 
         self.comment_edit = QLineEdit()
         self.comment_edit.setPlaceholderText("Комментарий для клиента (необязательно)...")
@@ -329,7 +333,7 @@ class EmployeeTab(QWidget):
         self.btn_submit = QPushButton("Добавить")
         self.btn_submit.setObjectName("TabPrimaryBtn")
         self.btn_submit.setMinimumHeight(31)
-        self.btn_submit.setMinimumWidth(118)
+        self.btn_submit.setMinimumWidth(114)
         self.btn_submit.clicked.connect(self._submit_record)
 
         row3.addWidget(lbl_wear)
@@ -363,13 +367,10 @@ class EmployeeTab(QWidget):
         self.readonly_badge.setVisible(False)
         tb.addWidget(self.readonly_badge)
 
-        # Jump-to-date dropdown (scrolls right to that day, wheel still scrolls entire sheet!)
-        tb.addWidget(QLabel("День:"))
-        self.date_jump_combo = QComboBox()
-        self.date_jump_combo.setMinimumWidth(105)
-        self.date_jump_combo.setToolTip("Выберите дату, чтобы мгновенно перейти к этому дню (колесо мыши листает все дни)")
-        self.date_jump_combo.activated.connect(self._on_jump_date_selected)
-        tb.addWidget(self.date_jump_combo)
+        # Real calendar popup instead of long dropdown list!
+        self.cal_jump_btn = CalendarJumpButton()
+        self.cal_jump_btn.date_selected.connect(self._on_calendar_date_selected)
+        tb.addWidget(self.cal_jump_btn)
 
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("Фильтр по листу (клиент, картридж, №, работа)...")
@@ -379,13 +380,19 @@ class EmployeeTab(QWidget):
 
         self.chk_unbilled = QCheckBox("Без счёта")
         self.chk_unbilled.toggled.connect(lambda _: self.reload_table(scroll_to_bottom=False))
-        self.chk_only_comments = QCheckBox("С !")
+
+        # Orange '!' bubble icon checkbox (no "С !" text!)
+        self.chk_only_comments = QCheckBox("")
+        self.chk_only_comments.setIcon(make_alert_icon(17))
+        self.chk_only_comments.setIconSize(QSize(18, 18))
+        self.chk_only_comments.setToolTip("Показать только записи с комментарием (!)")
         self.chk_only_comments.toggled.connect(lambda _: self.reload_table(scroll_to_bottom=False))
+
         tb.addWidget(self.chk_unbilled)
         tb.addWidget(self.chk_only_comments)
 
         self.btn_info = QPushButton("ℹ Инфо")
-        self.btn_info.setToolTip("Открыть карточку записи и редактор работ")
+        self.btn_info.setToolTip("Открыть карточку записи (редактирование и удаление)")
         self.btn_info.clicked.connect(self._open_selected_info)
 
         self.btn_bill = QPushButton("Счёт")
@@ -395,17 +402,6 @@ class EmployeeTab(QWidget):
 
         self.btn_unbill = QPushButton("Снять счёт")
         self.btn_unbill.clicked.connect(lambda: self._mark_selected_billed(False))
-
-        self.btn_delete = QPushButton("Удалить")
-        self.btn_delete.setToolTip("Удалить выделенные записи (Del; отмена по Ctrl+Z)")
-        self.btn_delete.clicked.connect(self._delete_selected_records)
-
-        self.btn_undo = QPushButton("↶")
-        self.btn_undo.setProperty("smallBtn", True)
-        self.btn_undo.setFixedSize(28, 28)
-        self.btn_undo.setToolTip("Отменить последнее действие (Ctrl+Z)")
-        self.btn_undo.setEnabled(False)
-        self.btn_undo.clicked.connect(self._undo_last_action)
 
         self.btn_print = QPushButton("Печать / PDF")
         self.btn_print.clicked.connect(self._open_print_dialog)
@@ -419,8 +415,6 @@ class EmployeeTab(QWidget):
         tb.addWidget(self.btn_info)
         tb.addWidget(self.btn_bill)
         tb.addWidget(self.btn_unbill)
-        tb.addWidget(self.btn_delete)
-        tb.addWidget(self.btn_undo)
         tb.addWidget(self.btn_print)
         tb.addWidget(self.btn_sync)
         tb.addWidget(self.count_label)
@@ -460,7 +454,7 @@ class EmployeeTab(QWidget):
         lbl_num.setStyleSheet("font-weight: 600;")
         self.num_edit = QLineEdit()
         self.num_edit.setPlaceholderText("Номер")
-        self.num_edit.setFixedWidth(92)
+        self.num_edit.setFixedWidth(88)
         self.num_edit.editingFinished.connect(self._lookup_number)
         self.num_edit.returnPressed.connect(self._on_num_enter_pressed)
 
@@ -473,18 +467,18 @@ class EmployeeTab(QWidget):
         self.chk_laser_refill.setStyleSheet("font-weight: 600;")
 
         self.toner_combo = QComboBox()
-        self.toner_combo.setMinimumWidth(96)
+        self.toner_combo.setMinimumWidth(92)
         self._populate_toners()
         self.chk_laser_refill.toggled.connect(self.toner_combo.setEnabled)
 
-        btn_add_toner = QPushButton("+")
-        btn_add_toner.setProperty("smallBtn", True)
-        btn_add_toner.setFixedSize(26, 26)
-        btn_add_toner.setToolTip("Добавить новый тонер")
-        btn_add_toner.clicked.connect(self._add_toner_inline)
+        # Standalone 'Чип' checkbox right after Toner (no '+' button next to Toner!)
+        self.chk_laser_chip = QCheckBox("Чип")
+        self.chk_laser_chip.setStyleSheet("font-weight: 600;")
 
-        self.chk_laser_repair = QCheckBox("Ремонт")
-        self.chk_laser_repair.setStyleSheet("font-weight: 600;")
+        # Floating Repair menu button — ZERO layout shift!
+        self.repair_btn = RepairPopupButton("Ремонт")
+        self.repair_btn.add_part_requested.connect(self._add_repair_part_inline)
+        self._rebuild_repair_parts()
 
         self.chk_flag_full = QCheckBox("Полный")
         self.chk_flag_new = QCheckBox("Новый")
@@ -492,18 +486,18 @@ class EmployeeTab(QWidget):
 
         self.laser_extra_edit = QLineEdit()
         self.laser_extra_edit.setPlaceholderText("Доп. работа...")
-        self.laser_extra_edit.setMaximumWidth(145)
+        self.laser_extra_edit.setMaximumWidth(135)
 
         lay.addWidget(lbl_num)
         lay.addWidget(self.num_edit)
         lay.addWidget(self.btn_new_num)
-        lay.addSpacing(8)
+        lay.addSpacing(6)
         lay.addWidget(self.chk_laser_refill)
         lay.addWidget(QLabel("Тонер:"))
         lay.addWidget(self.toner_combo)
-        lay.addWidget(btn_add_toner)
-        lay.addSpacing(8)
-        lay.addWidget(self.chk_laser_repair)
+        lay.addWidget(self.chk_laser_chip)
+        lay.addSpacing(4)
+        lay.addWidget(self.repair_btn)
         lay.addWidget(self.chk_flag_full)
         lay.addWidget(self.chk_flag_new)
         lay.addWidget(self.chk_flag_writeoff)
@@ -534,45 +528,70 @@ class EmployeeTab(QWidget):
         self.ink_type_group.addButton(self.rb_ink_compat)
         self.ink_type_group.addButton(self.rb_ink_orig)
 
-        self.chk_ink_ml = QCheckBox("Объём:")
+        self.chk_ink_ml = QCheckBox("мл:")
         self.ink_ml_spin = QSpinBox()
         self.ink_ml_spin.setRange(1, 2000)
         self.ink_ml_spin.setValue(10)
         self.ink_ml_spin.setSuffix(" мл")
         self.ink_ml_spin.setEnabled(False)
+        self.chk_ink_ml.toggled.connect(self.ink_ml_spin.setEnabled)
 
-        self.ml_preset_btns: List[QPushButton] = []
+        # Floating inkjet extra works menu — also ZERO layout shift!
+        self.inkjet_works_btn = RepairPopupButton("Работы")
+        self.inkjet_works_btn.add_part_requested.connect(self._add_inkjet_part_inline)
+        self._rebuild_inkjet_parts()
+
+        self.chk_ink_new = QCheckBox("Новый")
+        self.chk_ink_writeoff = QCheckBox("Списать")
+        self.ink_extra_edit = QLineEdit()
+        self.ink_extra_edit.setPlaceholderText("Доп. работа...")
+        self.ink_extra_edit.setMaximumWidth(140)
+
         lay.addWidget(badge)
         lay.addWidget(self.chk_ink_refill)
         lay.addWidget(self.rb_ink_compat)
         lay.addWidget(self.rb_ink_orig)
         lay.addWidget(self.chk_ink_ml)
         lay.addWidget(self.ink_ml_spin)
-
-        for ml in (5, 10, 15, 20, 50, 100):
-            b = QPushButton(f"{ml}")
-            b.setProperty("smallBtn", True)
-            b.setFixedSize(32, 26)
-            b.setEnabled(False)
-            b.clicked.connect(lambda _=False, v=ml: self.ink_ml_spin.setValue(v))
-            self.ml_preset_btns.append(b)
-            lay.addWidget(b)
-
-        def toggle_ml(checked: bool):
-            self.ink_ml_spin.setEnabled(checked)
-            for b in self.ml_preset_btns:
-                b.setEnabled(checked)
-
-        self.chk_ink_ml.toggled.connect(toggle_ml)
+        lay.addWidget(self.inkjet_works_btn)
+        lay.addWidget(self.chk_ink_new)
+        lay.addWidget(self.chk_ink_writeoff)
+        lay.addWidget(self.ink_extra_edit)
         lay.addStretch()
         return w
 
-    def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._undo_last_action)
-        QShortcut(QKeySequence("Ctrl+P"), self, activated=self._duplicate_selected_row)
-        QShortcut(QKeySequence("Ctrl+C"), self.table_view, activated=self._copy_selected_rows)
-        QShortcut(QKeySequence("Ctrl+V"), self.table_view, activated=self._paste_copied_rows)
-        QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table_view, activated=self._delete_selected_records)
+    # ---- Layout-independent Ctrl+D / Ctrl+P / Ctrl+Z / Ctrl+C / Ctrl+V (EN + RU!) ----
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            mods = event.modifiers()
+            if mods & Qt.KeyboardModifier.ControlModifier:
+                vk = event.nativeVirtualKey()
+                key = event.key()
+                txt = (event.text() or "").lower()
+
+                # Ctrl+D (VK 0x44, Latin D, Russian В) or Ctrl+P (VK 0x50, Latin P, Russian З) -> Duplicate row
+                if vk in (0x44, 0x50) or key in (Qt.Key.Key_D, Qt.Key.Key_P) or txt in ("d", "в", "p", "з"):
+                    self._duplicate_selected_row()
+                    return True
+
+                # Ctrl+Z (VK 0x5A, Latin Z, Russian Я) -> Undo last table action
+                if vk == 0x5A or key == Qt.Key.Key_Z or txt in ("z", "я"):
+                    focus_w = QApplication.focusWidget()
+                    if isinstance(focus_w, QLineEdit) and focus_w.isUndoAvailable() and focus_w.text():
+                        return False
+                    self._undo_last_action()
+                    return True
+
+                # Ctrl+C (VK 0x43) when table is focused -> Copy rows
+                if obj is self.table_view and (vk == 0x43 or key == Qt.Key.Key_C or txt in ("c", "с")):
+                    self._copy_selected_rows()
+                    return True
+
+                # Ctrl+V (VK 0x56) when table is focused -> Paste rows (empty №!)
+                if obj is self.table_view and (vk == 0x56 or key == Qt.Key.Key_V or txt in ("v", "м")):
+                    self._paste_copied_rows()
+                    return True
+        return super().eventFilter(obj, event)
 
     def _setup_keyboard_navigation(self) -> None:
         nav_order = [
@@ -582,7 +601,8 @@ class EmployeeTab(QWidget):
             self.btn_new_num,
             self.chk_laser_refill,
             self.toner_combo,
-            self.chk_laser_repair,
+            self.chk_laser_chip,
+            self.repair_btn,
             self.chk_flag_full,
             self.chk_flag_new,
             self.chk_flag_writeoff,
@@ -592,7 +612,6 @@ class EmployeeTab(QWidget):
             self.date_edit,
             self.btn_submit,
         ]
-        # Set Qt Tab order cleanly
         for a, b in zip(nav_order, nav_order[1:]):
             w_a = a.line_edit if isinstance(a, LiveSearchBox) else a
             w_b = b.line_edit if isinstance(b, LiveSearchBox) else b
@@ -662,80 +681,33 @@ class EmployeeTab(QWidget):
         if idx >= 0:
             self.toner_combo.setCurrentIndex(idx)
 
-    def _rebuild_repair_checkboxes(self) -> None:
-        checked_prev = {cb.text() for cb in self.repair_checkboxes if cb.isChecked()}
-        while self.repair_flow.count():
-            item = self.repair_flow.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self.repair_checkboxes.clear()
+    def _rebuild_repair_parts(self) -> None:
+        parts = [p for p in (self.config.get("repair_parts") or []) if str(p).strip().lower() != "чип"]
+        self.repair_btn.set_parts(parts, keep_checked=True)
 
-        for name in list(self.config.get("repair_parts") or []):
-            cb = QCheckBox(name)
-            if name in checked_prev:
-                cb.setChecked(True)
-            self.repair_checkboxes.append(cb)
-            self.repair_flow.addWidget(cb)
-
-        btn_add = QPushButton("+ Деталь")
-        btn_add.setProperty("smallBtn", True)
-        btn_add.setFixedHeight(24)
-        btn_add.clicked.connect(self._add_repair_part_inline)
-        self.repair_flow.addWidget(btn_add)
-
-    def _rebuild_inkjet_checkboxes(self) -> None:
-        checked_prev = {cb.text() for cb in self.inkjet_checkboxes if cb.isChecked()}
-        while self.inkjet_sub_flow.count():
-            item = self.inkjet_sub_flow.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self.inkjet_checkboxes.clear()
-
-        for name in list(self.config.get("inkjet_parts") or ["Промывка", "Прокачка", "Чип"]):
-            cb = QCheckBox(name)
-            if name in checked_prev:
-                cb.setChecked(True)
-            self.inkjet_checkboxes.append(cb)
-            self.inkjet_sub_flow.addWidget(cb)
-
-        self.chk_ink_new = QCheckBox("Новый")
-        self.chk_ink_writeoff = QCheckBox("Списать")
-        self.ink_extra_edit = QLineEdit()
-        self.ink_extra_edit.setPlaceholderText("Доп. работа...")
-        self.ink_extra_edit.setFixedWidth(180)
-        btn_add = QPushButton("+ Работа")
-        btn_add.setProperty("smallBtn", True)
-        btn_add.setFixedHeight(24)
-        btn_add.clicked.connect(self._add_inkjet_part_inline)
-
-        self.inkjet_sub_flow.addWidget(self.chk_ink_new)
-        self.inkjet_sub_flow.addWidget(self.chk_ink_writeoff)
-        self.inkjet_sub_flow.addWidget(self.ink_extra_edit)
-        self.inkjet_sub_flow.addWidget(btn_add)
-
-    def _add_toner_inline(self) -> None:
-        name, ok = QInputDialog.getText(self, "Новый тонер", "Название тонера:")
-        if ok and name.strip():
-            self.config.add_unique_list_item("toners", name.strip())
-            self._populate_toners()
-            self.toner_combo.setCurrentText(name.strip())
-            self.request_push_lists.emit()
+    def _rebuild_inkjet_parts(self) -> None:
+        parts = list(self.config.get("inkjet_parts") or ["Промывка", "Прокачка", "Чип"])
+        self.inkjet_works_btn.set_parts(parts, keep_checked=True)
 
     def _add_repair_part_inline(self) -> None:
         name, ok = QInputDialog.getText(self, "Новая деталь", "Название детали / операции:")
         if ok and name.strip():
-            self.config.add_unique_list_item("repair_parts", name.strip())
-            self._rebuild_repair_checkboxes()
-            for cb in self.repair_checkboxes:
-                if cb.text().lower() == name.strip().lower():
-                    cb.setChecked(True)
+            clean = name.strip()
+            if clean.lower() == "чип":
+                self.chk_laser_chip.setChecked(True)
+                return
+            self.config.add_unique_list_item("repair_parts", clean)
+            self._rebuild_repair_parts()
+            self.repair_btn.check_by_name(clean)
             self.request_push_lists.emit()
 
     def _add_inkjet_part_inline(self) -> None:
         name, ok = QInputDialog.getText(self, "Работа для струйного", "Название операции:")
         if ok and name.strip():
-            self.config.add_unique_list_item("inkjet_parts", name.strip())
-            self._rebuild_inkjet_checkboxes()
+            clean = name.strip()
+            self.config.add_unique_list_item("inkjet_parts", clean)
+            self._rebuild_inkjet_parts()
+            self.inkjet_works_btn.check_by_name(clean)
             self.request_push_lists.emit()
 
     def _clear_client(self) -> None:
@@ -758,8 +730,6 @@ class EmployeeTab(QWidget):
         self.rb_inkjet.blockSignals(False)
 
         self.row2_mode_stack.setCurrentIndex(1 if is_inkjet else 0)
-        self.repair_frame.setVisible((not is_inkjet) and self.chk_laser_repair.isChecked())
-        self.inkjet_sub_frame.setVisible(is_inkjet)
 
         if is_new_model:
             self.type_hint_lbl.setText("Новый:")
@@ -784,11 +754,8 @@ class EmployeeTab(QWidget):
         is_inkjet = self.rb_inkjet.isChecked()
         self._current_is_inkjet = is_inkjet
         self.row2_mode_stack.setCurrentIndex(1 if is_inkjet else 0)
-        self.repair_frame.setVisible((not is_inkjet) and self.chk_laser_repair.isChecked())
-        self.inkjet_sub_frame.setVisible(is_inkjet)
         if is_inkjet:
             self.num_edit.clear()
-            self.history_hint.setVisible(False)
 
     def _on_cartridge_changed(self, text: str) -> None:
         clean = (text or "").strip()
@@ -814,8 +781,8 @@ class EmployeeTab(QWidget):
         self.client_box.set_items(orgs, keep_text=True)
         self.cart_box.set_items(models, keep_text=True)
         self._populate_toners()
-        self._rebuild_repair_checkboxes()
-        self._rebuild_inkjet_checkboxes()
+        self._rebuild_repair_parts()
+        self._rebuild_inkjet_parts()
 
     def refresh_sheet_combo(self) -> None:
         cur = self.sheet_combo.currentText() or self.active_year
@@ -831,6 +798,7 @@ class EmployeeTab(QWidget):
         self._update_editable_state()
 
     def _on_sheet_changed(self, _sheet: str) -> None:
+        self.cal_jump_btn.reset_label()
         self._update_editable_state()
         self.reload_table(scroll_to_bottom=True)
 
@@ -840,19 +808,17 @@ class EmployeeTab(QWidget):
         self.readonly_badge.setVisible(not is_active)
         self.btn_bill.setEnabled(is_active)
         self.btn_unbill.setEnabled(is_active)
-        self.btn_delete.setEnabled(is_active)
-        self.btn_undo.setEnabled(is_active and len(self._undo_stack) > 0)
 
     def update_reserve_badge(self) -> None:
         nums = self.config.get_reserved_numbers()
         if nums:
             self.btn_new_num.setToolTip(
-                f"Мгновенный уникальный номер из запаса (осталось {len(nums)} шт., след. {nums[0]}). Работает и офлайн."
+                f"Вставить следующий уникальный номер (в запасе {len(nums)} шт., след. {nums[0]})"
             )
         else:
             self.btn_new_num.setToolTip("Запас номеров пуст — нажмите для бронирования блока в Google.")
 
-    def _assign_new_number(self) -> None:
+    def _pop_unique_number(self) -> Optional[int]:
         num = self.config.pop_reserved_number()
         if num is None:
             self.request_reserve_numbers.emit()
@@ -862,24 +828,19 @@ class EmployeeTab(QWidget):
                 "Локальный запас номеров сейчас пополняется из Google.\n"
                 "Подождите 1–2 секунды и нажмите «+ Новый №» снова.",
             )
-            return
-
-        self.num_edit.setText(str(num))
-        if self._duplicate_mode:
-            self.history_hint.setText(
-                f"Дублирование строки: присвоен <b>№ {num}</b> — нажмите <b>Enter</b> или «Добавить» для сохранения."
-            )
-        else:
-            self.history_hint.setText(f"Присвоен уникальный номер из запаса: <b>{num}</b>")
-        self.history_hint.setStyleSheet(
-            "background: #EBF5FB; color: #1B4F72; border: 1px solid #AED6F1; padding: 5px 10px; border-radius: 5px;"
-        )
-        self.history_hint.setVisible(True)
+            return None
         self.update_reserve_badge()
-        self.num_edit.setFocus()
-
         if len(self.config.get_reserved_numbers()) < 5:
             self.request_reserve_numbers.emit()
+        return num
+
+    def _assign_new_number(self) -> None:
+        # Silently put unique number into field — NO banner message!
+        num = self._pop_unique_number()
+        if num is None:
+            return
+        self.num_edit.setText(str(num))
+        self.num_edit.setFocus()
 
     def _on_num_enter_pressed(self) -> None:
         if self._duplicate_mode and self.num_edit.text().strip():
@@ -892,27 +853,21 @@ class EmployeeTab(QWidget):
             return
         num = self.num_edit.text().strip()
         if not num:
-            if not self._duplicate_mode:
-                self.history_hint.setVisible(False)
             return
 
         history = self.cache_db.find_history_by_number(num, limit=10)
         if not history:
-            if not self._duplicate_mode:
-                self.history_hint.setText(f"№ {num}: записей в истории пока нет (новый картридж).")
-                self.history_hint.setStyleSheet(
-                    "background: #F4F6F7; color: #566573; padding: 5px 10px; border-radius: 5px;"
-                )
-                self.history_hint.setVisible(True)
             return
 
         last = history[0]
         if not self._duplicate_mode:
             if last.get("org") and not self.client_box.text().strip():
-                self.client_box.setText(FL_DISPLAY if last["org"].lower() == "фл" else last["org"])
+                org_disp = FL_DISPLAY if is_individual_client(last["org"]) else last["org"]
+                self.client_box.setText(org_disp)
             if last.get("cartridge") and not self.cart_box.text().strip():
                 self.cart_box.setText(last["cartridge"])
 
+        # Report brief history summary in status bar without shifting form layout!
         last_toner = ""
         if last.get("details_json"):
             try:
@@ -920,30 +875,12 @@ class EmployeeTab(QWidget):
                 last_toner = d.get("toner", "")
             except Exception:
                 pass
-
-        info_parts = [
-            f"<b>№ {num}</b> — визитов: {len(history)}.",
-            f"Последний: <b>{last.get('date_str') or '—'}</b> ({last.get('file_name')}/{last.get('sheet_name')}) — {last.get('work') or '—'}",
-        ]
-        if last_toner:
-            info_parts.append(f"[Тонер: <b>{last_toner}</b>]")
-        wear = int(last.get("wear") or 0)
-        if wear in (1, 2, 3):
-            info_parts.append(f"[Износ: <b>{WEAR_LABELS[wear]}</b>]")
-
-        comment = str(last.get("comment") or "").strip()
-        if comment:
-            info_parts.append(f"<br><span style='color:#C8520E;'><b>! Важно:</b> {comment}</span>")
-            self.history_hint.setStyleSheet(
-                "background: #FEF5E7; color: #1C2833; border: 1px solid #F5B041; padding: 5px 10px; border-radius: 5px;"
-            )
-        else:
-            self.history_hint.setStyleSheet(
-                "background: #EAFAF1; color: #145A32; border: 1px solid #A9DFBF; padding: 5px 10px; border-radius: 5px;"
-            )
-
-        self.history_hint.setText(" ".join(info_parts))
-        self.history_hint.setVisible(True)
+        toner_txt = f" | Тонер: {last_toner}" if last_toner else ""
+        comm = str(last.get("comment") or "").strip()
+        comm_txt = f" | ! {comm}" if comm else ""
+        self.status_message.emit(
+            f"№ {num}: визитов {len(history)}, посл. {last.get('date_str') or '—'} — {last.get('work') or '—'}{toner_txt}{comm_txt}"
+        )
 
     def _build_work_payload(self) -> Tuple[str, Dict[str, Any]]:
         is_laser = not self._current_is_inkjet
@@ -956,10 +893,12 @@ class EmployeeTab(QWidget):
                 details["refill"] = True
                 details["toner"] = self.toner_combo.currentText().strip()
 
-            selected_parts = []
-            if self.chk_laser_repair.isChecked():
-                selected_parts = [cb.text() for cb in self.repair_checkboxes if cb.isChecked()]
-                work_parts.extend(selected_parts)
+            if self.chk_laser_chip.isChecked():
+                work_parts.append("Чип")
+                details["chip"] = True
+
+            selected_parts = self.repair_btn.selected_parts()
+            work_parts.extend(selected_parts)
             details["parts"] = selected_parts
 
             flags = []
@@ -988,7 +927,7 @@ class EmployeeTab(QWidget):
                 else:
                     work_parts.append(f"Заправка ({ink_type})")
 
-            selected_parts = [cb.text() for cb in self.inkjet_checkboxes if cb.isChecked()]
+            selected_parts = self.inkjet_works_btn.selected_parts()
             work_parts.extend(selected_parts)
             details["parts"] = selected_parts
 
@@ -1011,7 +950,7 @@ class EmployeeTab(QWidget):
         if not self._is_active_sheet_selected():
             return
         raw_client = self.client_box.text().strip()
-        org = "фл" if raw_client.lower() in ("фл", "физ. лицо", "физ. лицо (фл)") else raw_client
+        org = FL_DISPLAY if is_individual_client(raw_client) else raw_client
         cart = self.cart_box.text().strip()
         is_inkjet = self._current_is_inkjet
         num = "" if is_inkjet else self.num_edit.text().strip()
@@ -1022,7 +961,7 @@ class EmployeeTab(QWidget):
         work_text, details = self._build_work_payload()
 
         if not org:
-            QMessageBox.warning(self, "Проверка", "Укажите клиента (или выберите «Физ. лицо (фл)» в выпадающем списке).")
+            QMessageBox.warning(self, "Проверка", "Укажите клиента (или выберите «Физ. лицо» в списке).")
             return
         if not cart:
             QMessageBox.warning(self, "Проверка", "Укажите модель картриджа.")
@@ -1067,16 +1006,14 @@ class EmployeeTab(QWidget):
         self.request_flush_queue.emit()
 
     def _reset_after_add(self) -> None:
-        # Keep client pinned! Reset cartridge, number, works, wear, comment.
+        # Keep client pinned! Reset cartridge, number, chip, repair, flags, wear, comment.
         self.num_edit.clear()
         self.cart_box.clear()
-        self.history_hint.setVisible(False)
         self._set_cart_type_ui(False, is_new_model=False)
 
         self.chk_laser_refill.setChecked(True)
-        self.chk_laser_repair.setChecked(False)
-        for cb in self.repair_checkboxes:
-            cb.setChecked(False)
+        self.chk_laser_chip.setChecked(False)
+        self.repair_btn.clear_selection()
         self.chk_flag_full.setChecked(False)
         self.chk_flag_new.setChecked(False)
         self.chk_flag_writeoff.setChecked(False)
@@ -1084,8 +1021,7 @@ class EmployeeTab(QWidget):
 
         self.chk_ink_refill.setChecked(True)
         self.chk_ink_ml.setChecked(False)
-        for cb in self.inkjet_checkboxes:
-            cb.setChecked(False)
+        self.inkjet_works_btn.clear_selection()
         self.chk_ink_new.setChecked(False)
         self.chk_ink_writeoff.setChecked(False)
         self.ink_extra_edit.clear()
@@ -1094,31 +1030,8 @@ class EmployeeTab(QWidget):
         self.comment_edit.clear()
         self.cart_box.setFocus()
 
-    def _refresh_date_jump_combo(self, rows: List[Dict[str, Any]]) -> None:
-        seen = set()
-        unique_dates: List[str] = []
-        for r in rows:
-            d = str(r.get("date_str") or "").strip()
-            if d and d not in seen:
-                seen.add(d)
-                unique_dates.append(d)
-        # Newest dates first in the jump dropdown for convenience
-        unique_dates.reverse()
-
-        cur = self.date_jump_combo.currentText()
-        self.date_jump_combo.blockSignals(True)
-        self.date_jump_combo.clear()
-        self.date_jump_combo.addItem("Все дни")
-        self.date_jump_combo.addItems(unique_dates)
-        idx = self.date_jump_combo.findText(cur)
-        self.date_jump_combo.setCurrentIndex(idx if idx > 0 else 0)
-        self.date_jump_combo.blockSignals(False)
-
-    def _on_jump_date_selected(self, index: int) -> None:
-        if index <= 0:
-            return
-        target_date = self.date_jump_combo.itemText(index)
-        row_idx = self.table_model.find_first_row_for_date(target_date)
+    def _on_calendar_date_selected(self, qdate: QDate) -> None:
+        row_idx = self.table_model.find_first_row_for_qdate(qdate)
         if row_idx >= 0:
             model_idx = self.table_model.index(row_idx, 0)
             self.table_view.scrollTo(model_idx, QTableView.ScrollHint.PositionAtTop)
@@ -1139,10 +1052,9 @@ class EmployeeTab(QWidget):
             only_comments=only_c,
             chronological=True,
         )
-        # Show date once per day in normal view; show on every row when filtered so context is clear
         filtered_mode = bool(q or only_unb or only_c)
-        self.table_model.set_rows(rows, show_every_date=filtered_mode)
-        self._refresh_date_jump_combo(rows)
+        self.table_model.set_rows(rows, show_every_row_meta=filtered_mode)
+        self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
         self.count_label.setText(f"Строк: {len(rows)}")
         if scroll_to_bottom and rows:
             QTimer.singleShot(20, self.table_view.scrollToBottom)
@@ -1158,9 +1070,40 @@ class EmployeeTab(QWidget):
         rec = self.table_model.row_at(index.row())
         if not rec:
             return
-        # Click on Cartridge column with orange '!' opens Info immediately
+        # Click on Cartridge column with orange '!' -> open Info card
         if index.column() == 1 and str(rec.get("comment") or "").strip():
             self._open_info_for(rec)
+            return
+        # Click on № column on active sheet -> inline popup to type number OR press '+ Новый №'!
+        if index.column() == 2 and self._is_active_sheet_selected() and not bool(rec.get("is_archive")):
+            self._open_inline_number_editor(index, rec)
+
+    def _open_inline_number_editor(self, index: QModelIndex, rec: Dict[str, Any]) -> None:
+        if self._inline_num_popup is not None:
+            self._inline_num_popup.hide()
+            self._inline_num_popup.deleteLater()
+            self._inline_num_popup = None
+
+        cell_rect = self.table_view.visualRect(index)
+        global_pos = self.table_view.viewport().mapToGlobal(
+            QPoint(cell_rect.x(), cell_rect.bottom() + 2)
+        )
+        popup = InlineNumberPopup(
+            initial_num=str(rec.get("number") or ""),
+            grab_new_number_cb=self._pop_unique_number,
+            parent=self,
+        )
+        popup.number_confirmed.connect(lambda new_num, orig=dict(rec): self._apply_inline_number(orig, new_num))
+        self._inline_num_popup = popup
+        popup.show_at(global_pos)
+
+    def _apply_inline_number(self, original: Dict[str, Any], new_num: str) -> None:
+        clean = (new_num or "").strip()
+        if clean == str(original.get("number") or "").strip():
+            return
+        updated = dict(original)
+        updated["number"] = clean
+        self._apply_record_edit(original, updated)
 
     def _on_row_double_click(self, index: QModelIndex) -> None:
         rec = self.table_model.row_at(index.row())
@@ -1178,54 +1121,44 @@ class EmployeeTab(QWidget):
         can_edit = self._is_active_sheet_selected() and not bool(rec.get("is_archive"))
         dlg = InfoDialog(rec, self.config, can_edit=can_edit, parent=self)
         dlg.show_history_requested.connect(self.request_global_history.emit)
-        dlg.record_edited.connect(lambda upd, orig=dict(rec): self._on_record_edited(orig, upd))
+        dlg.record_edited.connect(lambda upd, orig=dict(rec): self._apply_record_edit(orig, upd))
+        dlg.delete_requested.connect(lambda target: self._delete_records([target]))
         dlg.exec()
 
-    def _on_record_edited(self, original: Dict[str, Any], updated: Dict[str, Any]) -> None:
+    def _apply_record_edit(self, original: Dict[str, Any], updated: Dict[str, Any]) -> None:
         rec_id = int(updated.get("id") or 0)
         if rec_id <= 0:
             return
+        was_pending = bool(original.get("pending"))
         updated["pending"] = True
         self.cache_db.update_record_local(rec_id, updated)
-        self.cache_db.enqueue_op(
-            op_type="edit_record",
-            file_id=self.table_cfg["spreadsheet_id"],
-            file_name=self.table_cfg["name"],
-            sheet_name=str(updated.get("sheet_name") or self.active_year),
-            local_record_id=rec_id,
-            payload=updated,
-        )
+
+        # If this row was still queued as an unsynced 'add_record', update its add payload directly!
+        if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, updated)):
+            self.cache_db.enqueue_op(
+                op_type="edit_record",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=str(updated.get("sheet_name") or self.active_year),
+                local_record_id=rec_id,
+                payload=updated,
+            )
+
         self._push_undo({"action": "edit", "record_id": rec_id, "previous": original})
         self.reload_table(scroll_to_bottom=False)
         self.data_changed.emit()
         self.request_flush_queue.emit()
 
-    # ==================== DELETE, UNDO (Ctrl+Z), COPY/PASTE, DUPLICATE (Ctrl+P) ====================
+    # ==================== DELETE (from Info), UNDO (Ctrl+Z), COPY/PASTE, DUPLICATE (Ctrl+D) ====================
     def _push_undo(self, entry: Dict[str, Any]) -> None:
         self._undo_stack.append(entry)
         if len(self._undo_stack) > 25:
             self._undo_stack.pop(0)
-        self.btn_undo.setEnabled(self._is_active_sheet_selected() and len(self._undo_stack) > 0)
 
-    def _delete_selected_records(self) -> None:
-        if not self._is_active_sheet_selected():
+    def _delete_records(self, recs: List[Dict[str, Any]]) -> None:
+        if not self._is_active_sheet_selected() or not recs:
             return
-        recs = self._selected_records()
-        if not recs:
-            return
-
-        if len(recs) > 1:
-            ans = QMessageBox.question(
-                self,
-                "Удаление записей",
-                f"Удалить выбранные записи ({len(recs)} шт.)?\nПоследнее удаление можно отменить по Ctrl+Z.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-
         deleted_snapshots = []
-        # Delete highest row_num first so Google Sheets row shifting stays accurate!
         for rec in sorted(recs, key=lambda r: int(r.get("row_num") or 0), reverse=True):
             rec_id = int(rec.get("id") or 0)
             if rec_id <= 0:
@@ -1234,7 +1167,6 @@ class EmployeeTab(QWidget):
             if snap:
                 deleted_snapshots.append(snap)
                 if snap.get("pending"):
-                    # Never reached Google yet — just drop its pending add/edit ops!
                     self.cache_db.remove_pending_ops_for_record(rec_id)
                 else:
                     row_num = int(snap.get("row_num") or 0)
@@ -1253,13 +1185,13 @@ class EmployeeTab(QWidget):
             self.reload_table(scroll_to_bottom=False)
             self.data_changed.emit()
             self.request_flush_queue.emit()
+            self.status_message.emit("Запись удалена (отмена — Ctrl+Z)")
 
     def _undo_last_action(self) -> None:
         if not self._is_active_sheet_selected() or not self._undo_stack:
             return
 
         entry = self._undo_stack.pop()
-        self.btn_undo.setEnabled(len(self._undo_stack) > 0)
         act = entry.get("action")
 
         if act == "add":
@@ -1308,7 +1240,11 @@ class EmployeeTab(QWidget):
             prev_states = entry.get("previous") or []
             for billed_val in (True, False):
                 ids = [int(x["id"]) for x in prev_states if bool(x["billed"]) is billed_val]
-                rnums = [int(x["row_num"]) for x in prev_states if bool(x["billed"]) is billed_val and int(x["row_num"]) >= 2]
+                rnums = [
+                    int(x["row_num"])
+                    for x in prev_states
+                    if bool(x["billed"]) is billed_val and int(x["row_num"]) >= 2
+                ]
                 if ids:
                     self.cache_db.set_records_billed_local(ids, billed_val)
                     self.cache_db.enqueue_op(
@@ -1323,6 +1259,7 @@ class EmployeeTab(QWidget):
         self.reload_table(scroll_to_bottom=False)
         self.data_changed.emit()
         self.request_flush_queue.emit()
+        self.status_message.emit("Последнее действие отменено (Ctrl+Z)")
 
     def _copy_selected_rows(self) -> None:
         recs = self._selected_records()
@@ -1331,10 +1268,11 @@ class EmployeeTab(QWidget):
         self._clipboard_records = [dict(r) for r in recs]
         lines = []
         for r in recs:
+            org = FL_DISPLAY if is_individual_client(str(r.get("org") or "")) else str(r.get("org") or "")
             lines.append(
                 "\t".join(
                     [
-                        str(r.get("org") or ""),
+                        org,
                         str(r.get("cartridge") or ""),
                         str(r.get("number") or ""),
                         str(r.get("work") or ""),
@@ -1344,23 +1282,30 @@ class EmployeeTab(QWidget):
                 )
             )
         QApplication.clipboard().setText("\n".join(lines))
+        self.status_message.emit(f"Скопировано строк: {len(recs)} (Ctrl+V — вставить с пустым №)")
 
     def _paste_copied_rows(self) -> None:
-        if not self._is_active_sheet_selected():
-            return
-        if not self._clipboard_records:
+        """Pastes copied row(s) with EMPTY № (click the № cell to type or click '+ Новый №') and keeps client batch."""
+        if not self._is_active_sheet_selected() or not self._clipboard_records:
             return
         today = self.date_edit.date().toString("dd.MM.yyyy")
         master = str(self.config.get("current_master", "Костя")).strip()
-        last_id = 0
+
+        # If client is currently active in form, continue that client if user didn't change it;
+        # otherwise use copied record's client (table automatically hides duplicate consecutive client!)
+        active_client_raw = self.client_box.text().strip()
+        last_inserted_row_idx = -1
+
         for src in self._clipboard_records:
+            org_val = active_client_raw or str(src.get("org") or "")
+            org_clean = FL_DISPLAY if is_individual_client(org_val) else org_val
             rec = {
                 "file_id": self.table_cfg["spreadsheet_id"],
                 "file_name": self.table_cfg["name"],
                 "sheet_name": self.active_year,
-                "org": src.get("org", ""),
+                "org": org_clean,
                 "cartridge": src.get("cartridge", ""),
-                "number": src.get("number", ""),
+                "number": "",  # ALWAYS EMPTY on paste!
                 "work": src.get("work", ""),
                 "master": master,
                 "date_str": today,
@@ -1370,23 +1315,29 @@ class EmployeeTab(QWidget):
                 "details_json": src.get("details_json", ""),
                 "is_inkjet": bool(src.get("is_inkjet")),
             }
-            last_id = self.cache_db.insert_local_record(rec, pending=True)
+            new_id = self.cache_db.insert_local_record(rec, pending=True)
             self.cache_db.enqueue_op(
                 op_type="add_record",
                 file_id=self.table_cfg["spreadsheet_id"],
                 file_name=self.table_cfg["name"],
                 sheet_name=self.active_year,
-                local_record_id=last_id,
+                local_record_id=new_id,
                 payload=rec,
             )
-            self._push_undo({"action": "add", "record_id": last_id, "snapshot": rec})
+            self._push_undo({"action": "add", "record_id": new_id, "snapshot": rec})
 
         self.reload_table(scroll_to_bottom=True)
         self.data_changed.emit()
         self.request_flush_queue.emit()
 
+        # Select the newly pasted row and highlight its № cell
+        last_inserted_row_idx = self.table_model.rowCount() - 1
+        if last_inserted_row_idx >= 0:
+            self.table_view.selectRow(last_inserted_row_idx)
+            self.status_message.emit("Строка вставлена с пустым № — кликните по ячейке «№», чтобы ввести или выдать новый")
+
     def _duplicate_selected_row(self) -> None:
-        """Ctrl+P: duplicates the selected cartridge into the entry bar and focuses Number field!"""
+        """Ctrl+D (or Ctrl+P): copies selected row into entry form with empty № and focuses Number field!"""
         if not self._is_active_sheet_selected():
             return
         recs = self._selected_records()
@@ -1395,7 +1346,7 @@ class EmployeeTab(QWidget):
         rec = recs[-1]
 
         org = str(rec.get("org") or "")
-        self.client_box.setText(FL_DISPLAY if org.lower() == "фл" else org)
+        self.client_box.setText(FL_DISPLAY if is_individual_client(org) else org)
         self.cart_box.setText(str(rec.get("cartridge") or ""))
 
         details = {}
@@ -1418,13 +1369,15 @@ class EmployeeTab(QWidget):
                 idx = self.toner_combo.findText(str(details["toner"]))
                 if idx >= 0:
                     self.toner_combo.setCurrentIndex(idx)
-            any_part = False
-            for cb in self.repair_checkboxes:
-                hit = (cb.text().lower() in parts_low) or (cb.text().lower() in work_low)
-                cb.setChecked(hit)
-                if hit:
-                    any_part = True
-            self.chk_laser_repair.setChecked(any_part)
+            self.chk_laser_chip.setChecked(
+                bool(details.get("chip")) or ("чип" in parts_low) or ("чип" in work_low)
+            )
+            matched_parts = [
+                p
+                for p in (self.config.get("repair_parts") or [])
+                if p.lower() != "чип" and ((p.lower() in parts_low) or (p.lower() in work_low))
+            ]
+            self.repair_btn.set_selected_parts(matched_parts)
             self.chk_flag_full.setChecked("полный" in flags_low or "полный" in work_low)
             self.chk_flag_new.setChecked("новый" in flags_low or "новый" in work_low)
             self.chk_flag_writeoff.setChecked("списать" in flags_low or "списать" in work_low)
@@ -1440,8 +1393,12 @@ class EmployeeTab(QWidget):
                 self.ink_ml_spin.setValue(int(details["ink_ml"]))
             else:
                 self.chk_ink_ml.setChecked(False)
-            for cb in self.inkjet_checkboxes:
-                cb.setChecked((cb.text().lower() in parts_low) or (cb.text().lower() in work_low))
+            matched_ink = [
+                p
+                for p in (self.config.get("inkjet_parts") or [])
+                if (p.lower() in parts_low) or (p.lower() in work_low)
+            ]
+            self.inkjet_works_btn.set_selected_parts(matched_ink)
             self.chk_ink_new.setChecked("новый" in flags_low or "новый" in work_low)
             self.chk_ink_writeoff.setChecked("списать" in flags_low or "списать" in work_low)
             self.ink_extra_edit.setText(str(details.get("extra") or ""))
@@ -1452,18 +1409,11 @@ class EmployeeTab(QWidget):
         self._duplicate_mode = True
         self.num_edit.clear()
         if not is_ink:
-            self.history_hint.setText(
-                "<b>Дублирование (Ctrl+P):</b> введите № картриджа или нажмите <b>«+ Новый №»</b>, затем <b>Enter</b>."
-            )
-            self.history_hint.setStyleSheet(
-                "background: #EBF5FB; color: #1B4F72; border: 1.5px solid #5DADE2; padding: 5px 10px; border-radius: 5px;"
-            )
-            self.history_hint.setVisible(True)
             self.num_edit.setFocus()
+            self.status_message.emit("Дублирование (Ctrl+D): введите № или нажмите «+ Новый №», затем Enter")
         else:
-            self.history_hint.setText("<b>Дублирование струйного (Ctrl+P):</b> нажмите <b>«Добавить»</b>.")
-            self.history_hint.setVisible(True)
             self.btn_submit.setFocus()
+            self.status_message.emit("Дублирование струйного (Ctrl+D): нажмите «Добавить»")
 
     def _mark_selected_billed(self, billed: bool) -> None:
         if not self._is_active_sheet_selected():
