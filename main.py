@@ -1,0 +1,144 @@
+import ctypes
+import os
+import sys
+
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+
+from app.cache_db import CacheDB
+from app.config import AppConfig
+from app.main_window import MainWindow
+from app.paths import get_icon_png
+from app.sheets_api import SheetsClient
+from app.version import APP_NAME
+
+APP_STYLESHEET = """
+QMainWindow, QDialog {
+    background-color: #F4F6F7;
+}
+QWidget {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 10pt;
+    color: #1C2833;
+}
+QFrame#HeaderCard, QFrame#FormCard {
+    background-color: #FFFFFF;
+    border: 1px solid #D5DBDB;
+    border-radius: 8px;
+}
+QFrame#SubPanel {
+    background-color: #F8F9F9;
+    border: 1px solid #E5E8E8;
+    border-radius: 6px;
+}
+QFrame#UpdateBanner {
+    background-color: #EAFAF1;
+    border: 1px solid #2ECC71;
+    border-radius: 6px;
+}
+QFrame#SetupBanner {
+    background-color: #FEF9E7;
+    border: 1px solid #F4D03F;
+    border-radius: 6px;
+}
+QLineEdit, QComboBox, QDateEdit, QSpinBox {
+    background-color: #FFFFFF;
+    border: 1px solid #BDC3C7;
+    border-radius: 5px;
+    padding: 4px 8px;
+    min-height: 22px;
+}
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {
+    border: 1.5px solid #198744;
+}
+QPushButton {
+    background-color: #FFFFFF;
+    border: 1px solid #BDC3C7;
+    border-radius: 5px;
+    padding: 5px 12px;
+}
+QPushButton:hover {
+    background-color: #F0F3F4;
+    border-color: #85929E;
+}
+QPushButton#PrimaryBtn {
+    background-color: #198744;
+    color: #FFFFFF;
+    border: 1px solid #145A32;
+    font-weight: 600;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #1E9E51;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #82E0AA;
+    border-color: #82E0AA;
+}
+QPushButton#AccentSecondaryBtn {
+    background-color: #FEF5E7;
+    color: #7D6608;
+    border: 1px solid #F5B20C;
+    font-weight: 600;
+}
+QPushButton#AccentSecondaryBtn:hover {
+    background-color: #FDEBD0;
+}
+QPushButton[wearBtn="true"] {
+    padding: 3px 7px;
+    font-size: 9pt;
+}
+QPushButton[wearBtn="true"]:checked {
+    background-color: #EAFAF1;
+    border: 1.5px solid #198744;
+    font-weight: 600;
+}
+QTableView {
+    background-color: #FFFFFF;
+    alternate-background-color: #F8F9F9;
+    border: 1px solid #D5DBDB;
+    border-radius: 6px;
+    gridline-color: #EBEDEF;
+    selection-background-color: #D4EFDF;
+    selection-color: #145A32;
+}
+QHeaderView::section {
+    background-color: #145A32;
+    color: #FFFFFF;
+    font-weight: 600;
+    padding: 6px 8px;
+    border: none;
+    border-right: 1px solid #1E8449;
+}
+"""
+
+
+def set_windows_app_id() -> None:
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("exelent.pskov.xservice")
+        except Exception:
+            pass
+
+
+def main() -> int:
+    set_windows_app_id()
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setApplicationName(APP_NAME)
+    app.setStyleSheet(APP_STYLESHEET)
+
+    icon_path = get_icon_png()
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
+
+    config = AppConfig()
+    cache_db = CacheDB()
+    sheets = SheetsClient(config)
+
+    window = MainWindow(config, cache_db, sheets)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

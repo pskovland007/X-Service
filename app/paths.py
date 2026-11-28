@@ -1,0 +1,36 @@
+import sys
+from pathlib import Path
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_app_dir() -> Path:
+    """Directory next to X-Service.exe (portable mode) or project root in dev."""
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def get_resource_dir() -> Path:
+    """Directory containing bundled read-only assets."""
+    if is_frozen() and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent.parent
+
+
+def get_icon_png() -> Path:
+    return get_resource_dir() / "assets" / "icon.png"
+
+
+def get_icon_ico() -> Path:
+    return get_resource_dir() / "assets" / "icon.ico"
+
+
+def get_config_path() -> Path:
+    return get_app_dir() / "config.json"
+
+
+def get_db_path() -> Path:
+    return get_app_dir() / "cache.db"
