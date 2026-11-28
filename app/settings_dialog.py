@@ -1,9 +1,11 @@
 from typing import Any, Dict, List
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -25,15 +27,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig, extract_spreadsheet_id
+from app.config import AppConfig, extract_spreadsheet_id, make_portable_path
 from app.sheets_api import SheetsClient
+from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
+from app.widgets import make_color_dot_icon
 
 
 class TableEditDialog(QDialog):
-    def __init__(self, name: str = "", url: str = "", is_main: bool = False, parent=None):
+    def __init__(
+        self,
+        name: str = "",
+        url: str = "",
+        is_main: bool = False,
+        theme: str = "mint",
+        custom_color: str = "",
+        parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Подключение Google Таблицы")
-        self.resize(520, 180)
+        self.resize(540, 230)
+        self._custom_hex = custom_color or "#58D68D"
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -44,22 +57,52 @@ class TableEditDialog(QDialog):
         self.url_edit.setPlaceholderText(
             "Вставьте полную ссылку на Google Таблицу (https://docs.google.com/spreadsheets/d/...)"
         )
+
+        # Pastel theme selector
+        theme_row = QHBoxLayout()
+        self.theme_combo = QComboBox()
+        for preset in PASTEL_PRESETS:
+            self.theme_combo.addItem(make_color_dot_icon(preset["dot"]), preset["name"], preset["id"])
+        self.theme_combo.addItem(make_color_dot_icon(self._custom_hex), "Свой цвет...", "custom")
+
+        idx = self.theme_combo.findData(theme)
+        self.theme_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+        self.btn_pick_color = QPushButton("Выбрать цвет")
+        self.btn_pick_color.clicked.connect(self._pick_custom_color)
+        self.btn_pick_color.setEnabled(self.theme_combo.currentData() == "custom")
+        self.theme_combo.currentIndexChanged.connect(
+            lambda _: self.btn_pick_color.setEnabled(self.theme_combo.currentData() == "custom")
+        )
+
+        theme_row.addWidget(self.theme_combo, 1)
+        theme_row.addWidget(self.btn_pick_color)
+
         self.main_chk = QCheckBox("Главная таблица (хранит единый счётчик № и общие списки)")
         self.main_chk.setChecked(is_main)
 
-        form.addRow("Название файла:", self.name_edit)
+        form.addRow("Название вкладки:", self.name_edit)
         form.addRow("Ссылка / ID:", self.url_edit)
+        form.addRow("Цветовая схема:", theme_row)
         form.addRow("", self.main_chk)
         layout.addLayout(form)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._validate)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def _pick_custom_color(self) -> None:
+        col = QColorDialog.getColor(QColor(self._custom_hex), self, "Выберите базовый цвет вкладки")
+        if col.isValid():
+            self._custom_hex = col.name()
+            idx = self.theme_combo.findData("custom")
+            if idx >= 0:
+                self.theme_combo.setItemIcon(idx, make_color_dot_icon(self._custom_hex))
+
     def _validate(self) -> None:
         if not self.name_edit.text().strip():
-            QMessageBox.warning(self, "Проверка", "Укажите название файла (например, Костя).")
+            QMessageBox.warning(self, "Проверка", "Укажите название вкладки (например, Костя).")
             return
         sid = extract_spreadsheet_id(self.url_edit.text())
         if not sid:
@@ -73,11 +116,14 @@ class TableEditDialog(QDialog):
 
     def get_result(self) -> Dict[str, Any]:
         url = self.url_edit.text().strip()
+        theme_id = str(self.theme_combo.currentData() or "mint")
         return {
             "name": self.name_edit.text().strip(),
             "url": url,
             "spreadsheet_id": extract_spreadsheet_id(url),
             "is_main": self.main_chk.isChecked(),
+            "theme": theme_id,
+            "custom_color": self._custom_hex if theme_id == "custom" else "",
         }
 
 
@@ -89,12 +135,13 @@ class SettingsDialog(QDialog):
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
 
         self.setWindowTitle("Настройки X-Сервис")
-        self.resize(700, 520)
+        self.resize(740, 540)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
         root.addWidget(tabs)
 
+        # ---- Tab 1: Google API & Tables ----
         tab_google = QWidget()
         t1_layout = QVBoxLayout(tab_google)
 
@@ -111,7 +158,7 @@ class SettingsDialog(QDialog):
 
         row_email = QHBoxLayout()
         self.email_label = QLabel()
-        self.email_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.email_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         btn_copy_email = QPushButton("Копировать email робота")
         btn_copy_email.clicked.connect(self._copy_email)
         row_email.addWidget(self.email_label, 1)
@@ -119,21 +166,22 @@ class SettingsDialog(QDialog):
         cred_lay.addLayout(row_email)
         t1_layout.addWidget(cred_box)
 
-        tbl_box = QGroupBox("Подключённые Google Таблицы сотрудников")
+        tbl_box = QGroupBox("Подключённые Google Таблицы сотрудников (вкладки и цвета)")
         tbl_lay = QVBoxLayout(tbl_box)
 
-        self.tbl_widget = QTableWidget(0, 3)
-        self.tbl_widget.setHorizontalHeaderLabels(["Название", "ID таблицы", "Главная"])
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.tbl_widget.setSelectionBehavior(QTableWidget.SelectRows)
-        self.tbl_widget.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_widget = QTableWidget(0, 4)
+        self.tbl_widget.setHorizontalHeaderLabels(["Вкладка", "Цветовая схема", "ID таблицы", "Главная"])
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         tbl_lay.addWidget(self.tbl_widget)
 
         btn_row = QHBoxLayout()
         btn_add = QPushButton("+ Добавить таблицу")
-        btn_edit = QPushButton("Изменить")
+        btn_edit = QPushButton("Изменить / Цвет")
         btn_del = QPushButton("Удалить")
         btn_test = QPushButton("Проверить связь")
         btn_add.clicked.connect(self._add_table)
@@ -148,8 +196,9 @@ class SettingsDialog(QDialog):
         tbl_lay.addLayout(btn_row)
         t1_layout.addWidget(tbl_box, 1)
 
-        tabs.addTab(tab_google, "Google Таблицы")
+        tabs.addTab(tab_google, "Google Таблицы и цвета")
 
+        # ---- Tab 2: Workstation, Counter Reserve, Password ----
         tab_work = QWidget()
         t2_layout = QVBoxLayout(tab_work)
 
@@ -175,30 +224,39 @@ class SettingsDialog(QDialog):
         self.sync_spin = QSpinBox()
         self.sync_spin.setRange(15, 600)
         self.sync_spin.setSuffix(" сек.")
-        self.sync_spin.setValue(int(config.get("sync_interval_sec", 45)))
+        self.sync_spin.setValue(int(config.get("sync_interval_sec", 40)))
         self.sync_spin.setMaximumWidth(140)
-        form.addRow("Автообновление листа:", self.sync_spin)
+        form.addRow("Автосинхронизация:", self.sync_spin)
+
+        # Atomic offline number reserve info
+        res_nums = config.get_reserved_numbers()
+        if res_nums:
+            res_text = f"<b>{len(res_nums)} шт.</b> ({res_nums[0]}–{res_nums[-1]}) — готово для работы онлайн и офлайн"
+        else:
+            res_text = "Пока 0 шт. (зарезервируется автоматически при подключении)"
+        self.reserve_lbl = QLabel(res_text)
+        form.addRow("Локальный запас №:", self.reserve_lbl)
 
         counter_row = QHBoxLayout()
         self.counter_spin = QSpinBox()
         self.counter_spin.setRange(1, 9_999_999)
         self.counter_spin.setValue(int(config.get("counter_start", 38082)))
         self.counter_spin.setMaximumWidth(150)
-        btn_apply_counter = QPushButton("Записать № в Google Таблицу")
+        btn_apply_counter = QPushButton("Задать стартовый № в Google")
         btn_apply_counter.clicked.connect(self._push_counter)
         counter_row.addWidget(self.counter_spin)
         counter_row.addWidget(btn_apply_counter)
         counter_row.addStretch()
-        form.addRow("Следующий единый №:", counter_row)
+        form.addRow("Следующий блок № с:", counter_row)
 
         pwd_row = QHBoxLayout()
         self.pwd_edit = QLineEdit(str(config.get("price_password", "1234")))
-        self.pwd_edit.setEchoMode(QLineEdit.Password)
+        self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.pwd_edit.setMaximumWidth(180)
         chk_show_pwd = QCheckBox("Показать")
         chk_show_pwd.toggled.connect(
             lambda checked: self.pwd_edit.setEchoMode(
-                QLineEdit.Normal if checked else QLineEdit.Password
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
             )
         )
         pwd_row.addWidget(self.pwd_edit)
@@ -211,9 +269,9 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(tab_work, "Рабочее место и счётчик")
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Сохранить")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
         buttons.accepted.connect(self._save_and_close)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -236,7 +294,7 @@ class SettingsDialog(QDialog):
             self, "Выберите credentials.json", "", "JSON файлы (*.json);;Все файлы (*.*)"
         )
         if path:
-            self.cred_edit.setText(path)
+            self.cred_edit.setText(make_portable_path(path))
             self._refresh_email_label()
 
     def _copy_email(self) -> None:
@@ -251,17 +309,21 @@ class SettingsDialog(QDialog):
     def _refresh_table_list(self) -> None:
         self.tbl_widget.setRowCount(len(self.tables_draft))
         for i, item in enumerate(self.tables_draft):
+            pal = get_theme_palette(item.get("theme", "mint"), item.get("custom_color", ""))
             self.tbl_widget.setItem(i, 0, QTableWidgetItem(item["name"]))
-            self.tbl_widget.setItem(i, 1, QTableWidgetItem(item["spreadsheet_id"]))
-            self.tbl_widget.setItem(i, 2, QTableWidgetItem("★ Да" if item.get("is_main") else ""))
+            theme_item = QTableWidgetItem(make_color_dot_icon(pal["dot"]), pal["name"])
+            self.tbl_widget.setItem(i, 1, theme_item)
+            self.tbl_widget.setItem(i, 2, QTableWidgetItem(item["spreadsheet_id"]))
+            self.tbl_widget.setItem(i, 3, QTableWidgetItem("★ Да" if item.get("is_main") else ""))
 
     def _set_single_main(self, main_index: int) -> None:
         for i, item in enumerate(self.tables_draft):
             item["is_main"] = i == main_index
 
     def _add_table(self) -> None:
-        dlg = TableEditDialog(is_main=(len(self.tables_draft) == 0), parent=self)
-        if dlg.exec() == QDialog.Accepted:
+        next_theme = default_theme_for_index(len(self.tables_draft))
+        dlg = TableEditDialog(is_main=(len(self.tables_draft) == 0), theme=next_theme, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
             res = dlg.get_result()
             self.tables_draft.append(res)
             if res["is_main"]:
@@ -273,8 +335,15 @@ class SettingsDialog(QDialog):
         if row < 0 or row >= len(self.tables_draft):
             return
         cur = self.tables_draft[row]
-        dlg = TableEditDialog(cur["name"], cur["url"], cur.get("is_main", False), parent=self)
-        if dlg.exec() == QDialog.Accepted:
+        dlg = TableEditDialog(
+            cur["name"],
+            cur["url"],
+            cur.get("is_main", False),
+            cur.get("theme", "mint"),
+            cur.get("custom_color", ""),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
             res = dlg.get_result()
             self.tables_draft[row] = res
             if res["is_main"]:
@@ -319,12 +388,14 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Нет таблицы", "Сначала добавьте хотя бы одну Google Таблицу.")
             return
         val = self.counter_spin.value()
+        block_size = int(self.config.get("counter_block_size", 15))
         try:
-            self.sheets.set_counter_value(main_tbl, val)
+            self.sheets.set_next_counter_value(main_tbl, val, block_size=block_size)
+            self.reserve_lbl.setText("Запас сброшен — новый блок стартует ровно с " + str(val))
             QMessageBox.information(
                 self,
                 "Счётчик обновлён",
-                f"Единый счётчик в главной таблице «{main_tbl['name']}» установлен на {val}.",
+                f"Следующий блок номеров в таблице «{main_tbl['name']}» начнётся с {val}.",
             )
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка", str(exc))

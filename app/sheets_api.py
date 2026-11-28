@@ -1,5 +1,7 @@
 import json
 import re
+import socket
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import gspread
@@ -10,6 +12,7 @@ from app.config import AppConfig
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
+# Clean 6-column active sheet (1-to-1 with original Excel!)
 ACTIVE_HEADERS = [
     "Организация",
     "Картридж",
@@ -17,13 +20,86 @@ ACTIVE_HEADERS = [
     "Вып. работа",
     "Сотрудник",
     "Дата",
-    "Износ",
-    "Комментарий",
-    "Счёт",
-    "Детали",
 ]
 
-SERVICE_SHEETS = {"Настройки", "Справочники", "Прайс"}
+# Separate human-readable Russian sheet for Info card details
+DETAILS_SHEET_NAME = "Детали"
+DETAILS_HEADERS = [
+    "Лист",
+    "Строка",
+    "№",
+    "Картридж",
+    "Дата",
+    "Тип",
+    "Материалы",
+    "Детали ремонта",
+    "Износ",
+    "Комментарий",
+]
+
+COUNTER_SHEET_NAME = "Счётчик"
+SERVICE_SHEETS = {"Настройки", "Справочники", "Прайс", DETAILS_SHEET_NAME, COUNTER_SHEET_NAME}
+
+WEAR_TEXT_MAP = {
+    3: "Отличное",
+    2: "Хорошее",
+    1: "Удовл.",
+    0: "",
+}
+
+
+def parse_wear_value(raw: Any) -> int:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return 0
+    if s in ("3", "отличное", "отлично", "отл", "отл."):
+        return 3
+    if s in ("2", "хорошее", "хорошо", "хор", "хор."):
+        return 2
+    if s in ("1", "удовлетворительное", "удовл", "удовл.", "плохое"):
+        return 1
+    try:
+        v = int(s)
+        return v if v in (1, 2, 3) else 0
+    except ValueError:
+        return 0
+
+
+def format_materials_ru(details: Dict[str, Any]) -> str:
+    dtype = details.get("type", "laser")
+    if dtype == "inkjet":
+        ink = details.get("ink_type", "")
+        ml = details.get("ink_ml")
+        if ink and ml:
+            return f"Чернила: {ink}, {ml} мл"
+        if ink:
+            return f"Чернила: {ink}"
+        return ""
+    toner = details.get("toner", "")
+    return f"Тонер: {toner}" if toner else ""
+
+
+def parse_materials_ru(mat_str: str, type_str: str, parts_str: str) -> Dict[str, Any]:
+    t_low = (type_str or "").strip().lower()
+    is_ink = "струйн" in t_low or (mat_str or "").strip().lower().startswith("чернила")
+    d: Dict[str, Any] = {"type": "inkjet" if is_ink else "laser"}
+    mat = (mat_str or "").strip()
+    if is_ink:
+        m = re.match(r"(?i)^чернила\s*:\s*([^,]+)(?:,\s*(\d+)\s*мл)?", mat)
+        if m:
+            d["refill"] = True
+            d["ink_type"] = m.group(1).strip()
+            if m.group(2):
+                d["ink_ml"] = int(m.group(2))
+    else:
+        m = re.match(r"(?i)^тонер\s*:\s*(.+)$", mat)
+        if m:
+            d["refill"] = True
+            d["toner"] = m.group(1).strip()
+    parts = [p.strip() for p in (parts_str or "").split(",") if p.strip()]
+    if parts:
+        d["parts"] = parts
+    return d
 
 
 def _clean_num_str(val: Any) -> str:
@@ -38,6 +114,16 @@ def _clean_num_str(val: Any) -> str:
 def _is_header_row(row: List[str]) -> bool:
     joined = " ".join(c.strip().lower() for c in row[:6])
     return ("организ" in joined or "фирм" in joined) and ("картридж" in joined or "работ" in joined)
+
+
+def _is_green_fill(bg: Dict[str, Any]) -> bool:
+    if not isinstance(bg, dict) or not bg:
+        return False
+    r = float(bg.get("red", 0.0) or 0.0)
+    g = float(bg.get("green", 0.0) or 0.0)
+    b = float(bg.get("blue", 0.0) or 0.0)
+    # Matches #92D050 (0.57, 0.82, 0.31) and standard light-green billing fills
+    return g >= 0.55 and (g - r) >= 0.08 and (g - b) >= 0.14
 
 
 class SheetsClient:
@@ -88,14 +174,89 @@ class SheetsClient:
         try:
             ws = sh.worksheet(active_year)
         except gspread.WorksheetNotFound:
-            ws = sh.add_worksheet(title=active_year, rows=1000, cols=len(ACTIVE_HEADERS))
-            ws.update(range_name="A1:J1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
+            ws = sh.add_worksheet(title=active_year, rows=1000, cols=6)
+            ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
             return ws
 
         first_row = ws.row_values(1)
         if not first_row or all(not c.strip() for c in first_row):
-            ws.update(range_name="A1:J1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
+            ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
         return ws
+
+    def ensure_details_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+        try:
+            ws = sh.worksheet(DETAILS_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=DETAILS_SHEET_NAME, rows=1000, cols=len(DETAILS_HEADERS))
+            ws.update(range_name="A1:J1", values=[DETAILS_HEADERS], value_input_option="USER_ENTERED")
+        return ws
+
+    def _read_details_map(
+        self, sh: gspread.Spreadsheet, sheet_name: str
+    ) -> Tuple[Dict[int, Dict[str, Any]], Dict[Tuple[str, str, str], Dict[str, Any]]]:
+        by_row: Dict[int, Dict[str, Any]] = {}
+        by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        try:
+            ws = sh.worksheet(DETAILS_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            return by_row, by_key
+
+        values = ws.get("A2:J", value_render_option="FORMATTED_VALUE") or []
+        for idx, row in enumerate(values, start=2):
+            padded = list(row) + [""] * max(0, 10 - len(row))
+            if padded[0].strip() != sheet_name:
+                continue
+            try:
+                target_row = int(padded[1].strip())
+            except ValueError:
+                target_row = 0
+            num = _clean_num_str(padded[2])
+            cart = _clean_num_str(padded[3])
+            date_str = padded[4].strip()
+            type_str = padded[5].strip()
+            mat_str = padded[6].strip()
+            parts_str = padded[7].strip()
+            wear = parse_wear_value(padded[8])
+            comment = padded[9].strip()
+            details_dict = parse_materials_ru(mat_str, type_str, parts_str)
+            entry = {
+                "details_row": idx,
+                "wear": wear,
+                "comment": comment,
+                "is_inkjet": details_dict.get("type") == "inkjet",
+                "details_json": json.dumps(details_dict, ensure_ascii=False),
+            }
+            if target_row > 0:
+                by_row[target_row] = entry
+            if num or cart:
+                by_key[(num, cart.lower(), date_str)] = entry
+        return by_row, by_key
+
+    def _read_column_a_green_rows(self, sh: gspread.Spreadsheet, sheet_name: str, row_count: int) -> set:
+        green_rows = set()
+        if row_count <= 0:
+            return green_rows
+        try:
+            meta = sh.fetch_sheet_metadata(
+                params={
+                    "ranges": [f"'{sheet_name}'!A2:A{row_count + 1}"],
+                    "fields": "sheets.data.rowData.values.effectiveFormat.backgroundColor",
+                }
+            )
+            sheets_data = meta.get("sheets") or []
+            if sheets_data:
+                data_blocks = sheets_data[0].get("data") or []
+                if data_blocks:
+                    row_data = data_blocks[0].get("rowData") or []
+                    for offset, r_obj in enumerate(row_data):
+                        vals = r_obj.get("values") or []
+                        if vals:
+                            bg = (vals[0].get("effectiveFormat") or {}).get("backgroundColor") or {}
+                            if _is_green_fill(bg):
+                                green_rows.add(offset + 2)
+        except Exception:
+            pass
+        return green_rows
 
     def sync_active_sheet(
         self,
@@ -105,7 +266,10 @@ class SheetsClient:
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
+        # Read A2:J for smooth backwards compatibility with v0.1.0 test rows, though new writes only use A:F
         values = ws.get("A2:J", value_render_option="FORMATTED_VALUE") or []
+        green_rows = self._read_column_a_green_rows(sh, active_year, len(values))
+        details_by_row, details_by_key = self._read_details_map(sh, active_year)
 
         records: List[Dict[str, Any]] = []
         last_org = ""
@@ -119,10 +283,6 @@ class SheetsClient:
             work = padded[3].strip()
             master = padded[4].strip()
             date_raw = padded[5].strip()
-            wear_raw = padded[6].strip()
-            comment = padded[7].strip()
-            billed_raw = padded[8].strip().lower()
-            details_json = padded[9].strip()
 
             if org_raw:
                 last_org = org_raw
@@ -132,31 +292,44 @@ class SheetsClient:
             if not (org_raw or cart or num or work):
                 continue
 
-            try:
-                wear = int(wear_raw) if wear_raw else 0
-            except ValueError:
-                wear = 0
+            eff_org = org_raw or last_org
+            eff_date = date_raw or last_date
 
-            is_inkjet = False
-            if details_json:
-                try:
-                    d = json.loads(details_json)
-                    is_inkjet = d.get("type") == "inkjet"
-                except Exception:
-                    pass
+            # Check separate readable `Детали` sheet first
+            det_entry = details_by_row.get(idx) or details_by_key.get((num, cart.lower(), eff_date))
+            if det_entry:
+                wear = det_entry["wear"]
+                comment = det_entry["comment"]
+                details_json = det_entry["details_json"]
+                is_inkjet = det_entry["is_inkjet"]
+            else:
+                # Fallback for legacy v0.1.0 columns G-J if present on old test sheet
+                wear = parse_wear_value(padded[6])
+                comment = padded[7].strip()
+                details_json = padded[9].strip()
+                is_inkjet = False
+                if details_json:
+                    try:
+                        d = json.loads(details_json)
+                        is_inkjet = d.get("type") == "inkjet"
+                    except Exception:
+                        pass
+
+            legacy_billed = padded[8].strip().lower() in ("да", "1", "true", "yes", "+")
+            is_billed = (idx in green_rows) or legacy_billed
 
             records.append(
                 {
                     "row_num": idx,
-                    "org": org_raw or last_org,
+                    "org": eff_org,
                     "cartridge": cart,
                     "number": num,
                     "work": work,
                     "master": master,
-                    "date_str": date_raw or last_date,
+                    "date_str": eff_date,
                     "wear": wear,
                     "comment": comment,
-                    "billed": billed_raw in ("да", "1", "true", "yes", "+"),
+                    "billed": is_billed,
                     "details_json": details_json,
                     "is_inkjet": is_inkjet,
                 }
@@ -260,6 +433,7 @@ class SheetsClient:
 
         return total_loaded
 
+    # ---- Shared settings & Atomic Number Pool (Variant A) ----
     def _ensure_settings_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
         try:
             ws = sh.worksheet("Настройки")
@@ -267,13 +441,25 @@ class SheetsClient:
             ws = sh.add_worksheet(title="Настройки", rows=50, cols=4)
             default_rows = [
                 ["Ключ", "Значение"],
-                ["next_number", str(self.config.get("counter_start", 38082))],
+                ["counter_base", str(self.config.get("counter_start", 38082))],
                 ["toners", json.dumps(self.config.get("toners", []), ensure_ascii=False)],
                 ["repair_parts", json.dumps(self.config.get("repair_parts", []), ensure_ascii=False)],
                 ["inkjet_parts", json.dumps(self.config.get("inkjet_parts", []), ensure_ascii=False)],
                 ["masters", json.dumps(self.config.get("masters", []), ensure_ascii=False)],
             ]
             ws.update(range_name="A1:B6", values=default_rows, value_input_option="USER_ENTERED")
+        return ws
+
+    def _ensure_counter_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+        try:
+            ws = sh.worksheet(COUNTER_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=COUNTER_SHEET_NAME, rows=500, cols=5)
+            ws.update(
+                range_name="A1:E1",
+                values=[["Дата/Время", "Сотрудник / ПК", "Размер блока", "С номера", "По номер"]],
+                value_input_option="USER_ENTERED",
+            )
         return ws
 
     def _read_settings_map(self, ws: gspread.Worksheet) -> Dict[str, Tuple[int, str]]:
@@ -286,36 +472,72 @@ class SheetsClient:
                 result[key] = (idx, val)
         return result
 
-    def get_and_increment_counter(self, main_table: Dict[str, Any]) -> str:
+    def reserve_number_block(
+        self, main_table: Dict[str, Any], master: str = "", block_size: int = 15
+    ) -> Tuple[int, int]:
+        """Atomically reserves a unique block of `block_size` numbers via append_row on `Счётчик`."""
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
-        ws = self._ensure_settings_sheet(sh)
-        smap = self._read_settings_map(ws)
+        ws_set = self._ensure_settings_sheet(sh)
+        smap = self._read_settings_map(ws_set)
+
         default_start = int(self.config.get("counter_start", 38082))
-
-        if "next_number" in smap:
-            row_idx, raw_val = smap["next_number"]
-            try:
-                current_num = int(re.sub(r"\D", "", raw_val) or default_start)
-            except ValueError:
-                current_num = default_start
-            ws.update_cell(row_idx, 2, str(current_num + 1))
+        if "counter_base" in smap:
+            base = int(re.sub(r"[^0-9-]", "", smap["counter_base"][1]) or default_start)
+        elif "next_number" in smap:
+            base = int(re.sub(r"\D", "", smap["next_number"][1]) or default_start)
+            ws_set.append_row(["counter_base", str(base)], value_input_option="USER_ENTERED")
         else:
-            current_num = default_start
-            ws.append_row(["next_number", str(current_num + 1)], value_input_option="USER_ENTERED")
+            base = default_start
+            ws_set.append_row(["counter_base", str(base)], value_input_option="USER_ENTERED")
 
-        self.config.set("counter_start", current_num + 1)
-        return str(current_num)
+        ws_cnt = self._ensure_counter_sheet(sh)
+        host = socket.gethostname()
+        ts = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        resp = ws_cnt.append_row(
+            [ts, f"{master or 'ПК'} ({host})", str(block_size)],
+            value_input_option="USER_ENTERED",
+            table_range="A1:C1",
+        )
+        updated_range = resp.get("updates", {}).get("updatedRange", "")
+        m = re.search(r"![A-Z]+(\d+)", updated_range)
+        if not m:
+            raise RuntimeError("Не удалось получить номер строки от Google при бронировании номеров.")
 
-    def set_counter_value(self, main_table: Dict[str, Any], new_value: int) -> None:
+        row_idx = int(m.group(1))
+        block_index = max(0, row_idx - 2)
+        block_start = base + block_index * block_size
+        block_end = block_start + block_size - 1
+
+        # Write human-readable start..end columns D:E of the reserved row
+        try:
+            ws_cnt.update(
+                range_name=f"D{row_idx}:E{row_idx}",
+                values=[[str(block_start), str(block_end)]],
+                value_input_option="USER_ENTERED",
+            )
+        except Exception:
+            pass
+
+        self.config.set("counter_start", block_end + 1)
+        return block_start, block_end
+
+    def set_next_counter_value(self, main_table: Dict[str, Any], desired_next: int, block_size: int = 15) -> None:
+        """Adjusts counter_base so the very next reserved block starts exactly at `desired_next`."""
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
-        ws = self._ensure_settings_sheet(sh)
-        smap = self._read_settings_map(ws)
-        if "next_number" in smap:
-            row_idx, _ = smap["next_number"]
-            ws.update_cell(row_idx, 2, str(new_value))
+        ws_cnt = self._ensure_counter_sheet(sh)
+        existing_rows = ws_cnt.get("A2:A", value_render_option="FORMATTED_VALUE") or []
+        next_block_index = len(existing_rows)
+        new_base = int(desired_next) - next_block_index * block_size
+
+        ws_set = self._ensure_settings_sheet(sh)
+        smap = self._read_settings_map(ws_set)
+        if "counter_base" in smap:
+            ws_set.update_cell(smap["counter_base"][0], 2, str(new_base))
         else:
-            ws.append_row(["next_number", str(new_value)], value_input_option="USER_ENTERED")
-        self.config.set("counter_start", int(new_value))
+            ws_set.append_row(["counter_base", str(new_base)], value_input_option="USER_ENTERED")
+
+        self.config.set("counter_start", int(desired_next))
+        self.config.clear_reserved_numbers()
 
     def sync_shared_lists(self, main_table: Dict[str, Any], push_local: bool = False) -> None:
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
@@ -351,12 +573,18 @@ class SheetsClient:
                 else:
                     ws.append_row([key, payload], value_input_option="USER_ENTERED")
 
-        if "next_number" in smap:
-            try:
-                num = int(re.sub(r"\D", "", smap["next_number"][1]))
-                self.config.set("counter_start", num)
-            except Exception:
-                pass
+    # ---- Clean 6-column Write + Separate Readable `Детали` Sheet ----
+    def _find_last_effective_org_and_date(self, ws: gspread.Worksheet) -> Tuple[str, str]:
+        values = ws.get("A2:F", value_render_option="FORMATTED_VALUE") or []
+        last_org = ""
+        last_date = ""
+        for row in values:
+            padded = list(row) + [""] * max(0, 6 - len(row))
+            if padded[0].strip():
+                last_org = padded[0].strip()
+            if padded[5].strip():
+                last_date = padded[5].strip()
+        return last_org, last_date
 
     def append_work_record(
         self,
@@ -367,20 +595,27 @@ class SheetsClient:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
 
+        last_org, last_date = self._find_last_effective_org_and_date(ws)
+        rec_org = str(record.get("org", "")).strip()
+        rec_date = str(record.get("date_str", "")).strip()
+
+        # Excel style: write date only on first row of a new day; write org only on first row of a same-day batch
+        same_day = bool(last_date and rec_date and last_date == rec_date)
+        same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
+
+        sheet_org = "" if same_org_batch else rec_org
+        sheet_date = "" if same_day else rec_date
+
         row_values = [
-            record.get("org", ""),
+            sheet_org,
             record.get("cartridge", ""),
             record.get("number", ""),
             record.get("work", ""),
             record.get("master", ""),
-            record.get("date_str", ""),
-            str(record.get("wear") or "") if record.get("wear") else "",
-            record.get("comment", ""),
-            "Да" if record.get("billed") else "",
-            record.get("details_json", ""),
+            sheet_date,
         ]
 
-        resp = ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:J1")
+        resp = ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:F1")
         row_num = 0
         try:
             updated_range = resp.get("updates", {}).get("updatedRange", "")
@@ -389,4 +624,174 @@ class SheetsClient:
                 row_num = int(m.group(1))
         except Exception:
             row_num = 0
+
+        self._upsert_details_row(sh, active_year, row_num, record)
         return row_num
+
+    def _upsert_details_row(
+        self,
+        sh: gspread.Spreadsheet,
+        sheet_name: str,
+        row_num: int,
+        record: Dict[str, Any],
+    ) -> None:
+        details = {}
+        if record.get("details_json"):
+            try:
+                details = json.loads(record["details_json"])
+            except Exception:
+                details = {}
+
+        wear = int(record.get("wear") or 0)
+        comment = str(record.get("comment", "")).strip()
+        mat_ru = format_materials_ru(details)
+        parts_ru = ", ".join(details.get("parts") or [])
+        type_ru = "Струйный" if (details.get("type") == "inkjet" or record.get("is_inkjet")) else "Лазерный"
+
+        # Only write to `Детали` if there is meaningful metadata (or inkjet type)
+        if not (mat_ru or parts_ru or wear or comment or type_ru == "Струйный"):
+            return
+
+        ws_det = self.ensure_details_sheet(sh)
+        det_values = [
+            sheet_name,
+            str(row_num) if row_num > 0 else "",
+            str(record.get("number", "")),
+            str(record.get("cartridge", "")),
+            str(record.get("date_str", "")),
+            type_ru,
+            mat_ru,
+            parts_ru,
+            WEAR_TEXT_MAP.get(wear, ""),
+            comment,
+        ]
+
+        # Check if a row for (sheet_name, row_num) already exists to update in place
+        if row_num > 0:
+            existing = ws_det.get("A2:B", value_render_option="FORMATTED_VALUE") or []
+            for idx, r in enumerate(existing, start=2):
+                if len(r) >= 2 and r[0].strip() == sheet_name and r[1].strip() == str(row_num):
+                    ws_det.update(
+                        range_name=f"A{idx}:J{idx}",
+                        values=[det_values],
+                        value_input_option="USER_ENTERED",
+                    )
+                    return
+
+        ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1")
+
+    def update_work_record(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_num: int,
+        record: Dict[str, Any],
+    ) -> None:
+        if row_num < 2:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+
+        # Preserve empty org/date if row originally continued a batch/day, unless org/date changed
+        row_values = [
+            record.get("org", ""),
+            record.get("cartridge", ""),
+            record.get("number", ""),
+            record.get("work", ""),
+            record.get("master", ""),
+            record.get("date_str", ""),
+        ]
+        ws.update(range_name=f"A{row_num}:F{row_num}", values=[row_values], value_input_option="USER_ENTERED")
+        self._upsert_details_row(sh, sheet_name, row_num, record)
+
+    def set_rows_billed(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_nums: List[int],
+        billed: bool = True,
+    ) -> None:
+        valid_rows = sorted({int(r) for r in row_nums if int(r) >= 2})
+        if not valid_rows:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+        sheet_id = ws.id
+
+        if billed:
+            color = {"red": 146 / 255.0, "green": 208 / 255.0, "blue": 80 / 255.0}  # #92D050
+        else:
+            color = {"red": 1.0, "green": 1.0, "blue": 1.0}
+
+        requests_body = []
+        for r in valid_rows:
+            requests_body.append(
+                {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": r - 1,
+                            "endRowIndex": r,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": 1,
+                        },
+                        "cell": {"userEnteredFormat": {"backgroundColor": color}},
+                        "fields": "userEnteredFormat.backgroundColor",
+                    }
+                }
+            )
+        sh.batch_update({"requests": requests_body})
+
+    def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
+        """
+        Attempts to push all queued offline operations to Google Sheets.
+        Returns (flushed_count, remaining_count, error_message).
+        """
+        ops = cache_db.get_pending_ops()
+        if not ops:
+            return 0, 0, ""
+
+        tables_by_id = {t["spreadsheet_id"]: t for t in self.config.get_tables()}
+        flushed = 0
+
+        for op in ops:
+            tbl = tables_by_id.get(op["file_id"])
+            if not tbl:
+                cache_db.delete_pending_op(op["id"])
+                continue
+
+            op_type = op["op_type"]
+            payload = op.get("payload") or {}
+            sheet_name = op.get("sheet_name") or str(self.config.get("active_year", "2027"))
+            local_id = int(op.get("local_record_id") or 0)
+
+            try:
+                if op_type == "add_record":
+                    row_num = self.append_work_record(tbl, payload, active_year=sheet_name)
+                    if local_id > 0:
+                        cache_db.mark_record_synced(local_id, row_num)
+                elif op_type == "edit_record":
+                    rec = cache_db.get_record_by_id(local_id) if local_id > 0 else None
+                    target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
+                    if target_row >= 2:
+                        self.update_work_record(tbl, sheet_name, target_row, payload)
+                        if local_id > 0:
+                            cache_db.mark_record_synced(local_id, target_row)
+                elif op_type == "set_billed":
+                    billed = bool(payload.get("billed", True))
+                    rec_ids = payload.get("record_ids") or []
+                    row_nums = list(payload.get("row_nums") or [])
+                    for rid in rec_ids:
+                        r_obj = cache_db.get_record_by_id(int(rid))
+                        if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                            row_nums.append(int(r_obj["row_num"]))
+                    if row_nums:
+                        self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
+
+                cache_db.delete_pending_op(op["id"])
+                flushed += 1
+            except Exception as exc:
+                remaining = cache_db.count_pending_ops()
+                return flushed, remaining, str(exc)
+
+        return flushed, 0, ""

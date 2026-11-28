@@ -1,0 +1,40 @@
+{
+  "credentials_path": "credentials.json",
+  "current_master": "Костя",
+  "masters": [
+    "Костя",
+    "Дэн"
+  ],
+  "toners": [
+    "ХБ",
+    "Handan",
+    "SC",
+    "3190",
+    "Cactus"
+  ],
+  "repair_parts": [
+    "Барабан",
+    "Ролик заряда",
+    "Ракель",
+    "Дозирующее",
+    "Магнитный вал",
+    "Чип",
+    "Чистка",
+    "Бункер",
+    "Флажок"
+  ],
+  "inkjet_parts": [
+    "Промывка",
+    "Прокачка",
+    "Чип"
+  ],
+  "price_password": "1234",
+  "counter_start": 38082,
+  "counter_block_size": 15,
+  "reserved_numbers": [],
+  "sync_interval_sec": 40,
+  "active_year": "2027",
+  "tables": [],
+  "column_widths": {},
+  "window_geometry": {}
+}

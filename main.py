@@ -27,7 +27,7 @@ QFrame#HeaderCard, QFrame#FormCard {
     border-radius: 8px;
 }
 QFrame#SubPanel {
-    background-color: #F8F9F9;
+    background-color: #FFFFFF;
     border: 1px solid #E5E8E8;
     border-radius: 6px;
 }
@@ -41,11 +41,35 @@ QFrame#SetupBanner {
     border: 1px solid #F4D03F;
     border-radius: 6px;
 }
+QTabWidget::pane {
+    border: 1px solid #CFD8DC;
+    border-radius: 6px;
+    background: #FFFFFF;
+    top: -1px;
+}
+QTabBar::tab {
+    background: #EAECEE;
+    border: 1px solid #CFD8DC;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 6px 14px;
+    margin-right: 3px;
+    font-weight: 500;
+}
+QTabBar::tab:selected {
+    background: #FFFFFF;
+    font-weight: 700;
+    color: #145A32;
+}
+QTabBar::tab:hover:!selected {
+    background: #F4F6F7;
+}
 QLineEdit, QComboBox, QDateEdit, QSpinBox {
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
-    padding: 4px 8px;
+    padding: 4px 7px;
     min-height: 22px;
 }
 QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {
@@ -55,11 +79,26 @@ QPushButton {
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
-    padding: 5px 12px;
+    padding: 4px 10px;
 }
 QPushButton:hover {
     background-color: #F0F3F4;
     border-color: #85929E;
+}
+QPushButton[smallBtn="true"] {
+    padding: 1px 3px;
+    font-weight: 700;
+}
+QPushButton[tinyLink="true"] {
+    background: transparent;
+    border: none;
+    color: #2471A3;
+    text-decoration: underline;
+    padding: 1px 3px;
+    font-size: 8.5pt;
+}
+QPushButton[tinyLink="true"]:hover {
+    color: #1B4F72;
 }
 QPushButton#PrimaryBtn {
     background-color: #198744;

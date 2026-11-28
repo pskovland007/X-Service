@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.paths import get_app_dir, get_config_path
+from app.themes import default_theme_for_index
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "credentials_path": "credentials.json",
@@ -25,9 +26,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "inkjet_parts": ["Промывка", "Прокачка", "Чип"],
     "price_password": "1234",
     "counter_start": 38082,
-    "sync_interval_sec": 45,
+    "counter_block_size": 15,
+    "reserved_numbers": [],
+    "sync_interval_sec": 40,
     "active_year": "2027",
     "tables": [],
+    "column_widths": {},
+    "window_geometry": {},
 }
 
 
@@ -44,6 +49,21 @@ def extract_spreadsheet_id(url_or_id: str) -> str:
     if "/" not in text and len(text) >= 15:
         return text
     return ""
+
+
+def make_portable_path(raw_path: str) -> str:
+    """If the file resides inside get_app_dir(), store relative path for easy folder copy."""
+    text = (raw_path or "").strip()
+    if not text:
+        return "credentials.json"
+    p = Path(text)
+    if not p.is_absolute():
+        return text
+    try:
+        rel = p.resolve().relative_to(get_app_dir().resolve())
+        return rel.as_posix()
+    except Exception:
+        return text
 
 
 class AppConfig:
@@ -65,6 +85,13 @@ class AppConfig:
         else:
             self.save()
 
+        # Auto-relativize credentials_path if it points inside app dir
+        cur_cred = str(self.data.get("credentials_path", "credentials.json"))
+        portable = make_portable_path(cur_cred)
+        if portable != cur_cred:
+            self.data["credentials_path"] = portable
+            self.save()
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
@@ -76,6 +103,8 @@ class AppConfig:
         return self.data.get(key, default)
 
     def set(self, key: str, value: Any, autosave: bool = True) -> None:
+        if key == "credentials_path":
+            value = make_portable_path(str(value or ""))
         self.data[key] = value
         if autosave:
             self.save()
@@ -85,6 +114,21 @@ class AppConfig:
         p = Path(raw)
         if not p.is_absolute():
             p = get_app_dir() / p
+        if p.exists():
+            return p
+
+        # Fallback: auto-discover any Google Service Account JSON next to the app
+        app_dir = get_app_dir()
+        for candidate in sorted(app_dir.glob("*.json")):
+            if candidate.name.lower() == "config.json":
+                continue
+            try:
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("type") == "service_account" and parsed.get("client_email"):
+                    self.set("credentials_path", candidate.name)
+                    return candidate
+            except Exception:
+                continue
         return p
 
     def read_service_account_email(self) -> str:
@@ -100,7 +144,7 @@ class AppConfig:
     def get_tables(self) -> List[Dict[str, Any]]:
         tables = self.data.get("tables") or []
         result = []
-        for item in tables:
+        for idx, item in enumerate(tables):
             sid = item.get("spreadsheet_id") or extract_spreadsheet_id(item.get("url", ""))
             if sid:
                 result.append(
@@ -109,6 +153,8 @@ class AppConfig:
                         "url": str(item.get("url") or sid).strip(),
                         "spreadsheet_id": sid,
                         "is_main": bool(item.get("is_main", False)),
+                        "theme": str(item.get("theme") or default_theme_for_index(idx)),
+                        "custom_color": str(item.get("custom_color") or ""),
                     }
                 )
         return result
@@ -134,3 +180,48 @@ class AppConfig:
         self.data[key] = items
         self.save()
         return True
+
+    # ---- Offline unique number reserve (Variant A) ----
+    def get_reserved_numbers(self) -> List[int]:
+        raw = self.data.get("reserved_numbers") or []
+        nums = []
+        for x in raw:
+            try:
+                nums.append(int(x))
+            except Exception:
+                pass
+        return sorted(set(nums))
+
+    def add_reserved_block(self, start_num: int, end_num: int) -> List[int]:
+        cur = set(self.get_reserved_numbers())
+        for n in range(int(start_num), int(end_num) + 1):
+            cur.add(n)
+        merged = sorted(cur)
+        self.data["reserved_numbers"] = merged
+        self.save()
+        return merged
+
+    def pop_reserved_number(self) -> Optional[int]:
+        nums = self.get_reserved_numbers()
+        if not nums:
+            return None
+        first = nums.pop(0)
+        self.data["reserved_numbers"] = nums
+        self.save()
+        return first
+
+    def clear_reserved_numbers(self) -> None:
+        self.data["reserved_numbers"] = []
+        self.save()
+
+    # ---- Persistent column widths & window geometry ----
+    def get_column_widths(self, table_key: str) -> List[int]:
+        cw = self.data.get("column_widths") or {}
+        vals = cw.get(table_key) or []
+        return [int(v) for v in vals if isinstance(v, (int, float)) and int(v) >= 24]
+
+    def set_column_widths(self, table_key: str, widths: List[int]) -> None:
+        cw = dict(self.data.get("column_widths") or {})
+        cw[table_key] = [max(24, int(w)) for w in widths]
+        self.data["column_widths"] = cw
+        self.save()
