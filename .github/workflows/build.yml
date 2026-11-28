@@ -1,0 +1,57 @@
+name: Build X-Service Windows EXE
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Read app version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = python -c "import app.version as v; print(v.APP_VERSION)"
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "Building version: $v"
+
+      - name: Build X-Service.exe
+        shell: pwsh
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: X-Service-v${{ steps.ver.outputs.version }}
+          path: dist/X-Service.exe
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: X-Сервис v${{ steps.ver.outputs.version }}
+          files: dist/X-Service.exe
+          make_latest: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
