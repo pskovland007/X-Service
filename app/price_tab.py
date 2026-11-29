@@ -1,7 +1,8 @@
+from html import escape
 import json
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -37,6 +39,8 @@ from app.price_print_dialog import PricePrintDialog
 from app.themes import get_brand_palette
 from app.widgets import FlowLayout, LiveSearchBox, UnifiedSelectBox, make_chevron_icon
 
+DEFAULT_PRICE_COL_WIDTHS: List[int] = [310, 440, 100, 132]
+
 
 def _fmt_price(val: int) -> str:
     if not val or val <= 0:
@@ -50,6 +54,43 @@ def _item_key(item: Dict[str, Any]) -> Tuple[str, str, str]:
         str(item.get("brand") or "").strip(),
         str(item.get("cartridge") or "").strip(),
     )
+
+
+class _PriceHeaderModel(QAbstractTableModel):
+    """Minimal 4-column model backing the resizable QHeaderView in PriceTab."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._headers = ["Картридж", "Модели аппаратов", "Ресурс", "Заправка"]
+
+    def set_meta_title(self, title: str) -> None:
+        if self._headers[2] != title:
+            self._headers[2] = title
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 2, 2)
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 4
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        return None
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> Any:
+        if orientation == Qt.Orientation.Horizontal and 0 <= section < 4:
+            if role == Qt.ItemDataRole.DisplayRole:
+                return self._headers[section]
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                if section in (2, 3):
+                    return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        return None
 
 
 class PriceItemEditDialog(QDialog):
@@ -226,7 +267,6 @@ class PriceItemEditDialog(QDialog):
         )
         root.addWidget(self.inkjet_notice)
 
-        # ---- Bottom Action Bar ----
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_row.addStretch()
@@ -335,13 +375,21 @@ class PriceItemEditDialog(QDialog):
 class PriceAccordionRow(QFrame):
     """
     Single airy row in Variant 1 list styled in its brand's calm pastel palette.
-    Clicking smoothly expands a full 4-sided rounded pastel card with repair price badges underneath.
+    - Columns sync 1:1 with the resizable QHeaderView above
+    - Cartridge name + star wrap cleanly; Туба / Тонер-картридж badge sits cleanly below (zero overlap!)
+    - Clicking smoothly expands a full 4-sided rounded pastel card with bold repair price badges
     """
 
     edit_requested = Signal(dict)
     delete_requested = Signal(dict)
 
-    def __init__(self, item: Dict[str, Any], edit_mode: bool = False, parent=None):
+    def __init__(
+        self,
+        item: Dict[str, Any],
+        col_widths: List[int],
+        edit_mode: bool = False,
+        parent=None,
+    ):
         super().__init__(parent)
         self.item = item
         self._edit_mode = edit_mode
@@ -374,58 +422,78 @@ class PriceAccordionRow(QFrame):
         self._main_lay.setContentsMargins(0, 0, 0, 0)
         self._main_lay.setSpacing(0)
 
-        # ---- Collapsed Summary Row ----
+        # ---- Collapsed Summary Row (exact 4 column slots matching QHeaderView) ----
         self.header_btn = QFrame()
         self.header_btn.setObjectName("PriceRowHeader")
         self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.header_btn.mousePressEvent = lambda _ev: self.toggle_expanded()
 
         h_lay = QHBoxLayout(self.header_btn)
-        h_lay.setContentsMargins(14, 10, 14, 10)
-        h_lay.setSpacing(12)
+        h_lay.setContentsMargins(0, 9, 0, 9)
+        h_lay.setSpacing(0)
 
-        # Col 1: Cartridge + Tube/Star badge
-        cart_wrap = QWidget()
-        cart_wrap.setObjectName("CartWrap")
-        cart_wrap.setStyleSheet("QWidget#CartWrap { background: transparent; }")
-        cart_wrap.setFixedWidth(270)
-        cart_box = QHBoxLayout(cart_wrap)
-        cart_box.setContentsMargins(0, 0, 0, 0)
-        cart_box.setSpacing(6)
+        # Col 0: Cartridge name + star on line 1 (word-wrapped), compact Туба / Тонер-картридж badge neatly below
+        self.col0_wrap = QWidget()
+        self.col0_wrap.setObjectName("PriceCol0")
+        self.col0_wrap.setStyleSheet("QWidget#PriceCol0 { background: transparent; }")
+        c0_lay = QVBoxLayout(self.col0_wrap)
+        c0_lay.setContentsMargins(14, 0, 10, 0)
+        c0_lay.setSpacing(3)
 
-        cart_lbl = QLabel(str(item.get("cartridge") or ""))
+        cart_text = escape(str(item.get("cartridge") or ""))
+        if item.get("is_ours"):
+            cart_html = f'<b>{cart_text}</b> <span style="color:#D4AC0D;">★</span>'
+        else:
+            cart_html = f"<b>{cart_text}</b>"
+        cart_lbl = QLabel(cart_html)
+        cart_lbl.setWordWrap(True)
+        cart_lbl.setTextFormat(Qt.TextFormat.RichText)
+        cart_lbl.setToolTip(str(item.get("cartridge") or ""))
         cart_lbl.setStyleSheet(
-            "QLabel { font-weight: 700; font-size: 10.5pt; color: #1C2833; background: transparent; border: none; }"
+            "QLabel { font-weight: 700; font-size: 10.4pt; color: #1C2833; background: transparent; border: none; }"
         )
-        cart_box.addWidget(cart_lbl)
+        c0_lay.addWidget(cart_lbl)
 
         ctype = str(item.get("construct_type") or "").strip()
         if item.get("category") != "inkjet" and ctype.lower() in ("туба", "тонер-картридж"):
+            badge_row = QHBoxLayout()
+            badge_row.setContentsMargins(0, 0, 0, 0)
+            badge_row.setSpacing(0)
             tag = QLabel(ctype)
             tag.setStyleSheet(
                 f"QLabel {{ background-color: {self._pal['pill_bg']}; color: {self._pal['pill_text']}; "
                 f"border: 1px solid {self._pal['pill_border']}; border-radius: 4px; "
-                f"padding: 1px 6px; font-size: 8pt; font-weight: 600; }}"
+                f"padding: 1px 6px; font-size: 7.8pt; font-weight: 600; }}"
             )
-            cart_box.addWidget(tag)
+            badge_row.addWidget(tag, 0, Qt.AlignmentFlag.AlignLeft)
+            badge_row.addStretch()
+            c0_lay.addLayout(badge_row)
 
-        if item.get("is_ours"):
-            star_tag = QLabel("★")
-            star_tag.setToolTip("Популярная модель из вашей базы")
-            star_tag.setStyleSheet(
-                "QLabel { color: #D4AC0D; font-size: 10.5pt; font-weight: bold; background: transparent; border: none; }"
-            )
-            cart_box.addWidget(star_tag)
+        # Col 1: Compatible Printers (word-wrapped cleanly inside column width)
+        self.col1_wrap = QWidget()
+        self.col1_wrap.setObjectName("PriceCol1")
+        self.col1_wrap.setStyleSheet("QWidget#PriceCol1 { background: transparent; }")
+        c1_lay = QVBoxLayout(self.col1_wrap)
+        c1_lay.setContentsMargins(8, 0, 10, 0)
+        c1_lay.setSpacing(0)
 
-        cart_box.addStretch()
-
-        # Col 2: Printers
         printers_str = str(item.get("printers") or "")
         printers_lbl = QLabel(printers_str)
+        printers_lbl.setWordWrap(True)
         printers_lbl.setToolTip(printers_str)
-        printers_lbl.setStyleSheet("QLabel { color: #4D5656; font-size: 9.5pt; background: transparent; border: none; }")
+        printers_lbl.setStyleSheet(
+            "QLabel { color: #4D5656; font-size: 9.5pt; background: transparent; border: none; }"
+        )
+        c1_lay.addWidget(printers_lbl)
 
-        # Col 3: Yield / Volume
+        # Col 2: Yield / Volume
+        self.col2_wrap = QWidget()
+        self.col2_wrap.setObjectName("PriceCol2")
+        self.col2_wrap.setStyleSheet("QWidget#PriceCol2 { background: transparent; }")
+        c2_lay = QVBoxLayout(self.col2_wrap)
+        c2_lay.setContentsMargins(6, 0, 10, 0)
+        c2_lay.setSpacing(0)
+
         yld = int(item.get("yield_pages") or 0)
         vol = str(item.get("volume_ml") or "").strip()
         if item.get("category") == "inkjet" and vol:
@@ -436,32 +504,52 @@ class PriceAccordionRow(QFrame):
             meta_txt = "—"
         meta_lbl = QLabel(meta_txt)
         meta_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        meta_lbl.setFixedWidth(96)
         meta_lbl.setStyleSheet("QLabel { color: #566573; font-size: 9.5pt; background: transparent; border: none; }")
+        c2_lay.addWidget(meta_lbl)
 
-        # Col 4: Refill Price
-        price_lbl = QLabel(_fmt_price(int(item.get("refill_price") or 0)))
+        # Col 3: Heavier Bold Refill Price + Unified Dropdown Arrow
+        self.col3_wrap = QWidget()
+        self.col3_wrap.setObjectName("PriceCol3")
+        self.col3_wrap.setStyleSheet("QWidget#PriceCol3 { background: transparent; }")
+        c3_lay = QHBoxLayout(self.col3_wrap)
+        c3_lay.setContentsMargins(6, 0, 12, 0)
+        c3_lay.setSpacing(8)
+
+        price_str = _fmt_price(int(item.get("refill_price") or 0))
+        price_lbl = QLabel(f"<b>{price_str}</b>")
+        price_lbl.setTextFormat(Qt.TextFormat.RichText)
         price_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        price_lbl.setFixedWidth(92)
         price_lbl.setStyleSheet(
-            f"QLabel {{ font-weight: 700; font-size: 11pt; color: {self._pal['price_text']}; background: transparent; border: none; }}"
+            f"QLabel {{ font-weight: 800; font-size: 11.4pt; color: {self._pal['price_text']}; background: transparent; border: none; }}"
         )
 
-        # Crisp unified dropdown arrow
         self._pix_down = make_chevron_icon(down=True, color_hex="#566573", size=10).pixmap(10, 10)
         self._pix_up = make_chevron_icon(down=False, color_hex=self._pal["accent"], size=10).pixmap(10, 10)
         self.chev_lbl = QLabel()
-        self.chev_lbl.setFixedSize(22, 22)
+        self.chev_lbl.setFixedSize(18, 18)
         self.chev_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.chev_lbl.setPixmap(self._pix_down)
         self.chev_lbl.setStyleSheet("QLabel { background: transparent; border: none; }")
 
-        h_lay.addWidget(cart_wrap)
-        h_lay.addWidget(printers_lbl, 1)
-        h_lay.addWidget(meta_lbl)
-        h_lay.addWidget(price_lbl)
-        h_lay.addWidget(self.chev_lbl)
+        c3_lay.addWidget(price_lbl, 1)
+        c3_lay.addWidget(self.chev_lbl)
+
+        h_lay.addWidget(self.col0_wrap)
+        h_lay.addWidget(self.col1_wrap)
+        h_lay.addWidget(self.col2_wrap)
+        h_lay.addWidget(self.col3_wrap)
+        h_lay.addStretch(1)
+
+        self.apply_column_widths(col_widths)
         self._main_lay.addWidget(self.header_btn)
+
+    def apply_column_widths(self, widths: List[int]) -> None:
+        if len(widths) < 4:
+            return
+        self.col0_wrap.setFixedWidth(max(80, int(widths[0])))
+        self.col1_wrap.setFixedWidth(max(80, int(widths[1])))
+        self.col2_wrap.setFixedWidth(max(65, int(widths[2])))
+        self.col3_wrap.setFixedWidth(max(95, int(widths[3])))
 
     @property
     def is_expanded(self) -> bool:
@@ -528,7 +616,7 @@ class PriceAccordionRow(QFrame):
         brand = str(self.item.get("brand") or "")
         ctype = str(self.item.get("construct_type") or "")
         if brand or ctype:
-            info_lbl = QLabel(f"<b>{brand}</b>  •  {ctype}")
+            info_lbl = QLabel(f"<b>{escape(brand)}</b>  •  {escape(ctype)}")
             info_lbl.setStyleSheet(
                 f"QLabel {{ font-size: 9pt; color: {self._pal['banner_text']}; background: transparent; border: none; }}"
             )
@@ -568,7 +656,7 @@ class PriceAccordionRow(QFrame):
             bot = QHBoxLayout()
             bot.setContentsMargins(0, 2, 0, 0)
             if note:
-                n_lbl = QLabel(f"<i>{note}</i>")
+                n_lbl = QLabel(f"<i>{escape(note)}</i>")
                 n_lbl.setWordWrap(True)
                 n_lbl.setStyleSheet(
                     "QLabel { font-size: 8.8pt; color: #566573; background: transparent; border: none; }"
@@ -599,17 +687,24 @@ class PriceAccordionRow(QFrame):
         self._main_lay.addWidget(wrap)
 
     def _make_pill(self, label: str, price: int, primary: bool = False) -> QLabel:
-        lbl = QLabel(f"{label} — <b>{_fmt_price(price)}</b>")
-        lbl.setFixedHeight(28)
+        p_txt = _fmt_price(price)
         if primary:
+            lbl = QLabel(f'{escape(label)} — <b style="font-weight:800;font-size:10pt;">{p_txt}</b>')
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setFixedHeight(28)
             lbl.setStyleSheet(
                 f"QLabel {{ background-color: {self._pal['accent']}; color: #FFFFFF; "
-                f"border: 1px solid {self._pal['accent']}; border-radius: 8px; padding: 0px 12px; font-size: 9.2pt; }}"
+                f"border: 1px solid {self._pal['accent']}; border-radius: 8px; padding: 0px 12px; font-size: 9.3pt; }}"
             )
         else:
+            lbl = QLabel(
+                f'{escape(label)} — <b style="font-weight:800;font-size:10pt;color:{self._pal["price_text"]};">{p_txt}</b>'
+            )
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setFixedHeight(28)
             lbl.setStyleSheet(
                 f"QLabel {{ background-color: #FFFFFF; color: #1C2833; "
-                f"border: 1px solid {self._pal['badge_border']}; border-radius: 8px; padding: 0px 12px; font-size: 9.2pt; }}"
+                f"border: 1px solid {self._pal['badge_border']}; border-radius: 8px; padding: 0px 12px; font-size: 9.3pt; }}"
             )
         return lbl
 
@@ -626,8 +721,9 @@ class PriceAccordionRow(QFrame):
 class PriceTab(QWidget):
     """
     Variant 1 airy accordion Price List tab:
+    - Resizable column headers synced 1:1 with every accordion row and saved per PC in config.json
     - Per-brand calm pastel palettes (plus 10 reserve palettes for any new brand/category)
-    - Preserves scroll & expanded card across edits and background Google Sheets sync
+    - Repairs expand on click; remembers last category, brand, and column widths across restarts
     - Password-protected editing (1234) and branded A4 Print / PDF
     """
 
@@ -637,15 +733,28 @@ class PriceTab(QWidget):
         super().__init__(parent)
         self.config = config
         self.cache_db = cache_db
-        self._active_category: str = "laser_mono"
-        self._active_brand: str = ""
+
+        valid_cats = {c for c, _ in PRICE_CATEGORIES}
+        saved_cat = str(config.get("price_last_category", "laser_mono") or "laser_mono")
+        self._active_category: str = saved_cat if saved_cat in valid_cats else "laser_mono"
+        self._active_brand: str = str(config.get("price_last_brand", "") or "")
         self._edit_unlocked: bool = False
         self._row_widgets: List[PriceAccordionRow] = []
+
+        saved_w = config.get_column_widths("price_table_v1")
+        self._col_widths: List[int] = (
+            [max(70, int(w)) for w in saved_w] if len(saved_w) == 4 else list(DEFAULT_PRICE_COL_WIDTHS)
+        )
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._rebuild_list)
+
+        self._col_save_timer = QTimer(self)
+        self._col_save_timer.setSingleShot(True)
+        self._col_save_timer.setInterval(350)
+        self._col_save_timer.timeout.connect(self._save_col_widths_now)
 
         self.cache_db.ensure_default_price_seeded()
         self._build_ui()
@@ -684,7 +793,7 @@ class PriceTab(QWidget):
             self.cat_group.addButton(btn)
             self._cat_btns[code] = btn
             cf_lay.addWidget(btn)
-        self._cat_btns["laser_mono"].setChecked(True)
+        self._cat_btns[self._active_category].setChecked(True)
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(
@@ -738,39 +847,33 @@ class PriceTab(QWidget):
 
         root.addWidget(top_bar)
 
+        # ---- Resizable Column Header + Accordion List Container ----
         list_container = QFrame()
         list_container.setObjectName("PriceListContainer")
         lc_lay = QVBoxLayout(list_container)
         lc_lay.setContentsMargins(0, 0, 0, 0)
         lc_lay.setSpacing(0)
 
-        hdr = QFrame()
-        hdr.setObjectName("PriceListHeader")
-        h_lay = QHBoxLayout(hdr)
-        h_lay.setContentsMargins(14, 9, 14, 9)
-        h_lay.setSpacing(12)
+        self._header_model = _PriceHeaderModel(self)
+        self._header_model.set_meta_title("Объём" if self._active_category == "inkjet" else "Ресурс")
 
-        h_cart = QLabel("Картридж")
-        h_cart.setFixedWidth(270)
-        h_dev = QLabel("Модели аппаратов")
-        self.h_meta = QLabel("Ресурс")
-        self.h_meta.setFixedWidth(96)
-        self.h_meta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        h_price = QLabel("Заправка")
-        h_price.setFixedWidth(92)
-        h_price.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        h_sp = QLabel("")
-        h_sp.setFixedWidth(22)
+        self.col_header = QHeaderView(Qt.Orientation.Horizontal)
+        self.col_header.setObjectName("PriceColHeader")
+        self.col_header.setModel(self._header_model)
+        self.col_header.setFixedHeight(34)
+        self.col_header.setHighlightSections(False)
+        self.col_header.setSectionsClickable(False)
+        self.col_header.setStretchLastSection(False)
+        self.col_header.setMinimumSectionSize(75)
+        self.col_header.setToolTip("Потяните границу между столбцами, чтобы настроить ширину")
 
-        for lbl in (h_cart, h_dev, self.h_meta, h_price):
-            lbl.setStyleSheet("QLabel { font-weight: 700; color: #566573; font-size: 9.2pt; background: transparent; }")
-
-        h_lay.addWidget(h_cart)
-        h_lay.addWidget(h_dev, 1)
-        h_lay.addWidget(self.h_meta)
-        h_lay.addWidget(h_price)
-        h_lay.addWidget(h_sp)
-        lc_lay.addWidget(hdr)
+        self.col_header.blockSignals(True)
+        for idx, w in enumerate(self._col_widths):
+            self.col_header.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive)
+            self.col_header.resizeSection(idx, w)
+        self.col_header.blockSignals(False)
+        self.col_header.sectionResized.connect(self._on_col_resized)
+        lc_lay.addWidget(self.col_header)
 
         self.scroll = QScrollArea()
         self.scroll.setObjectName("PriceScrollArea")
@@ -779,10 +882,12 @@ class PriceTab(QWidget):
         self.scroll.setStyleSheet(
             "QScrollArea#PriceScrollArea { background-color: #FFFFFF; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }"
         )
+        self.scroll.horizontalScrollBar().valueChanged.connect(self.col_header.setOffset)
 
         self.list_body = QWidget()
         self.list_body.setObjectName("PriceListBody")
         self.list_body.setStyleSheet("QWidget#PriceListBody { background-color: #FFFFFF; }")
+        self.list_body.setMinimumWidth(sum(self._col_widths))
         self.list_layout = QVBoxLayout(self.list_body)
         self.list_layout.setContentsMargins(0, 0, 0, 12)
         self.list_layout.setSpacing(0)
@@ -791,6 +896,21 @@ class PriceTab(QWidget):
         self.scroll.setWidget(self.list_body)
         lc_lay.addWidget(self.scroll, 1)
         root.addWidget(list_container, 1)
+
+    def _on_col_resized(self, _logical_idx: int, _old_size: int, _new_size: int) -> None:
+        self._col_widths = [max(75, self.col_header.sectionSize(i)) for i in range(4)]
+        self.list_body.setMinimumWidth(sum(self._col_widths))
+        for rw in self._row_widgets:
+            rw.apply_column_widths(self._col_widths)
+        self._col_save_timer.start()
+
+    def _save_col_widths_now(self) -> None:
+        self.config.set_column_widths("price_table_v1", list(self._col_widths))
+
+    def flush_ui_state(self) -> None:
+        if self._col_save_timer.isActive():
+            self._col_save_timer.stop()
+            self._save_col_widths_now()
 
     def _apply_styles(self) -> None:
         pal = get_brand_palette(self._active_brand)
@@ -829,11 +949,24 @@ class PriceTab(QWidget):
                 border: 1px solid {pal['card_border']};
                 border-radius: 10px;
             }}
-            QFrame#PriceListHeader {{
+            QHeaderView#PriceColHeader {{
                 background-color: {pal['banner_bg']};
+                border: none;
                 border-bottom: 1.5px solid {pal['card_border']};
                 border-top-left-radius: 9px;
                 border-top-right-radius: 9px;
+            }}
+            QHeaderView#PriceColHeader::section {{
+                background-color: {pal['banner_bg']};
+                color: {pal['banner_text']};
+                font-weight: 700;
+                font-size: 9.3pt;
+                padding: 6px 12px;
+                border: none;
+                border-right: 1px solid {pal['pill_border']};
+            }}
+            QHeaderView#PriceColHeader::section:last {{
+                border-right: none;
             }}
             """
         )
@@ -892,13 +1025,16 @@ class PriceTab(QWidget):
             return
         self._active_category = category_code
         self._active_brand = ""
-        self.h_meta.setText("Объём" if category_code == "inkjet" else "Ресурс")
+        self.config.set("price_last_category", self._active_category, autosave=False)
+        self.config.set("price_last_brand", "", autosave=True)
+        self._header_model.set_meta_title("Объём" if category_code == "inkjet" else "Ресурс")
         self._apply_styles()
         self._rebuild_brand_pills()
         self._rebuild_list()
 
     def _select_brand(self, brand_name: str) -> None:
         self._active_brand = brand_name
+        self.config.set("price_last_brand", self._active_brand)
         self._apply_styles()
         self._rebuild_list()
 
@@ -976,7 +1112,7 @@ class PriceTab(QWidget):
                 self.list_layout.insertWidget(insert_pos, b_lbl)
                 insert_pos += 1
 
-            row_w = PriceAccordionRow(rec, edit_mode=self._edit_unlocked)
+            row_w = PriceAccordionRow(rec, col_widths=self._col_widths, edit_mode=self._edit_unlocked)
             row_w.edit_requested.connect(self._edit_item)
             row_w.delete_requested.connect(self._delete_item)
             if row_w.item_key() in exp_set:
@@ -1034,7 +1170,9 @@ class PriceTab(QWidget):
             new_item = dlg.build_item()
             self.cache_db.upsert_price_item(new_item)
             self._active_category = new_item["category"]
+            self.config.set("price_last_category", self._active_category)
             self._cat_btns[self._active_category].setChecked(True)
+            self._header_model.set_meta_title("Объём" if self._active_category == "inkjet" else "Ресурс")
             self._notify_price_changed()
             self.refresh_all(preserve_state=True, expand_key=_item_key(new_item))
 
@@ -1049,7 +1187,9 @@ class PriceTab(QWidget):
             self.cache_db.upsert_price_item(updated, orig_key=orig_key)
             if updated["category"] != self._active_category:
                 self._active_category = updated["category"]
+                self.config.set("price_last_category", self._active_category)
                 self._cat_btns[self._active_category].setChecked(True)
+                self._header_model.set_meta_title("Объём" if self._active_category == "inkjet" else "Ресурс")
             self._notify_price_changed()
             self.refresh_all(preserve_state=True, expand_key=_item_key(updated))
 

@@ -1345,7 +1345,7 @@ class LiveSearchBox(QWidget):
         self.line_edit.textEdited.connect(self._on_user_edited)
         self.line_edit.textChanged.connect(self.textChanged.emit)
         self.drop_btn.clicked.connect(self._toggle_full_popup)
-        self.popup.itemClicked.connect(self._on_popup_item_clicked)
+        self.popup.itemPressed.connect(self._on_popup_item_clicked)
         self.line_edit.installEventFilter(self)
 
         self.setFocusProxy(self.line_edit)
@@ -1423,14 +1423,34 @@ class LiveSearchBox(QWidget):
                 item.setForeground(QColor("#145A32"))
             self.popup.addItem(item)
 
+        # CRITICAL: bind Tool popup to the active top-level window (e.g. modal QDialog)
+        # so Windows modal event filtering NEVER blocks clicks with an error beep!
+        owner = self.window()
+        if owner is not None and owner is not self.popup and self.popup.parentWidget() is not owner:
+            self.popup.setParent(
+                owner,
+                Qt.WindowType.Tool
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint,
+            )
+            self.popup.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
         self.popup.setCurrentRow(0)
         row_h = max(26, self.popup.sizeHintForRow(0))
         vis_rows = min(10, len(matches))
         pop_h = vis_rows * row_h + 10
         pop_w = max(self.width(), 240)
         pos = self.mapToGlobal(QPoint(0, self.height() + 2))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + pop_w > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - pop_w - 4))
+            if pos.y() + pop_h > avail.bottom():
+                pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - pop_h - 2))
         self.popup.setGeometry(pos.x(), pos.y(), pop_w, pop_h)
         self.popup.show()
+        self.popup.raise_()
 
     def _on_popup_item_clicked(self, item: QListWidgetItem) -> None:
         if item:
@@ -1442,6 +1462,10 @@ class LiveSearchBox(QWidget):
     def hide_popup(self) -> None:
         if self.popup.isVisible():
             self.popup.hide()
+
+    def hideEvent(self, event) -> None:
+        self.hide_popup()
+        super().hideEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.line_edit:
@@ -1481,7 +1505,7 @@ class LiveSearchBox(QWidget):
         return super().eventFilter(obj, event)
 
     def _hide_if_unfocused(self) -> None:
-        if not self.line_edit.hasFocus():
+        if not self.line_edit.hasFocus() and not self.popup.underMouse():
             self.popup.hide()
 
 
@@ -1623,25 +1647,61 @@ def setup_persistent_header(
     config,
     table_key: str,
     default_widths: List[int],
+    fallback_key: str = "",
 ) -> None:
-    """Makes all columns manually resizable and auto-saves widths to config.json."""
+    """
+    Makes all columns manually resizable and auto-saves widths to local config.json per PC.
+    Preserves saved widths for hidden or stretched columns so startup / toggling never clobbers them.
+    """
     col_count = len(default_widths)
+    header.setProperty("_restoring_widths", True)
     header.setStretchLastSection(False)
     for col in range(col_count):
         header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
 
-    saved = config.get_column_widths(table_key)
-    widths = saved if len(saved) == col_count else default_widths
+    saved = config.get_column_widths(table_key, fallback_key=fallback_key)
+    widths = list(saved) if len(saved) == col_count else list(default_widths)
     for col, w in enumerate(widths):
         header.resizeSection(col, max(30, int(w)))
+    header.setProperty("_restoring_widths", False)
 
     debounce = QTimer(header)
     debounce.setSingleShot(True)
-    debounce.setInterval(450)
+    debounce.setInterval(350)
 
     def _save_now() -> None:
-        cur = [header.sectionSize(c) for c in range(col_count)]
+        if header.property("_restoring_widths"):
+            return
+        prev = config.get_column_widths(table_key, fallback_key=fallback_key)
+        base = list(prev) if len(prev) == col_count else list(default_widths)
+        cur = []
+        for c in range(col_count):
+            sz = header.sectionSize(c)
+            if (
+                header.isSectionHidden(c)
+                or header.sectionResizeMode(c) == QHeaderView.ResizeMode.Stretch
+                or sz < 28
+            ):
+                cur.append(max(30, int(base[c])))
+            else:
+                cur.append(max(30, int(sz)))
         config.set_column_widths(table_key, cur)
 
+    def _on_section_resized(col: int, _old: int, new_sz: int) -> None:
+        if header.property("_restoring_widths"):
+            return
+        if col < 0 or col >= col_count:
+            return
+        if header.isSectionHidden(col) or header.sectionResizeMode(col) == QHeaderView.ResizeMode.Stretch:
+            return
+        if new_sz >= 28:
+            debounce.start()
+
+    def _flush_now() -> None:
+        if debounce.isActive():
+            debounce.stop()
+            _save_now()
+
     debounce.timeout.connect(_save_now)
-    header.sectionResized.connect(lambda _idx, _old, _new: debounce.start())
+    header.sectionResized.connect(_on_section_resized)
+    header._flush_column_widths = _flush_now

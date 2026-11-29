@@ -309,6 +309,7 @@ class EmployeeTab(QWidget):
             table_cfg.get("theme", "mint"),
             table_cfg.get("custom_color", ""),
         )
+        self._col_widths_key: str = f"emp_{table_cfg['spreadsheet_id']}"
         self._table_prefs: Dict[str, Any] = config.get_table_prefs("employee", is_search=False)
         self._known_models: Dict[str, int] = {}
         self._current_is_inkjet: bool = False
@@ -574,8 +575,9 @@ class EmployeeTab(QWidget):
         setup_persistent_header(
             self.table_view.horizontalHeader(),
             self.config,
-            table_key="employee_table_v2",
+            table_key=self._col_widths_key,
             default_widths=[250, 195, 85, 290, 95, 95, 100],
+            fallback_key="employee_table_v2",
         )
 
         self.gear_overlay = TableGearOverlay(self.table_view, header_hex=self.palette_cfg["header"])
@@ -903,26 +905,36 @@ class EmployeeTab(QWidget):
         self.table_view.setWordWrap(bool(prefs.get("word_wrap", False)))
 
         hdr = self.table_view.horizontalHeader()
-        stretch_on = bool(prefs.get("stretch_to_window", False))
-        for c in range(col_count):
-            if stretch_on and c == 3:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
-            else:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+        hdr.setProperty("_restoring_widths", True)
+        try:
+            stretch_on = bool(prefs.get("stretch_to_window", False))
+            for c in range(col_count):
+                if stretch_on and c == 3:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+                else:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
 
-        if not stretch_on:
-            saved = self.config.get_column_widths("employee_table_v2")
-            if len(saved) == col_count:
-                for c, w in enumerate(saved):
-                    hdr.resizeSection(c, max(30, int(w)))
+            if not stretch_on:
+                saved = self.config.get_column_widths(self._col_widths_key, fallback_key="employee_table_v2")
+                if len(saved) == col_count:
+                    for c, w in enumerate(saved):
+                        hdr.resizeSection(c, max(30, int(w)))
 
-        hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
-        for c in range(col_count):
-            self.table_view.setColumnHidden(c, c in hidden)
+            hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+            for c in range(col_count):
+                self.table_view.setColumnHidden(c, c in hidden)
+        finally:
+            hdr.setProperty("_restoring_widths", False)
 
         self._apply_row_heights()
         self.table_view.viewport().update()
         QTimer.singleShot(0, self.gear_overlay.reposition)
+
+    def flush_ui_state(self) -> None:
+        hdr = self.table_view.horizontalHeader()
+        flush_fn = getattr(hdr, "_flush_column_widths", None)
+        if callable(flush_fn):
+            flush_fn()
 
     def _apply_row_heights(self) -> None:
         base = DENSITY_ROW_HEIGHT.get(str(self._table_prefs.get("density", "normal")), 29)

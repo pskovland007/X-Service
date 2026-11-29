@@ -1,3 +1,4 @@
+import os
 import json
 import re
 from copy import deepcopy
@@ -34,6 +35,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "column_widths": {},
     "table_prefs": {},
     "window_geometry": {},
+    "last_active_tab": "",
+    "price_last_category": "laser_mono",
+    "price_last_brand": "",
     "last_backup_date": "",
     # Branded A4 Price List Print defaults (all editable in Print dialog!)
     "price_print_org": "ЭКСЕЛЕНТ-ПСКОВ",
@@ -112,10 +116,13 @@ class AppConfig:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(self.data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        payload = json.dumps(self.data, ensure_ascii=False, indent=2)
+        tmp_path = self.path.with_suffix(".json.tmp")
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self.path)
+        except Exception:
+            self.path.write_text(payload, encoding="utf-8")
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)
@@ -264,9 +271,12 @@ class AppConfig:
         self.data["reserved_numbers"] = []
         self.save()
 
-    def get_column_widths(self, table_key: str) -> List[int]:
+    def get_column_widths(self, table_key: str, fallback_key: str = "") -> List[int]:
         cw = self.data.get("column_widths") or {}
-        vals = cw.get(table_key) or []
+        vals = cw.get(table_key)
+        if not vals and fallback_key:
+            vals = cw.get(fallback_key)
+        vals = vals or []
         return [int(v) for v in vals if isinstance(v, (int, float)) and int(v) >= 24]
 
     def set_column_widths(self, table_key: str, widths: List[int]) -> None:

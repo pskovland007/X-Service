@@ -106,13 +106,13 @@ def build_price_list_html(
 
         if cat_code == "inkjet":
             headers = ["Картридж", "Принтеры и МФУ", "Совм. чернила", "Оригинал"]
-            widths = ["24%", "48%", "14%", "14%"]
+            widths = ["25%", "47%", "14%", "14%"]
         elif detailed:
-            headers = ["Картридж", "Принтеры и МФУ", "Ресурс", "Заправка", "Ремонтные работы"]
-            widths = ["19%", "34%", "9%", "11%", "27%"]
+            headers = ["Картридж", "Принтеры и МФУ", "Ресурс", "Заправка"]
+            widths = ["26%", "49%", "11%", "14%"]
         else:
             headers = ["Картридж", "Принтеры и МФУ", "Заправка", "Барабан / Чип"]
-            widths = ["23%", "47%", "14%", "16%"]
+            widths = ["25%", "45%", "14%", "16%"]
 
         th_cells = []
         for h_txt, w_pct in zip(headers, widths):
@@ -120,19 +120,19 @@ def build_price_list_html(
                 "center" if h_txt == "Барабан / Чип" else "left"
             )
             th_cells.append(
-                f'<th width="{w_pct}" style="text-align:{align};padding:5px 7px;font-size:8.5pt;'
+                f'<th width="{w_pct}" style="text-align:{align};padding:5px 7px;font-size:8.6pt;font-weight:bold;'
                 f'color:#145A32;border-bottom:1.5px solid #145A32;background:#FFFFFF;">{escape(h_txt)}</th>'
             )
 
         row_html_list = []
         for r_i, it in enumerate(grp_items):
-            bg = "#FAFDFB" if r_i % 2 == 1 else "#FFFFFF"
-            td_s = f"padding:5px 7px;border-bottom:1px solid #DCE5DF;vertical-align:top;background:{bg};font-size:8.8pt;"
+            bg = "#F8FCF9" if r_i % 2 == 1 else "#FFFFFF"
+            td_s = f"padding:5px 7px;border-bottom:1px solid #D3E1D8;vertical-align:top;background:{bg};font-size:8.9pt;"
             cart_name = escape(str(it.get("cartridge") or ""))
             printers = escape(str(it.get("printers") or ""))
             ctype = str(it.get("construct_type") or "").strip()
-            if cat_code != "inkjet" and ctype.lower() == "туба":
-                cart_disp = f'<b>{cart_name}</b> <span style="color:#5D7366;font-size:7.5pt;">(туба)</span>'
+            if cat_code != "inkjet" and ctype.lower() in ("туба", "тонер-картридж"):
+                cart_disp = f'<b>{cart_name}</b> <span style="color:#5D7366;font-size:7.6pt;">({escape(ctype.lower())})</span>'
             else:
                 cart_disp = f"<b>{cart_name}</b>"
 
@@ -143,8 +143,8 @@ def build_price_list_html(
                     f"<tr>"
                     f'<td style="{td_s}">{cart_disp}</td>'
                     f'<td style="{td_s}color:#34495E;">{printers}</td>'
-                    f'<td style="{td_s}text-align:right;font-weight:bold;color:#145A32;">{p_c}</td>'
-                    f'<td style="{td_s}text-align:right;color:#34495E;">{p_o}</td>'
+                    f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.7pt;color:#0E4726;"><b>{p_c}</b></td>'
+                    f'<td style="{td_s}text-align:right;font-weight:700;font-size:9.3pt;color:#1C2833;"><b>{p_o}</b></td>'
                     f"</tr>"
                 )
             elif detailed:
@@ -156,17 +156,40 @@ def build_price_list_html(
                 for rkey, rshort, _rlong in REPAIR_FIELDS:
                     ent = repairs.get(rkey) or {}
                     if ent.get("enabled") and int(ent.get("price") or 0) > 0:
-                        rep_parts.append(f"{rshort}: {int(ent['price'])} ₽")
-                rep_txt = ", ".join(rep_parts) if rep_parts else "—"
-                row_html_list.append(
-                    f"<tr>"
-                    f'<td style="{td_s}">{cart_disp}</td>'
-                    f'<td style="{td_s}color:#34495E;">{printers}</td>'
-                    f'<td style="{td_s}text-align:right;color:#566573;">{yld_s}</td>'
-                    f'<td style="{td_s}text-align:right;font-weight:bold;color:#145A32;">{p_ref}</td>'
-                    f'<td style="{td_s}color:#2C3E50;font-size:8.2pt;">{escape(rep_txt)}</td>'
-                    f"</tr>"
-                )
+                        price_fmt = f"{int(ent['price']):,} ₽".replace(",", " ")
+                        rep_parts.append(
+                            f'{escape(rshort)} — <b style="color:#145A32;font-weight:900;">{price_fmt}</b>'
+                        )
+
+                if rep_parts:
+                    td_top = f"padding:5px 7px 2px 7px;border-bottom:none;vertical-align:top;background:{bg};font-size:8.9pt;"
+                    td_sub = (
+                        f"padding:1px 7px 6px 14px;border-bottom:1px solid #C8D9CE;"
+                        f"background:{bg};font-size:8.3pt;color:#34495E;"
+                    )
+                    rep_line = " &nbsp;•&nbsp; ".join(rep_parts)
+                    row_html_list.append(
+                        f"<tr>"
+                        f'<td style="{td_top}">{cart_disp}</td>'
+                        f'<td style="{td_top}color:#34495E;">{printers}</td>'
+                        f'<td style="{td_top}text-align:right;color:#566573;">{yld_s}</td>'
+                        f'<td style="{td_top}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;"><b>{p_ref}</b></td>'
+                        f"</tr>"
+                        f"<tr>"
+                        f'<td colspan="4" style="{td_sub}">'
+                        f'<span style="color:#5D7366;font-weight:bold;">Ремонт:</span> &nbsp;{rep_line}'
+                        f"</td>"
+                        f"</tr>"
+                    )
+                else:
+                    row_html_list.append(
+                        f"<tr>"
+                        f'<td style="{td_s}">{cart_disp}</td>'
+                        f'<td style="{td_s}color:#34495E;">{printers}</td>'
+                        f'<td style="{td_s}text-align:right;color:#566573;">{yld_s}</td>'
+                        f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;"><b>{p_ref}</b></td>'
+                        f"</tr>"
+                    )
             else:
                 p_ref = _fmt_rub(int(it.get("refill_price") or 0))
                 repairs = parse_repairs_json(it.get("repairs_json") or it.get("repairs"))
@@ -178,8 +201,8 @@ def build_price_list_html(
                     f"<tr>"
                     f'<td style="{td_s}">{cart_disp}</td>'
                     f'<td style="{td_s}color:#34495E;">{printers}</td>'
-                    f'<td style="{td_s}text-align:right;font-weight:bold;color:#145A32;">{p_ref}</td>'
-                    f'<td style="{td_s}text-align:center;color:#2C3E50;">{d_s} / {c_s}</td>'
+                    f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.7pt;color:#0E4726;"><b>{p_ref}</b></td>'
+                    f'<td style="{td_s}text-align:center;font-weight:700;font-size:9.1pt;color:#1C2833;"><b>{d_s} / {c_s}</b></td>'
                     f"</tr>"
                 )
 

@@ -393,9 +393,17 @@ class MainWindow(QMainWindow):
 
     def _restore_window_geometry(self) -> None:
         geom = self.config.get("window_geometry") or {}
-        w = int(geom.get("width") or 1260)
-        h = int(geom.get("height") or 780)
-        self.resize(max(920, w), max(600, h))
+        w = max(920, int(geom.get("width") or 1260))
+        h = max(600, int(geom.get("height") or 780))
+        self.resize(w, h)
+        if "x" in geom and "y" in geom:
+            try:
+                gx, gy = int(geom["x"]), int(geom["y"])
+                screens = QApplication.screens()
+                if any(s.availableGeometry().contains(gx + 60, gy + 40) for s in screens):
+                    self.move(gx, gy)
+            except Exception:
+                pass
         if geom.get("maximized"):
             self.setWindowState(Qt.WindowState.WindowMaximized)
 
@@ -487,6 +495,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setMovable(True)
         self.tabs.tabBar().tabMoved.connect(self._on_tab_moved)
+        self.tabs.currentChanged.connect(self._on_current_tab_changed)
         root.addWidget(self.tabs, 1)
 
         self.search_page = self._build_search_tab()
@@ -636,22 +645,26 @@ class MainWindow(QMainWindow):
         self.search_table.setWordWrap(bool(prefs.get("word_wrap", False)))
 
         hdr = self.search_table.horizontalHeader()
-        stretch_on = bool(prefs.get("stretch_to_window", False))
-        for c in range(col_count):
-            if stretch_on and c == 5:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
-            else:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+        hdr.setProperty("_restoring_widths", True)
+        try:
+            stretch_on = bool(prefs.get("stretch_to_window", False))
+            for c in range(col_count):
+                if stretch_on and c == 5:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+                else:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
 
-        if not stretch_on:
-            saved = self.config.get_column_widths("global_search_table_v2")
-            if len(saved) == col_count:
-                for c, w in enumerate(saved):
-                    hdr.resizeSection(c, max(30, int(w)))
+            if not stretch_on:
+                saved = self.config.get_column_widths("global_search_table_v2")
+                if len(saved) == col_count:
+                    for c, w in enumerate(saved):
+                        hdr.resizeSection(c, max(30, int(w)))
 
-        hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
-        for c in range(col_count):
-            self.search_table.setColumnHidden(c, c in hidden)
+            hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+            for c in range(col_count):
+                self.search_table.setColumnHidden(c, c in hidden)
+        finally:
+            hdr.setProperty("_restoring_widths", False)
 
         self._apply_search_row_heights()
         self.search_table.viewport().update()
@@ -736,6 +749,14 @@ class MainWindow(QMainWindow):
                     self.tabs.setCurrentIndex(i)
                     restored = True
                     break
+        if not restored:
+            saved_tab = str(self.config.get("last_active_tab", "") or "")
+            if saved_tab:
+                for i in range(self.tabs.count()):
+                    if self._tab_key_for_widget(self.tabs.widget(i)) == saved_tab:
+                        self.tabs.setCurrentIndex(i)
+                        restored = True
+                        break
         if not restored and len(tables) > 0:
             self.tabs.setCurrentIndex(1)
 
@@ -744,6 +765,22 @@ class MainWindow(QMainWindow):
         for tab in self.employee_tabs.values():
             if tab is not sender:
                 tab.apply_table_prefs(prefs)
+
+    def _tab_key_for_widget(self, w: QWidget) -> str:
+        if w is self.search_page:
+            return "search"
+        if w is self.price_tab:
+            return "price"
+        if isinstance(w, EmployeeTab):
+            return str(w.table_cfg.get("spreadsheet_id") or "")
+        return ""
+
+    def _on_current_tab_changed(self, idx: int) -> None:
+        if self._handling_tab_move or idx < 0:
+            return
+        key = self._tab_key_for_widget(self.tabs.widget(idx))
+        if key:
+            self.config.set("last_active_tab", key)
 
     def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
         if self._handling_tab_move:
@@ -1130,14 +1167,34 @@ class MainWindow(QMainWindow):
         worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
 
     def closeEvent(self, event) -> None:
+        # Flush any pending column-width debounces across all tables & Price tab
+        search_flush = getattr(self.search_table.horizontalHeader(), "_flush_column_widths", None)
+        if callable(search_flush):
+            search_flush()
+        for tab in self.employee_tabs.values():
+            tab.flush_ui_state()
+        self.price_tab.flush_ui_state()
+
+        # Save normal window rectangle + maximized flag + active tab
+        norm = self.normalGeometry()
+        is_max = self.isMaximized()
+        geom_rect = norm if (is_max and norm.width() >= 920 and norm.height() >= 600) else self.geometry()
         self.config.set(
             "window_geometry",
             {
-                "width": self.width(),
-                "height": self.height(),
-                "maximized": self.isMaximized(),
+                "x": int(geom_rect.x()),
+                "y": int(geom_rect.y()),
+                "width": int(geom_rect.width()),
+                "height": int(geom_rect.height()),
+                "maximized": is_max,
             },
+            autosave=False,
         )
+        cur_tab_key = self._tab_key_for_widget(self.tabs.currentWidget())
+        if cur_tab_key:
+            self.config.set("last_active_tab", cur_tab_key, autosave=False)
+        self.config.save()
+
         # If an update was already downloaded in background, silently swap the .exe on exit
         if self._pending_update_path and not self._restart_triggered:
             apply_update_silently_on_exit(self._pending_update_path)
