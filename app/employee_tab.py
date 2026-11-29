@@ -141,6 +141,19 @@ class EmployeeTableModel(QAbstractTableModel):
             return bool(self._meta[row]["is_new_day"])
         return False
 
+    def client_batch_row_indices(self, row: int) -> List[int]:
+        """Returns all consecutive row indices belonging to the same client batch as `row`."""
+        n = len(self._rows)
+        if not (0 <= row < n) or len(self._meta) != n:
+            return [row] if 0 <= row < n else []
+        start = row
+        while start > 0 and not self._meta[start].get("is_new_client", True):
+            start -= 1
+        end = row
+        while end + 1 < n and not self._meta[end + 1].get("is_new_client", True):
+            end += 1
+        return list(range(start, end + 1))
+
     def all_rows(self) -> List[Dict[str, Any]]:
         return list(self._rows)
 
@@ -415,7 +428,7 @@ class EmployeeTab(QWidget):
 
         self.btn_submit = QPushButton("Добавить")
         self.btn_submit.setObjectName("TabPrimaryBtn")
-        self.btn_submit.setFixedHeight(30)
+        self.btn_submit.setFixedHeight(28)
         self.btn_submit.setMinimumWidth(114)
         self.btn_submit.clicked.connect(self._submit_record)
 
@@ -1704,9 +1717,21 @@ class EmployeeTab(QWidget):
     def _mark_selected_billed(self, billed: bool) -> None:
         if not self._is_active_sheet_selected():
             return
-        recs = self._selected_records()
-        if not recs:
+        sel = self.table_view.selectionModel()
+        if not sel:
+            return
+        selected_indices = sorted({idx.row() for idx in sel.selectedRows()})
+        if not selected_indices:
             QMessageBox.information(self, "Счёт", "Выделите одну или несколько строк в таблице.")
+            return
+
+        # Automatically expand to cover every cartridge in the selected client batch(es) down to the next client!
+        expanded_rows = set()
+        for r_idx in selected_indices:
+            for batch_r in self.table_model.client_batch_row_indices(r_idx):
+                expanded_rows.add(batch_r)
+        recs = [r for r in (self.table_model.row_at(i) for i in sorted(expanded_rows)) if r]
+        if not recs:
             return
         sheet = self.sheet_combo.currentText() or self.active_year
         prev_states = [

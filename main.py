@@ -8,13 +8,26 @@ from PySide6.QtWidgets import QApplication
 from app.cache_db import CacheDB
 from app.config import AppConfig
 from app.main_window import MainWindow
-from app.paths import get_arrow_down_png, get_icon_png
+from app.paths import get_arrow_down_png, get_arrow_up_png, get_icon_ico, get_icon_png
 from app.sheets_api import SheetsClient
 from app.version import APP_NAME
 
 
+def load_app_icon() -> QIcon:
+    ico = get_icon_ico()
+    if ico.exists():
+        ic = QIcon(str(ico))
+        if not ic.isNull():
+            return ic
+    png = get_icon_png()
+    if png.exists():
+        return QIcon(str(png))
+    return QIcon()
+
+
 def build_stylesheet() -> str:
-    arrow_path = get_arrow_down_png().resolve().as_posix()
+    arrow_down = get_arrow_down_png().resolve().as_posix()
+    arrow_up = get_arrow_up_png().resolve().as_posix()
     return f"""
 QMainWindow, QDialog {{
     background-color: #F4F6F7;
@@ -68,19 +81,56 @@ QTabBar::tab:selected {{
 QTabBar::tab:hover:!selected {{
     background: #F4F6F7;
 }}
-QLineEdit, QSpinBox {{
+QLineEdit {{
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
-    padding: 3px 7px;
-    min-height: 22px;
+    padding: 0px 7px;
+    min-height: 26px;
+}}
+QSpinBox {{
+    background-color: #FFFFFF;
+    border: 1px solid #BDC3C7;
+    border-radius: 5px;
+    padding: 0px 24px 0px 7px;
+    min-height: 26px;
+}}
+QSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    background-color: #F8F9F9;
+    border-left: 1px solid #BDC3C7;
+    border-bottom: 1px solid #D5DBDB;
+    border-top-right-radius: 5px;
+}}
+QSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    background-color: #F8F9F9;
+    border-left: 1px solid #BDC3C7;
+    border-bottom-right-radius: 5px;
+}}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background-color: #EAECEE;
+}}
+QSpinBox::up-arrow {{
+    image: url("{arrow_up}");
+    width: 8px;
+    height: 8px;
+}}
+QSpinBox::down-arrow {{
+    image: url("{arrow_down}");
+    width: 8px;
+    height: 8px;
 }}
 QComboBox {{
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
-    padding: 3px 28px 3px 7px;
-    min-height: 22px;
+    padding: 0px 28px 0px 7px;
+    min-height: 26px;
 }}
 QComboBox::drop-down {{
     subcontrol-origin: border;
@@ -95,13 +145,24 @@ QComboBox::drop-down:hover {{
     background-color: #EAECEE;
 }}
 QComboBox::down-arrow {{
-    image: url("{arrow_path}");
+    image: url("{arrow_down}");
     width: 9px;
     height: 9px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: #FFFFFF;
+    border: 1.5px solid #198744;
+    border-radius: 5px;
+    selection-background-color: #D4EFDF;
+    selection-color: #145A32;
+    outline: 0;
+    padding: 2px;
 }}
 QLineEdit#LiveSearchEdit {{
     border-top-right-radius: 0px;
     border-bottom-right-radius: 0px;
+    padding: 0px 7px;
+    min-height: 26px;
 }}
 QPushButton#UnifiedDropLeft {{
     background-color: #FFFFFF;
@@ -110,7 +171,7 @@ QPushButton#UnifiedDropLeft {{
     border-bottom-left-radius: 5px;
     border-top-right-radius: 0px;
     border-bottom-right-radius: 0px;
-    padding: 3px 9px;
+    padding: 0px 9px;
 }}
 QPushButton#UnifiedDropLeft:hover {{
     background-color: #F4F6F7;
@@ -122,7 +183,7 @@ QPushButton#UnifiedSelectLeft {{
     border-bottom-left-radius: 5px;
     border-top-right-radius: 0px;
     border-bottom-right-radius: 0px;
-    padding: 3px 8px;
+    padding: 0px 8px;
     text-align: left;
 }}
 QPushButton#UnifiedSelectLeft:hover {{
@@ -143,7 +204,6 @@ QPushButton#LiveSearchBtn {{
     padding: 0px;
     font-size: 8pt;
     color: #566573;
-    min-height: 26px;
 }}
 QPushButton#LiveSearchBtn:hover {{
     background-color: #EAECEE;
@@ -166,7 +226,7 @@ QPushButton:hover {{
     border-color: #85929E;
 }}
 QPushButton[smallBtn="true"] {{
-    padding: 1px 4px;
+    padding: 0px;
     font-weight: 700;
 }}
 QPushButton[tinyLink="true"] {{
@@ -240,7 +300,7 @@ QHeaderView::section {{
 def set_windows_app_id() -> None:
     if os.name == "nt":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("exelent.pskov.xservice")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("exelent.pskov.xservice.v1")
         except Exception:
             pass
 
@@ -252,15 +312,17 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setStyleSheet(build_stylesheet())
 
-    icon_path = get_icon_png()
-    if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     config = AppConfig()
     cache_db = CacheDB()
     sheets = SheetsClient(config)
 
     window = MainWindow(config, cache_db, sheets)
+    if not app_icon.isNull():
+        window.setWindowIcon(app_icon)
     window.show()
     return app.exec()
 

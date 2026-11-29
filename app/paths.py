@@ -32,6 +32,10 @@ def get_arrow_down_png() -> Path:
     return get_resource_dir() / "assets" / "arrow_down.png"
 
 
+def get_arrow_up_png() -> Path:
+    return get_resource_dir() / "assets" / "arrow_up.png"
+
+
 def get_config_path() -> Path:
     return get_app_dir() / "config.json"
 

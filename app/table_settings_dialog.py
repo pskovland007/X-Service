@@ -5,7 +5,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -26,11 +25,13 @@ from app.table_prefs import (
     GRID_STYLES,
     default_table_prefs,
 )
+from app.widgets import UnifiedSelectBox
 
 
 class TableSettingsDialog(QDialog):
     """
     Clean, neatly aligned table display settings dialog.
+    Uses UnifiedSelectBox everywhere so dropdown arrows & popups match the rest of X-Service.
     Every single change applies LIVE immediately to the table underneath!
     """
 
@@ -51,7 +52,7 @@ class TableSettingsDialog(QDialog):
 
         self.setWindowTitle("Настройки отображения таблицы")
         self.setMinimumWidth(520)
-        self.resize(540, 610)
+        self.resize(550, 620)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -79,7 +80,7 @@ class TableSettingsDialog(QDialog):
         self.scale_spin.setRange(85, 140)
         self.scale_spin.setSingleStep(5)
         self.scale_spin.setSuffix(" %")
-        self.scale_spin.setFixedWidth(78)
+        self.scale_spin.setFixedSize(86, 28)
         self.scale_slider.valueChanged.connect(self.scale_spin.setValue)
         self.scale_spin.valueChanged.connect(self.scale_slider.setValue)
         self.scale_spin.valueChanged.connect(self._emit_live)
@@ -92,9 +93,8 @@ class TableSettingsDialog(QDialog):
         font_row = QHBoxLayout()
         font_row.setContentsMargins(0, 0, 0, 0)
         font_row.setSpacing(10)
-        self.font_combo = QComboBox()
+        self.font_combo = UnifiedSelectBox(min_width=155)
         self.font_combo.addItems(AVAILABLE_FONTS)
-        self.font_combo.setMinimumWidth(140)
         self.font_combo.currentIndexChanged.connect(self._emit_live)
         self.chk_mono_num = QCheckBox("Consolas для «№»")
         self.chk_mono_num.toggled.connect(self._emit_live)
@@ -107,7 +107,7 @@ class TableSettingsDialog(QDialog):
         dens_row = QHBoxLayout()
         dens_row.setContentsMargins(0, 0, 0, 0)
         dens_row.setSpacing(10)
-        self.density_combo = QComboBox()
+        self.density_combo = UnifiedSelectBox(min_width=155)
         self.density_combo.addItem("Компактная", "compact")
         self.density_combo.addItem("Обычная", "normal")
         self.density_combo.addItem("Свободная", "comfortable")
@@ -120,7 +120,7 @@ class TableSettingsDialog(QDialog):
 
         # Row 3: Grid lines
         g1.addWidget(QLabel("Линии сетки:"), 3, 0)
-        self.grid_combo = QComboBox()
+        self.grid_combo = UnifiedSelectBox(min_width=220)
         for gid, glabel in GRID_STYLES:
             self.grid_combo.addItem(glabel, gid)
         self.grid_combo.currentIndexChanged.connect(self._emit_live)
@@ -143,7 +143,7 @@ class TableSettingsDialog(QDialog):
         g2.setColumnStretch(1, 1)
 
         g2.addWidget(QLabel("Разделение клиентов:"), 0, 0)
-        self.client_sep_combo = QComboBox()
+        self.client_sep_combo = UnifiedSelectBox(min_width=220)
         for sid, slabel in CLIENT_SEP_STYLES:
             self.client_sep_combo.addItem(slabel, sid)
         self.client_sep_combo.currentIndexChanged.connect(self._emit_live)
@@ -155,7 +155,7 @@ class TableSettingsDialog(QDialog):
 
         root.addWidget(box_sep)
 
-        # ---- Section 3: Columns (Clean aligned grid with 1-click alignment segments!) ----
+        # ---- Section 3: Columns ----
         box_cols = QGroupBox("Колонки: видимость и выравнивание")
         bc_lay = QVBoxLayout(box_cols)
         bc_lay.setContentsMargins(10, 8, 10, 8)
@@ -167,14 +167,12 @@ class TableSettingsDialog(QDialog):
         scroll.setStyleSheet("QScrollArea { background: transparent; }")
 
         inner = QWidget()
-        inner.setStyleSheet("QWidget { background: transparent; }")
         c_grid = QGridLayout(inner)
         c_grid.setContentsMargins(4, 2, 4, 2)
         c_grid.setHorizontalSpacing(12)
         c_grid.setVerticalSpacing(6)
         c_grid.setColumnStretch(0, 1)
 
-        # Clean column headers
         h_name = QLabel("Колонка")
         h_name.setStyleSheet("font-weight: 600; color: #566573; font-size: 9pt;")
         h_vis = QLabel("Показ")
@@ -190,13 +188,14 @@ class TableSettingsDialog(QDialog):
         self._align_buttons: List[Dict[str, QPushButton]] = []
 
         seg_style = """
+            QWidget { background: transparent; }
             QPushButton[alignSeg="true"] {
-                padding: 3px 9px;
+                padding: 2px 10px;
                 font-size: 9pt;
                 border: 1px solid #BDC3C7;
                 background: #FFFFFF;
                 color: #34495E;
-                border-radius: 4px;
+                border-radius: 5px;
             }
             QPushButton[alignSeg="true"]:hover {
                 background: #F0F3F4;
@@ -232,7 +231,7 @@ class TableSettingsDialog(QDialog):
                 b.setCheckable(True)
                 b.setProperty("alignSeg", True)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
-                b.setFixedHeight(25)
+                b.setFixedHeight(26)
                 b.clicked.connect(self._emit_live)
                 grp.addButton(b)
                 btn_map[code] = b
@@ -248,11 +247,14 @@ class TableSettingsDialog(QDialog):
         # ---- Bottom Bar ----
         bottom = QHBoxLayout()
         btn_reset = QPushButton("Сбросить по умолчанию")
+        btn_reset.setFixedHeight(28)
         btn_reset.clicked.connect(self._reset_defaults)
         btn_cancel = QPushButton("Отмена")
+        btn_cancel.setFixedHeight(28)
         btn_cancel.clicked.connect(self._cancel_and_restore)
         btn_done = QPushButton("Готово")
         btn_done.setObjectName("PrimaryBtn")
+        btn_done.setFixedHeight(28)
         btn_done.clicked.connect(self.accept)
 
         bottom.addWidget(btn_reset)

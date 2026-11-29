@@ -217,6 +217,41 @@ def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
+def make_plus_icon(color_hex: str = "#145A32", size: int = 12) -> QIcon:
+    """Draws a crisp, perfectly centered vector '+' icon for action buttons."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    mid = S / 2.0
+    pad = 4.0
+    p.drawLine(QPointF(mid, pad), QPointF(mid, S - pad))
+    p.drawLine(QPointF(pad, mid), QPointF(S - pad, mid))
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_chevron_icon(down: bool = True, color_hex: str = "#566573", size: int = 10) -> QIcon:
+    """Draws a crisp down/up triangle matching the unified dropdown arrows across the app."""
+    S = 40
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor(color_hex))
+    p.setPen(Qt.PenStyle.NoPen)
+    if down:
+        poly = QPolygonF([QPointF(6, 12), QPointF(34, 12), QPointF(20, 30)])
+    else:
+        poly = QPolygonF([QPointF(6, 28), QPointF(34, 28), QPointF(20, 10)])
+    p.drawPolygon(poly)
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
 class StyledTableDelegate(QStyledItemDelegate):
     """
     Unified custom delegate for EmployeeTable and GlobalSearchTable:
@@ -676,6 +711,7 @@ class UnifiedSelectBox(QWidget):
 
         lay.addWidget(self.main_btn, 1)
         lay.addWidget(self.arrow_btn)
+        self.setFixedHeight(28)
         self.setFocusProxy(self.main_btn)
 
         self._popup = QListWidget(None)
@@ -846,7 +882,7 @@ class UnifiedDatePicker(QWidget):
 
         lay.addWidget(self.line_edit)
         lay.addWidget(self.arrow_btn)
-        self.setFixedWidth(122)
+        self.setFixedSize(122, 28)
         self.setFocusProxy(self.line_edit)
 
         self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -933,6 +969,7 @@ class RepairPopupButton(QWidget):
 
         lay.addWidget(self.main_btn)
         lay.addWidget(self.arrow_btn)
+        self.setFixedHeight(28)
         self.setFocusProxy(self.main_btn)
 
         self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -1081,6 +1118,7 @@ class CalendarJumpButton(QWidget):
 
         lay.addWidget(self.main_btn)
         lay.addWidget(self.arrow_btn)
+        self.setFixedHeight(28)
         self.setToolTip("Открыть календарь и перейти к выбранному дню")
 
         self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -1237,6 +1275,7 @@ class LiveSearchBox(QWidget):
         self.drop_btn = QPushButton("▼")
         self.drop_btn.setObjectName("LiveSearchBtn")
         self.drop_btn.setFixedSize(26, 28)
+        self.setFixedHeight(28)
         self.drop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1503,30 +1542,42 @@ class TableGearOverlay(QObject):
         QTimer.singleShot(0, self.reposition)
 
     def apply_color(self, header_hex: str) -> None:
+        base_col = QColor(header_hex)
+        hover_hex = base_col.lighter(120).name()
+        press_hex = base_col.darker(112).name()
         self.btn.setStyleSheet(
             f"""
             QPushButton {{
                 background-color: {header_hex};
                 border: none;
                 border-left: 1px solid rgba(255, 255, 255, 55);
+                border-top-left-radius: 0px;
+                border-bottom-left-radius: 0px;
+                border-bottom-right-radius: 0px;
                 border-top-right-radius: 5px;
                 padding: 0px;
+                margin: 0px;
             }}
             QPushButton:hover {{
-                background-color: rgba(255, 255, 255, 40);
+                background-color: {hover_hex};
+            }}
+            QPushButton:pressed {{
+                background-color: {press_hex};
             }}
             """
         )
 
     def reposition(self) -> None:
         hdr = self._table.horizontalHeader()
+        hdr_pos = hdr.pos()
         h = max(26, hdr.height())
         w = 32
-        cols_right = hdr.length() - hdr.offset()
-        max_x = self._table.width() - w - 1
-        x = min(cols_right, max_x) if cols_right > 40 else max_x
-        x = max(1, x)
-        self.btn.setGeometry(x, 1, w, h)
+        cols_right = hdr_pos.x() + hdr.length() - hdr.offset()
+        max_x = self._table.width() - w
+        # Overlap by 1px on the left so there is ZERO white seam between last column header and gear button
+        x = min(cols_right - 1, max_x) if cols_right > 40 else max_x
+        x = max(0, x)
+        self.btn.setGeometry(x, hdr_pos.y(), w, h)
         self.btn.raise_()
 
     def eventFilter(self, obj, event) -> bool:

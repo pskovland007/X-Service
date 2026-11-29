@@ -28,7 +28,7 @@ from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
-from app.paths import get_icon_png
+from app.paths import get_icon_ico, get_icon_png
 from app.price_tab import PriceTab
 from app.print_dialog import PrintPreviewDialog
 from app.settings_dialog import SettingsDialog
@@ -36,7 +36,7 @@ from app.sheets_api import SheetsClient
 from app.table_prefs import DENSITY_ROW_HEIGHT
 from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
-from app.updater import UpdateCheckerThread, apply_update_and_restart
+from app.updater import UpdateCheckerThread, apply_update_and_restart, apply_update_silently_on_exit
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
     FL_DISPLAY,
@@ -53,6 +53,7 @@ from app.widgets import (
     UnifiedSelectBox,
     make_alert_icon,
     make_color_dot_icon,
+    make_plus_icon,
     setup_persistent_header,
 )
 
@@ -345,13 +346,18 @@ class MainWindow(QMainWindow):
         self._is_online: bool = True
         self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
+        self._restart_triggered: bool = False
         self._search_prefs: Dict[str, Any] = config.get_table_prefs("search", is_search=True)
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self._restore_window_geometry()
-        icon_path = get_icon_png()
-        if icon_path.exists():
-            self.setWindowIcon(QIcon(str(icon_path)))
+        ico_path = get_icon_ico()
+        if ico_path.exists():
+            self.setWindowIcon(QIcon(str(ico_path)))
+        else:
+            icon_path = get_icon_png()
+            if icon_path.exists():
+                self.setWindowIcon(QIcon(str(icon_path)))
 
         self._search_debounce = QTimer(self)
         self._search_debounce.setSingleShot(True)
@@ -446,9 +452,15 @@ class MainWindow(QMainWindow):
         self.master_combo = UnifiedSelectBox(min_width=112, accent_hex="#198744")
         self._populate_masters()
         self.master_combo.currentTextChanged.connect(self._on_master_changed)
-        btn_add_master = QPushButton("+")
-        btn_add_master.setProperty("smallBtn", True)
+        btn_add_master = QPushButton()
+        btn_add_master.setIcon(make_plus_icon("#145A32", size=12))
+        btn_add_master.setIconSize(QSize(12, 12))
+        btn_add_master.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_add_master.setFixedSize(28, 28)
+        btn_add_master.setStyleSheet(
+            "QPushButton { background-color: #F8F9F9; border: 1px solid #BDC3C7; border-radius: 5px; padding: 0px; }"
+            "QPushButton:hover { background-color: #EAFAF1; border-color: #198744; }"
+        )
         btn_add_master.setToolTip("Добавить сотрудника")
         btn_add_master.clicked.connect(self._add_master_inline)
         hdr_lay.addWidget(self.master_combo)
@@ -1096,6 +1108,7 @@ class MainWindow(QMainWindow):
     def _apply_update(self) -> None:
         ok, msg = apply_update_and_restart(self._pending_update_path)
         if ok:
+            self._restart_triggered = True
             QApplication.quit()
             QTimer.singleShot(450, lambda: os._exit(0))
         else:
@@ -1114,4 +1127,7 @@ class MainWindow(QMainWindow):
                 "maximized": self.isMaximized(),
             },
         )
+        # If an update was already downloaded in background, silently swap the .exe on exit
+        if self._pending_update_path and not self._restart_triggered:
+            apply_update_silently_on_exit(self._pending_update_path)
         event.accept()
