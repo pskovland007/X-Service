@@ -109,7 +109,7 @@ def build_price_list_html(
             widths = ["25%", "47%", "14%", "14%"]
         elif detailed:
             headers = ["Картридж", "Принтеры и МФУ", "Ресурс", "Заправка"]
-            widths = ["26%", "49%", "11%", "14%"]
+            widths = ["19%", "61%", "8%", "12%"]
         else:
             headers = ["Картридж", "Принтеры и МФУ", "Заправка", "Барабан / Чип"]
             widths = ["25%", "45%", "14%", "16%"]
@@ -158,36 +158,43 @@ def build_price_list_html(
                     if ent.get("enabled") and int(ent.get("price") or 0) > 0:
                         price_fmt = f"{int(ent['price']):,} ₽".replace(",", " ")
                         rep_parts.append(
-                            f'{escape(rshort)} — <b style="color:#145A32;font-weight:900;">{price_fmt}</b>'
+                            f'{escape(rshort)}&nbsp;<span style="color:#4F6E5D;font-weight:600;">{price_fmt}</span>'
                         )
 
                 if rep_parts:
-                    td_top = f"padding:5px 7px 2px 7px;border-bottom:none;vertical-align:top;background:{bg};font-size:8.9pt;"
-                    td_sub = (
-                        f"padding:1px 7px 6px 14px;border-bottom:1px solid #C8D9CE;"
-                        f"background:{bg};font-size:8.3pt;color:#34495E;"
+                    td_top = f"padding:4px 5px 1px 6px;border-bottom:none;vertical-align:middle;background:{bg};font-size:8.6pt;"
+                    td_prn = (
+                        f"padding:4px 5px 1px 5px;border-bottom:none;vertical-align:middle;"
+                        f"background:{bg};font-size:7.6pt;color:#34495E;"
                     )
-                    rep_line = " &nbsp;•&nbsp; ".join(rep_parts)
+                    td_sub = (
+                        f"padding:0px 6px 4px 10px;border-bottom:1px solid #D5E2DA;"
+                        f"background:{bg};font-size:7.2pt;color:#73857B;"
+                    )
+                    rep_line = " &nbsp;·&nbsp; ".join(rep_parts)
                     row_html_list.append(
                         f"<tr>"
-                        f'<td style="{td_top}">{cart_disp}</td>'
-                        f'<td style="{td_top}color:#34495E;">{printers}</td>'
-                        f'<td style="{td_top}text-align:right;color:#566573;">{yld_s}</td>'
-                        f'<td style="{td_top}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;"><b>{p_ref}</b></td>'
+                        f'<td style="{td_top}white-space:nowrap;">{cart_disp}</td>'
+                        f'<td style="{td_prn}">{printers}</td>'
+                        f'<td style="{td_top}text-align:right;font-size:8.0pt;color:#566573;white-space:nowrap;">{yld_s}</td>'
+                        f'<td style="{td_top}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
                         f"</tr>"
                         f"<tr>"
-                        f'<td colspan="4" style="{td_sub}">'
-                        f'<span style="color:#5D7366;font-weight:bold;">Ремонт:</span> &nbsp;{rep_line}'
-                        f"</td>"
+                        f'<td colspan="4" style="{td_sub}">{rep_line}</td>'
                         f"</tr>"
                     )
                 else:
+                    td_one = f"padding:4px 5px 4px 6px;border-bottom:1px solid #D5E2DA;vertical-align:middle;background:{bg};font-size:8.6pt;"
+                    td_prn_one = (
+                        f"padding:4px 5px 4px 5px;border-bottom:1px solid #D5E2DA;vertical-align:middle;"
+                        f"background:{bg};font-size:7.6pt;color:#34495E;"
+                    )
                     row_html_list.append(
                         f"<tr>"
-                        f'<td style="{td_s}">{cart_disp}</td>'
-                        f'<td style="{td_s}color:#34495E;">{printers}</td>'
-                        f'<td style="{td_s}text-align:right;color:#566573;">{yld_s}</td>'
-                        f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;"><b>{p_ref}</b></td>'
+                        f'<td style="{td_one}white-space:nowrap;">{cart_disp}</td>'
+                        f'<td style="{td_prn_one}">{printers}</td>'
+                        f'<td style="{td_one}text-align:right;font-size:8.0pt;color:#566573;white-space:nowrap;">{yld_s}</td>'
+                        f'<td style="{td_one}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
                         f"</tr>"
                     )
             else:

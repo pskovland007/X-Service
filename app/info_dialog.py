@@ -1,5 +1,6 @@
 import json
-from typing import Any, Dict, List
+from html import escape
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.avatars import render_avatar_pixmap
 from app.cache_db import is_individual_client
 from app.config import AppConfig
 from app.widgets import (
@@ -45,12 +47,14 @@ class InfoDialog(QDialog):
         record: Dict[str, Any],
         config: AppConfig,
         can_edit: bool = True,
+        audit_events: Optional[List[Dict[str, Any]]] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.record = dict(record)
         self.config = config
         self.can_edit = can_edit and not bool(record.get("is_archive"))
+        self.audit_events: List[Dict[str, Any]] = list(audit_events or [])
 
         self.details: Dict[str, Any] = {}
         if record.get("details_json"):
@@ -180,6 +184,53 @@ class InfoDialog(QDialog):
             c_lay.addWidget(ico, 0, Qt.AlignmentFlag.AlignTop)
             c_lay.addWidget(c_txt, 1)
             lay.addWidget(c_frame)
+
+        # ---- Last Changes / Audit Log with User Avatars ----
+        if self.audit_events:
+            a_frame = QFrame()
+            a_frame.setObjectName("AuditCard")
+            a_frame.setStyleSheet(
+                "QFrame#AuditCard { background: #F8FBFA; border: 1px solid #D5E2DA; border-radius: 7px; }"
+            )
+            a_lay = QVBoxLayout(a_frame)
+            a_lay.setContentsMargins(12, 8, 12, 9)
+            a_lay.setSpacing(6)
+
+            a_hdr = QLabel("Последние изменения")
+            a_hdr.setStyleSheet(
+                "QLabel { font-size: 9pt; font-weight: 700; color: #145A32; background: transparent; border: none; }"
+            )
+            a_lay.addWidget(a_hdr)
+
+            for ev in self.audit_events[:6]:
+                row_w = QWidget()
+                row_w.setStyleSheet("background: transparent;")
+                r_lay = QHBoxLayout(row_w)
+                r_lay.setContentsMargins(0, 1, 0, 1)
+                r_lay.setSpacing(8)
+
+                av_lbl = QLabel()
+                av_lbl.setFixedSize(24, 24)
+                av_lbl.setPixmap(render_avatar_pixmap(str(ev.get("user_avatar") or "cap_master"), size=24))
+                av_lbl.setToolTip(str(ev.get("user_name") or ""))
+
+                uname = escape(str(ev.get("user_name") or "Сотрудник"))
+                act = escape(str(ev.get("action") or "Изменение"))
+                det = escape(str(ev.get("details") or "").strip())
+                det_part = f' <span style="color:#566573;">({det})</span>' if det else ""
+                txt_lbl = QLabel(f"<b>{uname}</b> — {act}{det_part}")
+                txt_lbl.setWordWrap(True)
+                txt_lbl.setStyleSheet("QLabel { font-size: 9pt; color: #1C2833; background: transparent; border: none; }")
+
+                ts_lbl = QLabel(str(ev.get("timestamp_str") or ""))
+                ts_lbl.setStyleSheet("QLabel { font-size: 8.4pt; color: #7F8C8D; background: transparent; border: none; }")
+
+                r_lay.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+                r_lay.addWidget(txt_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+                r_lay.addWidget(ts_lbl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                a_lay.addWidget(row_w)
+
+            lay.addWidget(a_frame)
 
         lay.addStretch()
 

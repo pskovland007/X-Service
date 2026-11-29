@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.cache_db import CacheDB, is_individual_client
+from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.info_dialog import InfoDialog
@@ -1394,6 +1394,9 @@ class EmployeeTab(QWidget):
             payload=record,
         )
 
+        rec_with_id = dict(record)
+        rec_with_id["id"] = local_id
+        self._log_audit_events([rec_with_id], "Создал запись")
         self._push_undo({"action": "add", "record_id": local_id, "snapshot": dict(record)})
         self._duplicate_mode = False
         # Mark client as continuing so subsequent cartridges for same person stay in the same batch!
@@ -1514,9 +1517,42 @@ class EmployeeTab(QWidget):
             return
         self._open_info_for(recs[0])
 
+    def _log_audit_events(self, records: List[Dict[str, Any]], action: str, details: str = "") -> None:
+        if not records:
+            return
+        prof = self.config.get_user_profile()
+        sheet = self.sheet_combo.currentText() or self.active_year
+        file_id = self.table_cfg["spreadsheet_id"]
+        created_events: List[Dict[str, Any]] = []
+        for rec in records:
+            ev = self.cache_db.add_audit_event(
+                file_id=str(rec.get("file_id") or file_id),
+                sheet_name=str(rec.get("sheet_name") or sheet),
+                row_num=int(rec.get("row_num") or 0),
+                record_key=make_audit_record_key(rec),
+                local_record_id=int(rec.get("id") or 0),
+                action=action,
+                user_name=prof["user_name"],
+                user_avatar=prof["user_avatar"],
+                details=details,
+            )
+            created_events.append(ev)
+
+        main_tbl = self.config.get_main_table() or self.table_cfg
+        if created_events and main_tbl:
+            self.cache_db.enqueue_op(
+                op_type="add_audit",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="_История",
+                local_record_id=0,
+                payload={"events": created_events},
+            )
+
     def _open_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = self._is_active_sheet_selected() and not bool(rec.get("is_archive"))
-        dlg = InfoDialog(rec, self.config, can_edit=can_edit, parent=self)
+        audit_events = self.cache_db.get_audit_for_record(rec, limit=8)
+        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, parent=self)
         dlg.show_history_requested.connect(self.request_global_history.emit)
         dlg.record_edited.connect(lambda upd, orig=dict(rec): self._apply_record_edit(orig, upd))
         dlg.delete_requested.connect(lambda target: self._delete_records([target]))
@@ -1541,6 +1577,14 @@ class EmployeeTab(QWidget):
             )
 
         if push_undo:
+            diff_parts = []
+            if str(original.get("number") or "") != str(updated.get("number") or ""):
+                diff_parts.append(f"№ {updated.get('number') or '—'}")
+            if str(original.get("work") or "") != str(updated.get("work") or ""):
+                diff_parts.append("работа")
+            if str(original.get("comment") or "") != str(updated.get("comment") or ""):
+                diff_parts.append("комментарий")
+            self._log_audit_events([updated], "Изменил запись", details=", ".join(diff_parts))
             self._push_undo({"action": "edit", "record_id": rec_id, "previous": original})
             self.reload_table(scroll_to_bottom=False)
             self.data_changed.emit()
@@ -1910,6 +1954,7 @@ class EmployeeTab(QWidget):
             local_record_id=0,
             payload={"billed": billed, "record_ids": rec_ids, "row_nums": row_nums},
         )
+        self._log_audit_events(recs, "Выставил счёт" if billed else "Снял счёт")
         self._push_undo({"action": "bill", "previous": prev_states})
         self.reload_table(scroll_to_bottom=False)
         self.data_changed.emit()

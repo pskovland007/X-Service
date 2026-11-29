@@ -1100,6 +1100,102 @@ class SheetsClient:
             return cnt
         return cache_db.count_price_items()
 
+    AUDIT_SHEET_NAME = "_История"
+    AUDIT_HEADERS = [
+        "event_uid",
+        "file_id",
+        "sheet_name",
+        "row_num",
+        "record_key",
+        "action",
+        "user_name",
+        "user_avatar",
+        "timestamp_str",
+        "details",
+    ]
+
+    def ensure_audit_sheet(self, sh):
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.AUDIT_SHEET_NAME))
+            return ws
+        except gspread.WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.AUDIT_SHEET_NAME, rows=1000, cols=len(self.AUDIT_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:J1",
+                    values=[self.AUDIT_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    def append_audit_events(self, main_table: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+        if not main_table or not events:
+            return
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_audit_sheet(sh)
+        rows_out = []
+        for ev in events:
+            rows_out.append(
+                [
+                    str(ev.get("event_uid") or ""),
+                    str(ev.get("file_id") or ""),
+                    str(ev.get("sheet_name") or ""),
+                    str(int(ev.get("row_num") or 0)),
+                    str(ev.get("record_key") or ""),
+                    str(ev.get("action") or ""),
+                    str(ev.get("user_name") or ""),
+                    str(ev.get("user_avatar") or "cap_master"),
+                    str(ev.get("timestamp_str") or ""),
+                    str(ev.get("details") or ""),
+                ]
+            )
+        if rows_out:
+            _retry_on_quota(
+                lambda: ws.append_rows(rows_out, value_input_option="RAW", insert_data_option="INSERT_ROWS")
+            )
+
+    def sync_audit_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB, max_tail: int = 600) -> int:
+        if not main_table:
+            return 0
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.AUDIT_SHEET_NAME))
+        except gspread.WorksheetNotFound:
+            return 0
+        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            return 0
+        if len(values) > max_tail:
+            values = values[-max_tail:]
+        parsed: List[Dict[str, Any]] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 10 - len(row))
+            uid = padded[0].strip()
+            if not uid:
+                continue
+            try:
+                rnum = int(padded[3].strip() or "0")
+            except ValueError:
+                rnum = 0
+            parsed.append(
+                {
+                    "event_uid": uid,
+                    "file_id": padded[1].strip(),
+                    "sheet_name": padded[2].strip(),
+                    "row_num": rnum,
+                    "record_key": padded[4].strip(),
+                    "action": padded[5].strip(),
+                    "user_name": padded[6].strip(),
+                    "user_avatar": padded[7].strip() or "cap_master",
+                    "timestamp_str": padded[8].strip(),
+                    "details": padded[9].strip(),
+                }
+            )
+        return cache_db.merge_remote_audit_events(parsed)
+
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         ops = cache_db.get_pending_ops()
         if not ops:
@@ -1125,6 +1221,7 @@ class SheetsClient:
                     row_num = self.append_work_record(tbl, payload, active_year=sheet_name)
                     if local_id > 0:
                         cache_db.mark_record_synced(local_id, row_num)
+                        cache_db.update_audit_row_num(local_id, row_num)
                 elif op_type == "edit_record":
                     rec = cache_db.get_record_by_id(local_id) if local_id > 0 else None
                     target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
@@ -1149,6 +1246,20 @@ class SheetsClient:
                             row_nums.append(int(r_obj["row_num"]))
                     if row_nums:
                         self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
+                elif op_type == "add_audit":
+                    events = payload.get("events") or []
+                    if events:
+                        resolved_events = []
+                        for ev in events:
+                            ev_copy = dict(ev)
+                            lrid = int(ev_copy.get("local_record_id") or 0)
+                            if lrid > 0 and int(ev_copy.get("row_num") or 0) < 2:
+                                r_obj = cache_db.get_record_by_id(lrid)
+                                if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                                    ev_copy["row_num"] = int(r_obj["row_num"])
+                            resolved_events.append(ev_copy)
+                        main_tbl = self.config.get_main_table() or tbl
+                        self.append_audit_events(main_tbl, resolved_events)
 
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1

@@ -1,3 +1,4 @@
+import uuid
 import json
 import sqlite3
 from collections import Counter
@@ -14,6 +15,15 @@ FL_SYNONYMS = {"фл", "физ. лицо", "физ лицо", "физ. лицо 
 def is_individual_client(name: str) -> bool:
     return (name or "").strip().lower() in FL_SYNONYMS
 
+
+
+def make_audit_record_key(rec: Dict[str, Any]) -> str:
+    """Stable key matching a cartridge record across row shifts and offline->online sync."""
+    org = str(rec.get("org") or "").strip().lower()
+    cart = str(rec.get("cartridge") or "").strip().lower()
+    num = str(rec.get("number") or "").strip().lower()
+    dt = str(rec.get("date_str") or "").strip()
+    return f"{org}|{cart}|{num}|{dt}"
 
 class CacheDB:
     def __init__(self, db_path: Optional[Path] = None):
@@ -113,6 +123,24 @@ class CacheDB:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_price_cat_brand ON price_items(category, brand);
+
+                CREATE TABLE IF NOT EXISTS record_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_uid TEXT UNIQUE NOT NULL,
+                    file_id TEXT NOT NULL DEFAULT '',
+                    sheet_name TEXT NOT NULL DEFAULT '',
+                    row_num INTEGER NOT NULL DEFAULT 0,
+                    record_key TEXT NOT NULL DEFAULT '',
+                    local_record_id INTEGER NOT NULL DEFAULT 0,
+                    action TEXT NOT NULL DEFAULT '',
+                    user_name TEXT NOT NULL DEFAULT '',
+                    user_avatar TEXT NOT NULL DEFAULT 'cap_master',
+                    timestamp_str TEXT NOT NULL DEFAULT '',
+                    details TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_file_row ON record_audit(file_id, sheet_name, row_num);
+                CREATE INDEX IF NOT EXISTS idx_audit_key ON record_audit(file_id, sheet_name, record_key);
                 """
             )
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
@@ -1053,3 +1081,136 @@ class CacheDB:
         with self._connect() as conn:
             cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_price'").fetchone()[0]
             return int(cnt) > 0
+
+
+    # ==================== RECORD AUDIT LOG (WHO CHANGED WHAT) ====================
+    def add_audit_event(
+        self,
+        file_id: str,
+        sheet_name: str,
+        row_num: int,
+        record_key: str,
+        local_record_id: int,
+        action: str,
+        user_name: str,
+        user_avatar: str,
+        details: str = "",
+        timestamp_str: str = "",
+        event_uid: str = "",
+    ) -> Dict[str, Any]:
+        uid = (event_uid or "").strip() or uuid.uuid4().hex[:14]
+        ts = (timestamp_str or "").strip() or datetime.now().strftime("%d.%m.%Y %H:%M")
+        ev = {
+            "event_uid": uid,
+            "file_id": str(file_id or "").strip(),
+            "sheet_name": str(sheet_name or "").strip(),
+            "row_num": int(row_num or 0),
+            "record_key": str(record_key or "").strip(),
+            "local_record_id": int(local_record_id or 0),
+            "action": str(action or "").strip(),
+            "user_name": str(user_name or "").strip() or "Сотрудник",
+            "user_avatar": str(user_avatar or "cap_master").strip() or "cap_master",
+            "timestamp_str": ts,
+            "details": str(details or "").strip(),
+        }
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO record_audit (
+                    event_uid, file_id, sheet_name, row_num, record_key,
+                    local_record_id, action, user_name, user_avatar, timestamp_str, details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ev["event_uid"],
+                    ev["file_id"],
+                    ev["sheet_name"],
+                    ev["row_num"],
+                    ev["record_key"],
+                    ev["local_record_id"],
+                    ev["action"],
+                    ev["user_name"],
+                    ev["user_avatar"],
+                    ev["timestamp_str"],
+                    ev["details"],
+                ),
+            )
+        return ev
+
+    def update_audit_row_num(self, local_record_id: int, row_num: int) -> None:
+        if local_record_id <= 0 or row_num < 2:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE record_audit SET row_num = ? WHERE local_record_id = ? AND row_num <= 0",
+                (int(row_num), int(local_record_id)),
+            )
+
+    def merge_remote_audit_events(self, events: List[Dict[str, Any]]) -> int:
+        if not events:
+            return 0
+        rows_data = []
+        for ev in events:
+            uid = str(ev.get("event_uid") or "").strip()
+            if not uid:
+                continue
+            rows_data.append(
+                (
+                    uid,
+                    str(ev.get("file_id") or "").strip(),
+                    str(ev.get("sheet_name") or "").strip(),
+                    int(ev.get("row_num") or 0),
+                    str(ev.get("record_key") or "").strip(),
+                    0,
+                    str(ev.get("action") or "").strip(),
+                    str(ev.get("user_name") or "").strip() or "Сотрудник",
+                    str(ev.get("user_avatar") or "cap_master").strip() or "cap_master",
+                    str(ev.get("timestamp_str") or "").strip(),
+                    str(ev.get("details") or "").strip(),
+                )
+            )
+        if not rows_data:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO record_audit (
+                    event_uid, file_id, sheet_name, row_num, record_key,
+                    local_record_id, action, user_name, user_avatar, timestamp_str, details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_data,
+            )
+        return len(rows_data)
+
+    def get_audit_for_record(self, rec: Dict[str, Any], limit: int = 8) -> List[Dict[str, Any]]:
+        file_id = str(rec.get("file_id") or "").strip()
+        sheet_name = str(rec.get("sheet_name") or "").strip()
+        row_num = int(rec.get("row_num") or 0)
+        local_id = int(rec.get("id") or 0)
+        rec_key = make_audit_record_key(rec)
+
+        clauses = []
+        params: List[Any] = []
+        if local_id > 0:
+            clauses.append("local_record_id = ?")
+            params.append(local_id)
+        if file_id and sheet_name and row_num >= 2:
+            clauses.append("(file_id = ? AND sheet_name = ? AND row_num = ?)")
+            params.extend([file_id, sheet_name, row_num])
+        if file_id and sheet_name and rec_key and rec_key != "|||":
+            clauses.append("(file_id = ? AND sheet_name = ? AND record_key = ?)")
+            params.extend([file_id, sheet_name, rec_key])
+
+        if not clauses:
+            return []
+
+        sql = (
+            "SELECT * FROM record_audit WHERE "
+            + " OR ".join(clauses)
+            + " ORDER BY id DESC LIMIT ?"
+        )
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]

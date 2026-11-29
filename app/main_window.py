@@ -5,6 +5,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread,
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -17,13 +18,17 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QTableView,
+    QToolButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.backup import DailyBackupThread
-from app.cache_db import CacheDB, is_individual_client
+from app.avatars import render_avatar_icon
+from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
+from app.lan_presence import LanPresenceService
+from app.profile_dialog import ProfileDialog
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
@@ -274,6 +279,10 @@ class SyncWorker(QThread):
                 self.progress.emit("Синхронизация общих справочников и прайса...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
                 self.sheets.sync_price_sheet(main_tbl, self.cache_db)
+                try:
+                    self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
+                except Exception:
+                    pass
 
                 if len(self.config.get_reserved_numbers()) < 5:
                     self.progress.emit("Бронирование локального запаса номеров...")
@@ -388,6 +397,22 @@ class MainWindow(QMainWindow):
         self._backup_timer.start(4 * 60 * 60 * 1000)
         QTimer.singleShot(4500, self._trigger_daily_backup)
 
+        prof = self.config.get_user_profile()
+        self._online_peers: List[Dict[str, Any]] = []
+        self._lan_presence = LanPresenceService(
+            user_id=prof["user_id"],
+            user_name=prof["user_name"],
+            user_avatar=prof["user_avatar"],
+            app_version=APP_VERSION,
+            parent=self,
+        )
+        self._lan_presence.peers_changed.connect(self._on_lan_peers_changed)
+        self._refresh_online_avatars()
+        self._lan_presence.start()
+
+        if not prof["configured"]:
+            QTimer.singleShot(250, self._prompt_first_run_profile)
+
         if self.config.get_tables() and self.config.resolve_credentials_path().exists():
             QTimer.singleShot(450, lambda: self._start_sync())
 
@@ -448,6 +473,14 @@ class MainWindow(QMainWindow):
         self.btn_conn_status.setToolTip("Нажмите для немедленной синхронизации и отправки очереди")
         self.btn_conn_status.clicked.connect(lambda: self._start_sync())
         hdr_lay.addWidget(self.btn_conn_status)
+
+        self.online_avatars_host = QWidget()
+        self.online_avatars_host.setObjectName("OnlineAvatarsHost")
+        self.online_avatars_host.setStyleSheet("QWidget#OnlineAvatarsHost { background: transparent; }")
+        self.online_avatars_lay = QHBoxLayout(self.online_avatars_host)
+        self.online_avatars_lay.setContentsMargins(4, 0, 4, 0)
+        self.online_avatars_lay.setSpacing(4)
+        hdr_lay.addWidget(self.online_avatars_host)
 
         hdr_lay.addStretch()
 
@@ -887,6 +920,72 @@ class MainWindow(QMainWindow):
         for tab in self.employee_tabs.values():
             tab.update_reserve_badge()
 
+    def _prompt_first_run_profile(self) -> None:
+        if self.config.get("profile_configured", False):
+            return
+        dlg = ProfileDialog(self.config, first_run=True, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            prof = self.config.get_user_profile()
+            self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
+            self._refresh_online_avatars()
+
+    def _open_profile_dialog(self) -> None:
+        dlg = ProfileDialog(self.config, first_run=False, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            prof = self.config.get_user_profile()
+            self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
+            self._refresh_online_avatars()
+
+    def _on_lan_peers_changed(self, peers: List[Dict[str, Any]]) -> None:
+        self._online_peers = list(peers)
+        self._refresh_online_avatars()
+
+    def _refresh_online_avatars(self) -> None:
+        while self.online_avatars_lay.count():
+            it = self.online_avatars_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        prof = self.config.get_user_profile()
+
+        # Self avatar (clickable to change name/icon anytime)
+        self_btn = QToolButton()
+        self_btn.setIcon(render_avatar_icon(prof["user_avatar"], size=28, online_dot=True, highlight_ring=True))
+        self_btn.setIconSize(QSize(28, 28))
+        self_btn.setFixedSize(32, 32)
+        self_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self_btn.setToolTip(f"Вы: {prof['user_name']} (в сети)\nНажмите, чтобы изменить имя или иконку")
+        self_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
+            "QToolButton:hover { background: #E6F7EC; }"
+        )
+        self_btn.clicked.connect(self._open_profile_dialog)
+        self.online_avatars_lay.addWidget(self_btn)
+
+        # Online LAN colleagues
+        for peer in self._online_peers:
+            p_name = str(peer.get("name") or "Сотрудник")
+            p_av = str(peer.get("avatar") or "cap_master")
+            p_ip = str(peer.get("ip") or "")
+            p_btn = QToolButton()
+            p_btn.setIcon(render_avatar_icon(p_av, size=28, online_dot=True, highlight_ring=False))
+            p_btn.setIconSize(QSize(28, 28))
+            p_btn.setFixedSize(32, 32)
+            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ip_note = f" ({p_ip})" if p_ip else ""
+            p_btn.setToolTip(f"{p_name} — в сети{ip_note}")
+            p_btn.setStyleSheet(
+                "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
+                "QToolButton:hover { background: #EBF5FB; }"
+            )
+            p_btn.clicked.connect(
+                lambda _=False, n=p_name, ip=p_ip: self.statusBar().showMessage(
+                    f"В сети: {n}{(' (' + ip + ')') if ip else ''} — офисный мини-чат появится в следующем обновлении",
+                    4500,
+                )
+            )
+            self.online_avatars_lay.addWidget(p_btn)
+
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
@@ -1055,7 +1154,8 @@ class MainWindow(QMainWindow):
 
     def _open_search_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = not bool(rec.get("is_archive"))
-        dlg = InfoDialog(rec, self.config, can_edit=can_edit, parent=self)
+        audit_events = self.cache_db.get_audit_for_record(rec, limit=8)
+        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, parent=self)
         dlg.show_history_requested.connect(self._jump_to_global_history)
         dlg.record_edited.connect(self._on_search_record_edited)
         dlg.delete_requested.connect(self._on_search_record_deleted)
@@ -1092,6 +1192,27 @@ class MainWindow(QMainWindow):
             return
         updated["pending"] = True
         self.cache_db.update_record_local(rec_id, updated)
+        prof = self.config.get_user_profile()
+        ev = self.cache_db.add_audit_event(
+            file_id=str(updated.get("file_id") or ""),
+            sheet_name=str(updated.get("sheet_name") or self.config.get("active_year", "2027")),
+            row_num=int(updated.get("row_num") or 0),
+            record_key=make_audit_record_key(updated),
+            local_record_id=rec_id,
+            action="Изменил запись",
+            user_name=prof["user_name"],
+            user_avatar=prof["user_avatar"],
+        )
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.enqueue_op(
+                op_type="add_audit",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="_История",
+                local_record_id=0,
+                payload={"events": [ev]},
+            )
         self.cache_db.enqueue_op(
             op_type="edit_record",
             file_id=str(updated.get("file_id") or ""),
@@ -1167,6 +1288,8 @@ class MainWindow(QMainWindow):
         worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
 
     def closeEvent(self, event) -> None:
+        if getattr(self, "_lan_presence", None) is not None:
+            self._lan_presence.stop()
         # Flush any pending column-width debounces across all tables & Price tab
         search_flush = getattr(self.search_table.horizontalHeader(), "_flush_column_widths", None)
         if callable(search_flush):

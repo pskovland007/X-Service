@@ -1,3 +1,4 @@
+import uuid
 import os
 import json
 import re
@@ -38,6 +39,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "last_active_tab": "",
     "price_last_category": "laser_mono",
     "price_last_brand": "",
+    "user_id": "",
+    "user_name": "",
+    "user_avatar": "cap_master",
+    "profile_configured": False,
     "last_backup_date": "",
     # Branded A4 Price List Print defaults (all editable in Print dialog!)
     "price_print_org": "ЭКСЕЛЕНТ-ПСКОВ",
@@ -293,4 +298,30 @@ class AppConfig:
         all_p = dict(self.data.get("table_prefs") or {})
         all_p[pref_key] = prefs
         self.data["table_prefs"] = all_p
+        self.save()
+
+    def get_user_id(self) -> str:
+        uid = str(self.data.get("user_id") or "").strip()
+        if not uid:
+            uid = uuid.uuid4().hex[:12]
+            self.data["user_id"] = uid
+            self.save()
+        return uid
+
+    def get_user_profile(self) -> Dict[str, Any]:
+        uid = self.get_user_id()
+        name = str(self.data.get("user_name") or "").strip() or str(self.data.get("current_master") or "Сотрудник")
+        avatar = str(self.data.get("user_avatar") or "cap_master").strip() or "cap_master"
+        return {
+            "user_id": uid,
+            "user_name": name,
+            "user_avatar": avatar,
+            "configured": bool(self.data.get("profile_configured", False)),
+        }
+
+    def set_user_profile(self, name: str, avatar_id: str) -> None:
+        self.get_user_id()
+        self.data["user_name"] = (name or "").strip() or "Сотрудник"
+        self.data["user_avatar"] = (avatar_id or "").strip() or "cap_master"
+        self.data["profile_configured"] = True
         self.save()
