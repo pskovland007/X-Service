@@ -1096,7 +1096,8 @@ class SheetsClient:
             )
 
         if parsed_items:
-            return cache_db.replace_all_price_items(parsed_items)
+            _applied, cnt = cache_db.replace_all_price_items_if_clean(parsed_items)
+            return cnt
         return cache_db.count_price_items()
 
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:

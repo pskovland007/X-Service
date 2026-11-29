@@ -4,6 +4,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QDate, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
     QBrush,
     QColor,
     QFont,
@@ -678,37 +679,13 @@ class ThemedCalendarWidget(QCalendarWidget):
         )
 
 
-class _SelectPopupList(QListWidget):
-    """Popup list that cleanly closes on outside click or Esc and tracks hide timestamp to prevent re-open bounce."""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.closed_at: float = 0.0
-        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    def hideEvent(self, event) -> None:
-        self.closed_at = time.monotonic()
-        super().hideEvent(event)
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Escape:
-            self.hide()
-            return
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            cur = self.currentItem()
-            if cur is not None:
-                self.itemClicked.emit(cur)
-                return
-        super().keyPressEvent(event)
-
-
 class _DismissablePopupFrame(QFrame):
     """Popup frame that cleanly closes on outside click or Esc and prevents re-open bounce."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.closed_at: float = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def hideEvent(self, event) -> None:
@@ -725,8 +702,9 @@ class _DismissablePopupFrame(QFrame):
 class UnifiedSelectBox(QWidget):
     """
     Dropdown selector styled 100% identically to LiveSearchBox ('Картридж'):
-    clean white button body + identical flat 26px ▼ right compartment + matching green-bordered popup list!
-    Replaces inconsistent native QComboBox dropdowns for Тонер, Лист, Мастер, Файл.
+    clean white button body + identical flat 26px ▼ right compartment + native QMenu popup!
+    Using QMenu guarantees instant OS-level dismissal on any outside click or Esc (zero sticking)
+    and eliminates the ugly gray QListWidget focus rectangle around the selected item.
     """
 
     currentTextChanged = Signal(str)
@@ -737,6 +715,7 @@ class UnifiedSelectBox(QWidget):
         self._items: List[Tuple[str, Any]] = []
         self._index: int = -1
         self._accent_hex = accent_hex
+        self._menu_closed_at: float = 0.0
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -759,29 +738,35 @@ class UnifiedSelectBox(QWidget):
         self.setFixedHeight(28)
         self.setFocusProxy(self.main_btn)
 
-        self._popup = _SelectPopupList(self)
+        self._menu = QMenu(self)
+        self._menu.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self._menu.aboutToHide.connect(self._on_menu_about_to_hide)
         self._apply_popup_style()
 
         self.main_btn.clicked.connect(self._toggle_popup)
         self.arrow_btn.clicked.connect(self._toggle_popup)
-        self._popup.itemClicked.connect(self._on_item_clicked)
+
+    def _on_menu_about_to_hide(self) -> None:
+        self._menu_closed_at = time.monotonic()
 
     def _apply_popup_style(self) -> None:
-        self._popup.setStyleSheet(
+        self._menu.setStyleSheet(
             f"""
-            QListWidget {{
-                background: #FFFFFF;
+            QMenu {{
+                background-color: #FFFFFF;
                 border: 1.5px solid {self._accent_hex};
-                border-radius: 5px;
-                padding: 2px;
+                border-radius: 6px;
+                padding: 3px;
                 font-size: 10pt;
             }}
-            QListWidget::item {{
-                padding: 5px 10px;
-                border-radius: 3px;
+            QMenu::item {{
+                padding: 6px 14px;
+                border-radius: 4px;
+                color: #1C2833;
+                background-color: transparent;
             }}
-            QListWidget::item:selected, QListWidget::item:hover {{
-                background: #D4EFDF;
+            QMenu::item:selected {{
+                background-color: #D4EFDF;
                 color: #145A32;
             }}
             """
@@ -856,39 +841,31 @@ class UnifiedSelectBox(QWidget):
     def _toggle_popup(self) -> None:
         if not self.isEnabled() or not self._items:
             return
-        if self._popup.isVisible():
-            self._popup.hide()
+        if self._menu.isVisible():
+            self._menu.close()
             return
-        if (time.monotonic() - self._popup.closed_at) < 0.25:
+        if (time.monotonic() - self._menu_closed_at) < 0.22:
             return
-        self._popup.clear()
-        for lbl, _d in self._items:
-            self._popup.addItem(QListWidgetItem(lbl))
-        if 0 <= self._index < self._popup.count():
-            self._popup.setCurrentRow(self._index)
 
-        row_h = max(27, self._popup.sizeHintForRow(0))
-        vis = min(10, len(self._items))
-        pop_h = vis * row_h + 10
-        pop_w = max(self.width(), 130)
+        self._menu.clear()
+        self._menu.setMinimumWidth(max(self.width(), 130))
+        active_act: Optional[QAction] = None
+
+        for idx, (lbl, _d) in enumerate(self._items):
+            act = QAction(lbl, self._menu)
+            if idx == self._index:
+                f = act.font()
+                f.setBold(True)
+                act.setFont(f)
+                active_act = act
+            act.triggered.connect(lambda _chk=False, i=idx: self.setCurrentIndex(i))
+            self._menu.addAction(act)
+
+        if active_act is not None:
+            self._menu.setActiveAction(active_act)
+
         pos = self.mapToGlobal(QPoint(0, self.height() + 2))
-        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            if pos.x() + pop_w > avail.right():
-                pos.setX(max(avail.left() + 4, avail.right() - pop_w - 4))
-            if pos.y() + pop_h > avail.bottom():
-                pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - pop_h - 2))
-        self._popup.setGeometry(pos.x(), pos.y(), pop_w, pop_h)
-        self._popup.show()
-        self._popup.raise_()
-        self._popup.setFocus()
-
-    def _on_item_clicked(self, item: QListWidgetItem) -> None:
-        row = self._popup.row(item)
-        self._popup.hide()
-        if row >= 0:
-            self.setCurrentIndex(row)
+        self._menu.exec(pos)
 
 
 class UnifiedDatePicker(QWidget):
@@ -1351,6 +1328,7 @@ class LiveSearchBox(QWidget):
                 border-radius: 5px;
                 padding: 2px;
                 font-size: 10pt;
+                outline: 0;
             }
             QListWidget::item {
                 padding: 5px 8px;

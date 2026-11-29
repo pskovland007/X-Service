@@ -92,14 +92,23 @@ QSpinBox {{
     background-color: #FFFFFF;
     border: 1px solid #BDC3C7;
     border-radius: 5px;
-    padding: 0px 24px 0px 7px;
+    padding: 0px 25px 0px 7px;
     min-height: 26px;
+    max-height: 28px;
+}}
+QSpinBox:disabled {{
+    background-color: #F4F6F7;
+    color: #95A5A6;
+    border: 1px solid #D5DBDB;
 }}
 QSpinBox::up-button {{
     subcontrol-origin: border;
     subcontrol-position: top right;
     width: 22px;
+    height: 13px;
     background-color: #F8F9F9;
+    border-top: 1px solid #BDC3C7;
+    border-right: 1px solid #BDC3C7;
     border-left: 1px solid #BDC3C7;
     border-bottom: 1px solid #D5DBDB;
     border-top-right-radius: 5px;
@@ -108,9 +117,17 @@ QSpinBox::down-button {{
     subcontrol-origin: border;
     subcontrol-position: bottom right;
     width: 22px;
+    height: 13px;
     background-color: #F8F9F9;
+    border-top: none;
+    border-right: 1px solid #BDC3C7;
     border-left: 1px solid #BDC3C7;
+    border-bottom: 1px solid #BDC3C7;
     border-bottom-right-radius: 5px;
+}}
+QSpinBox::up-button:disabled, QSpinBox::down-button:disabled {{
+    background-color: #F2F4F4;
+    border-color: #D5DBDB;
 }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
     background-color: #EAECEE;
@@ -131,12 +148,16 @@ QComboBox {{
     border-radius: 5px;
     padding: 0px 28px 0px 7px;
     min-height: 26px;
+    max-height: 28px;
 }}
 QComboBox::drop-down {{
     subcontrol-origin: border;
     subcontrol-position: top right;
     width: 26px;
     background-color: #F8F9F9;
+    border-top: 1px solid #BDC3C7;
+    border-right: 1px solid #BDC3C7;
+    border-bottom: 1px solid #BDC3C7;
     border-left: 1px solid #BDC3C7;
     border-top-right-radius: 5px;
     border-bottom-right-radius: 5px;

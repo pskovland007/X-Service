@@ -899,7 +899,62 @@ class CacheDB:
                 )
         return len(rows_data)
 
-    def upsert_price_item(self, item: Dict[str, Any]) -> int:
+    def replace_all_price_items_if_clean(self, items: List[Dict[str, Any]]) -> Tuple[bool, int]:
+        """
+        Atomically replaces price_items ONLY if no local 'sync_price' edit is pending.
+        Prevents in-flight background syncs from overwriting user edits!
+        """
+        rows_data = []
+        for idx, it in enumerate(items, start=1):
+            repairs = it.get("repairs_json")
+            if repairs is None:
+                repairs = json.dumps(it.get("repairs") or {}, ensure_ascii=False)
+            elif isinstance(repairs, dict):
+                repairs = json.dumps(repairs, ensure_ascii=False)
+            rows_data.append(
+                (
+                    str(it.get("category") or "laser_mono").strip(),
+                    str(it.get("brand") or "Прочие").strip(),
+                    str(it.get("cartridge") or "").strip(),
+                    str(it.get("printers") or "").strip(),
+                    str(it.get("construct_type") or "Всё-в-одном").strip(),
+                    int(it.get("yield_pages") or 0),
+                    str(it.get("volume_ml") or "").strip(),
+                    int(it.get("refill_price") or 0),
+                    int(it.get("refill_orig_price") or 0),
+                    int(it.get("refill_cogs") or 0),
+                    str(repairs),
+                    1 if it.get("is_ours") else 0,
+                    str(it.get("note") or "").strip(),
+                    int(it.get("sort_order") or idx * 10),
+                )
+            )
+        with self._connect() as conn:
+            pending_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_price'").fetchone()[0]
+            )
+            if pending_cnt > 0:
+                cur_cnt = int(conn.execute("SELECT COUNT(*) FROM price_items").fetchone()[0])
+                return False, cur_cnt
+            conn.execute("DELETE FROM price_items")
+            if rows_data:
+                conn.executemany(
+                    """
+                    INSERT INTO price_items (
+                        category, brand, cartridge, printers, construct_type,
+                        yield_pages, volume_ml, refill_price, refill_orig_price,
+                        refill_cogs, repairs_json, is_ours, note, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_data,
+                )
+        return True, len(rows_data)
+
+    def upsert_price_item(
+        self,
+        item: Dict[str, Any],
+        orig_key: Optional[Tuple[str, str, str]] = None,
+    ) -> int:
         item_id = int(item.get("id") or 0)
         repairs = item.get("repairs_json")
         if repairs is None:
@@ -922,38 +977,64 @@ class CacheDB:
             1 if item.get("is_ours") else 0,
             str(item.get("note") or "").strip(),
         )
+        update_sql = """
+            UPDATE price_items SET
+                category = ?, brand = ?, cartridge = ?, printers = ?, construct_type = ?,
+                yield_pages = ?, volume_ml = ?, refill_price = ?, refill_orig_price = ?,
+                refill_cogs = ?, repairs_json = ?, is_ours = ?, note = ?
+            WHERE id = ?
+        """
         with self._connect() as conn:
             if item_id > 0:
-                conn.execute(
-                    """
-                    UPDATE price_items SET
-                        category = ?, brand = ?, cartridge = ?, printers = ?, construct_type = ?,
-                        yield_pages = ?, volume_ml = ?, refill_price = ?, refill_orig_price = ?,
-                        refill_cogs = ?, repairs_json = ?, is_ours = ?, note = ?
-                    WHERE id = ?
-                    """,
-                    vals + (item_id,),
-                )
-                return item_id
-            else:
-                max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM price_items").fetchone()[0]
-                cur = conn.execute(
-                    """
-                    INSERT INTO price_items (
-                        category, brand, cartridge, printers, construct_type,
-                        yield_pages, volume_ml, refill_price, refill_orig_price,
-                        refill_cogs, repairs_json, is_ours, note, sort_order
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    vals + (int(max_ord) + 10,),
-                )
-                return int(cur.lastrowid)
+                cur = conn.execute(update_sql, vals + (item_id,))
+                if cur.rowcount > 0:
+                    return item_id
 
-    def delete_price_item(self, item_id: int) -> None:
-        if item_id <= 0:
-            return
+            # Fallback if background sync rotated SQLite row IDs: locate by original (category, brand, cartridge)
+            lookup_keys = []
+            if orig_key and orig_key[2]:
+                lookup_keys.append(orig_key)
+            if item_id > 0 and vals[2]:
+                lookup_keys.append((vals[0], vals[1], vals[2]))
+
+            for lk_cat, lk_brand, lk_cart in lookup_keys:
+                row = conn.execute(
+                    "SELECT id FROM price_items WHERE category = ? AND brand = ? AND cartridge = ? LIMIT 1",
+                    (lk_cat, lk_brand, lk_cart),
+                ).fetchone()
+                if row is not None:
+                    found_id = int(row["id"])
+                    conn.execute(update_sql, vals + (found_id,))
+                    return found_id
+
+            max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM price_items").fetchone()[0]
+            cur = conn.execute(
+                """
+                INSERT INTO price_items (
+                    category, brand, cartridge, printers, construct_type,
+                    yield_pages, volume_ml, refill_price, refill_orig_price,
+                    refill_cogs, repairs_json, is_ours, note, sort_order
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                vals + (int(max_ord) + 10,),
+            )
+            return int(cur.lastrowid)
+
+    def delete_price_item(
+        self,
+        item_id: int,
+        orig_key: Optional[Tuple[str, str, str]] = None,
+    ) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM price_items WHERE id = ?", (item_id,))
+            deleted = 0
+            if item_id > 0:
+                cur = conn.execute("DELETE FROM price_items WHERE id = ?", (item_id,))
+                deleted = cur.rowcount
+            if deleted == 0 and orig_key and orig_key[2]:
+                conn.execute(
+                    "DELETE FROM price_items WHERE category = ? AND brand = ? AND cartridge = ?",
+                    orig_key,
+                )
 
     def replace_pending_price_sync(self, main_file_id: str, main_file_name: str) -> None:
         """Deduplicates offline 'sync_price' ops so only one full push waits in queue."""

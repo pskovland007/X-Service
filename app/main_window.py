@@ -343,6 +343,7 @@ class MainWindow(QMainWindow):
         self.employee_tabs: Dict[str, EmployeeTab] = {}
         self._workers: List[QThread] = []
         self._sync_busy: bool = False
+        self._resync_flush_needed: bool = False
         self._is_online: bool = True
         self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
@@ -900,11 +901,14 @@ class MainWindow(QMainWindow):
         silent: bool = False,
     ) -> None:
         if self._sync_busy:
+            if only_flush_queue:
+                self._resync_flush_needed = True
             return
         self._sync_busy = True
         if not silent:
             self.progress_bar.setVisible(True)
 
+        was_full = not only_flush_queue
         worker = SyncWorker(
             self.sheets,
             self.config,
@@ -913,24 +917,31 @@ class MainWindow(QMainWindow):
             only_flush_queue=only_flush_queue,
         )
         worker.progress.connect(self.statusBar().showMessage)
-        worker.finished_ok.connect(lambda msg, online: self._on_sync_done(msg, online))
+        worker.finished_ok.connect(lambda msg, online, wf=was_full: self._on_sync_done(msg, online, was_full_sync=wf))
         worker.failed.connect(lambda err, offline: self._on_sync_error(err, offline, silent=silent))
         self._track_worker(worker)
         worker.start()
 
-    def _on_sync_done(self, msg: str, online: bool) -> None:
+    def _on_sync_done(self, msg: str, online: bool, was_full_sync: bool = True) -> None:
         self._sync_busy = False
         self._is_online = online
         self.progress_bar.setVisible(False)
         self._populate_masters()
         self._refresh_filter_combos()
         self._run_search()
+        if was_full_sync:
+            self.price_tab.refresh_all(preserve_state=True)
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
             tab.reload_table(scroll_to_bottom=False)
         self._update_status_indicators()
         self.statusBar().showMessage(msg)
+
+        # If user made edits (e.g. in Price or journal) while previous sync was busy, flush them right away!
+        if self._resync_flush_needed or (online and self.cache_db.has_pending_price_sync()):
+            self._resync_flush_needed = False
+            QTimer.singleShot(180, lambda: self._start_sync(only_flush_queue=True, silent=True))
 
     def _on_sync_error(self, err: str, offline_likely: bool, silent: bool = False) -> None:
         self._sync_busy = False
