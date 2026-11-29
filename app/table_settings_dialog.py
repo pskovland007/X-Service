@@ -6,13 +6,11 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -30,8 +28,8 @@ from app.widgets import UnifiedSelectBox
 
 class TableSettingsDialog(QDialog):
     """
-    Clean, neatly aligned table display settings dialog.
-    Uses UnifiedSelectBox everywhere so dropdown arrows & popups match the rest of X-Service.
+    Clean, generously sized table display settings dialog with ZERO internal scrollbars.
+    All columns (7 for Employee sheets, 9 for Global Search) fit completely on screen.
     Every single change applies LIVE immediately to the table underneath!
     """
 
@@ -51,8 +49,7 @@ class TableSettingsDialog(QDialog):
         self._loading = True
 
         self.setWindowTitle("Настройки отображения таблицы")
-        self.setMinimumWidth(520)
-        self.resize(550, 620)
+        self.setMinimumWidth(560)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -155,21 +152,17 @@ class TableSettingsDialog(QDialog):
 
         root.addWidget(box_sep)
 
-        # ---- Section 3: Columns ----
+        # ---- Section 3: Columns (Direct layout — ZERO scrollbars, fits all columns completely!) ----
         box_cols = QGroupBox("Колонки: видимость и выравнивание")
         bc_lay = QVBoxLayout(box_cols)
-        bc_lay.setContentsMargins(10, 8, 10, 8)
+        bc_lay.setContentsMargins(12, 8, 12, 10)
         bc_lay.setSpacing(4)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; }")
-
         inner = QWidget()
+        inner.setObjectName("ColsGridHost")
         c_grid = QGridLayout(inner)
-        c_grid.setContentsMargins(4, 2, 4, 2)
-        c_grid.setHorizontalSpacing(12)
+        c_grid.setContentsMargins(2, 2, 2, 2)
+        c_grid.setHorizontalSpacing(14)
         c_grid.setVerticalSpacing(6)
         c_grid.setColumnStretch(0, 1)
 
@@ -187,27 +180,28 @@ class TableSettingsDialog(QDialog):
         self._align_groups: List[QButtonGroup] = []
         self._align_buttons: List[Dict[str, QPushButton]] = []
 
-        seg_style = """
-            QWidget { background: transparent; }
-            QPushButton[alignSeg="true"] {
-                padding: 2px 10px;
+        inner.setStyleSheet(
+            """
+            QWidget#ColsGridHost { background: transparent; }
+            QWidget#ColsGridHost QPushButton[alignSeg="true"] {
+                padding: 2px 11px;
                 font-size: 9pt;
                 border: 1px solid #BDC3C7;
-                background: #FFFFFF;
+                background-color: #FFFFFF;
                 color: #34495E;
                 border-radius: 5px;
             }
-            QPushButton[alignSeg="true"]:hover {
-                background: #F0F3F4;
+            QWidget#ColsGridHost QPushButton[alignSeg="true"]:hover {
+                background-color: #F0F3F4;
             }
-            QPushButton[alignSeg="true"]:checked {
-                background: #EAFAF1;
+            QWidget#ColsGridHost QPushButton[alignSeg="true"]:checked {
+                background-color: #EAFAF1;
                 border: 1.5px solid #198744;
                 color: #145A32;
                 font-weight: 600;
             }
-        """
-        inner.setStyleSheet(seg_style)
+            """
+        )
 
         for idx, title in enumerate(self.headers):
             row = idx + 1
@@ -222,7 +216,7 @@ class TableSettingsDialog(QDialog):
 
             seg_row = QHBoxLayout()
             seg_row.setContentsMargins(0, 0, 0, 0)
-            seg_row.setSpacing(3)
+            seg_row.setSpacing(4)
             grp = QButtonGroup(self)
             grp.setExclusive(True)
             btn_map: Dict[str, QPushButton] = {}
@@ -232,6 +226,7 @@ class TableSettingsDialog(QDialog):
                 b.setProperty("alignSeg", True)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
                 b.setFixedHeight(26)
+                b.setMinimumWidth(68)
                 b.clicked.connect(self._emit_live)
                 grp.addButton(b)
                 btn_map[code] = b
@@ -240,9 +235,8 @@ class TableSettingsDialog(QDialog):
             self._align_buttons.append(btn_map)
             c_grid.addLayout(seg_row, row, 2)
 
-        scroll.setWidget(inner)
-        bc_lay.addWidget(scroll, 1)
-        root.addWidget(box_cols, 1)
+        bc_lay.addWidget(inner)
+        root.addWidget(box_cols)
 
         # ---- Bottom Bar ----
         bottom = QHBoxLayout()
@@ -265,6 +259,8 @@ class TableSettingsDialog(QDialog):
 
         self._load_into_ui(current_prefs)
         self._loading = False
+        self.adjustSize()
+        self.resize(max(580, self.sizeHint().width() + 12), self.sizeHint().height() + 8)
 
     def _load_into_ui(self, prefs: Dict[str, Any]) -> None:
         self._loading = True

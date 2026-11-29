@@ -1,4 +1,5 @@
 import math
+import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QDate, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -677,6 +678,50 @@ class ThemedCalendarWidget(QCalendarWidget):
         )
 
 
+class _SelectPopupList(QListWidget):
+    """Popup list that cleanly closes on outside click or Esc and tracks hide timestamp to prevent re-open bounce."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.closed_at: float = 0.0
+        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def hideEvent(self, event) -> None:
+        self.closed_at = time.monotonic()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cur = self.currentItem()
+            if cur is not None:
+                self.itemClicked.emit(cur)
+                return
+        super().keyPressEvent(event)
+
+
+class _DismissablePopupFrame(QFrame):
+    """Popup frame that cleanly closes on outside click or Esc and prevents re-open bounce."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.closed_at: float = 0.0
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def hideEvent(self, event) -> None:
+        self.closed_at = time.monotonic()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+
 class UnifiedSelectBox(QWidget):
     """
     Dropdown selector styled 100% identically to LiveSearchBox ('Картридж'):
@@ -714,9 +759,7 @@ class UnifiedSelectBox(QWidget):
         self.setFixedHeight(28)
         self.setFocusProxy(self.main_btn)
 
-        self._popup = QListWidget(None)
-        self._popup.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._popup = _SelectPopupList(self)
         self._apply_popup_style()
 
         self.main_btn.clicked.connect(self._toggle_popup)
@@ -816,6 +859,8 @@ class UnifiedSelectBox(QWidget):
         if self._popup.isVisible():
             self._popup.hide()
             return
+        if (time.monotonic() - self._popup.closed_at) < 0.25:
+            return
         self._popup.clear()
         for lbl, _d in self._items:
             self._popup.addItem(QListWidgetItem(lbl))
@@ -836,6 +881,8 @@ class UnifiedSelectBox(QWidget):
                 pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - pop_h - 2))
         self._popup.setGeometry(pos.x(), pos.y(), pop_w, pop_h)
         self._popup.show()
+        self._popup.raise_()
+        self._popup.setFocus()
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:
         row = self._popup.row(item)
@@ -885,7 +932,7 @@ class UnifiedDatePicker(QWidget):
         self.setFixedSize(122, 28)
         self.setFocusProxy(self.line_edit)
 
-        self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup = _DismissablePopupFrame(self)
         self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
         p_lay = QVBoxLayout(self._popup)
         p_lay.setContentsMargins(0, 0, 0, 0)
@@ -918,6 +965,8 @@ class UnifiedDatePicker(QWidget):
     def _toggle_popup(self) -> None:
         if self._popup.isVisible():
             self._popup.hide()
+            return
+        if (time.monotonic() - self._popup.closed_at) < 0.25:
             return
         self._commit_text()
         self._cal.setSelectedDate(self._date)
@@ -972,7 +1021,7 @@ class RepairPopupButton(QWidget):
         self.setFixedHeight(28)
         self.setFocusProxy(self.main_btn)
 
-        self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup = _DismissablePopupFrame(self)
         self._popup.setObjectName("FloatingPopup")
         self._popup.setStyleSheet(
             f"""
@@ -1081,6 +1130,8 @@ class RepairPopupButton(QWidget):
         if self._popup.isVisible():
             self._popup.hide()
             return
+        if (time.monotonic() - self._popup.closed_at) < 0.25:
+            return
         popup_w = 370
         self._grid_host.setFixedWidth(popup_w - 22)
         h_needed = self._flow.heightForWidth(popup_w - 22) + 56
@@ -1121,7 +1172,7 @@ class CalendarJumpButton(QWidget):
         self.setFixedHeight(28)
         self.setToolTip("Открыть календарь и перейти к выбранному дню")
 
-        self._popup = QFrame(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._popup = _DismissablePopupFrame(self)
         self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
         p_lay = QVBoxLayout(self._popup)
         p_lay.setContentsMargins(0, 0, 0, 0)
@@ -1163,6 +1214,8 @@ class CalendarJumpButton(QWidget):
     def _toggle_popup(self) -> None:
         if self._popup.isVisible():
             self._popup.hide()
+            return
+        if (time.monotonic() - self._popup.closed_at) < 0.25:
             return
         if self._latest_date is not None:
             self._cal.setCurrentPage(self._latest_date.year(), self._latest_date.month())

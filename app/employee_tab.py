@@ -2,8 +2,9 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QAbstractTableModel, QDate, QEvent, QModelIndex, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QBrush, QColor, QFont
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QRadioButton,
@@ -55,6 +57,25 @@ from app.widgets import (
     parse_flexible_date,
     setup_persistent_header,
 )
+
+
+def resolve_ctrl_shortcut_key(vk: int, scan_code: int, qt_key: int, text: str) -> str:
+    """
+    Layout-independent shortcut resolver for EN and RU Windows keyboards.
+    Returns one of 'd', 'c', 'v', 'p', 'z', or ''.
+    """
+    t = (text or "").lower()
+    if vk == 0x44 or scan_code == 32 or qt_key in (Qt.Key.Key_D, 0x0412, 0x0432) or t in ("d", "в", "\x04"):
+        return "d"
+    if vk == 0x43 or scan_code == 46 or qt_key in (Qt.Key.Key_C, 0x0421, 0x0441) or t in ("c", "с", "\x03"):
+        return "c"
+    if vk == 0x56 or scan_code == 47 or qt_key in (Qt.Key.Key_V, 0x041C, 0x043C) or t in ("v", "м", "\x16"):
+        return "v"
+    if vk == 0x50 or scan_code == 25 or qt_key in (Qt.Key.Key_P, 0x0417, 0x0437) or t in ("p", "з", "\x10"):
+        return "p"
+    if vk == 0x5A or scan_code == 44 or qt_key in (Qt.Key.Key_Z, 0x042F, 0x044F) or t in ("z", "я", "\x1a"):
+        return "z"
+    return ""
 
 
 def _norm_org_key(org: str) -> str:
@@ -307,8 +328,10 @@ class EmployeeTab(QWidget):
         self.reload_table(scroll_to_bottom=True)
         self.update_reserve_badge()
 
-        self.installEventFilter(self)
-        self.table_view.installEventFilter(self)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
+            self.destroyed.connect(lambda _obj=None, a=app_inst: a.removeEventFilter(self))
 
     def _is_active_sheet_selected(self) -> bool:
         return (self.sheet_combo.currentText() or self.active_year) == self.active_year
@@ -545,6 +568,8 @@ class EmployeeTab(QWidget):
         self.table_view.setItemDelegate(self.table_delegate)
         self.table_view.clicked.connect(self._on_cell_clicked)
         self.table_view.doubleClicked.connect(self._on_row_double_click)
+        self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._show_table_context_menu)
 
         setup_persistent_header(
             self.table_view.horizontalHeader(),
@@ -676,62 +701,184 @@ class EmployeeTab(QWidget):
         lay.addStretch()
         return w
 
-    # ---- Bulletproof Shortcuts (EN + RU layouts, works regardless of focused child!) ----
+    # ---- Layout-Independent EN + RU Shortcuts & Right-Click Context Menu ----
     def _setup_shortcuts(self) -> None:
-        ctx = Qt.ShortcutContext.WidgetWithChildrenShortcut
-        for seq in ("Ctrl+D", "Ctrl+В"):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.setContext(ctx)
-            sc.activated.connect(self._ctrl_d_fill_down)
+        # Handled cleanly in eventFilter (ShortcutOverride + KeyPress) via physical VK / scan code
+        # so Ctrl+D / Ctrl+C / Ctrl+V / Ctrl+P / Ctrl+Z work identically on EN and RU layouts!
+        pass
 
-        for seq in ("Ctrl+P", "Ctrl+З"):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.setContext(ctx)
-            sc.activated.connect(self._duplicate_to_form)
-
-        for seq in ("Ctrl+Z", "Ctrl+Я"):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.setContext(ctx)
-            sc.activated.connect(self._smart_undo)
-
-        for seq in ("Ctrl+C", "Ctrl+С"):
-            sc = QShortcut(QKeySequence(seq), self.table_view)
-            sc.setContext(ctx)
-            sc.activated.connect(self._copy_selected_rows)
-
-        for seq in ("Ctrl+V", "Ctrl+М"):
-            sc = QShortcut(QKeySequence(seq), self.table_view)
-            sc.setContext(ctx)
-            sc.activated.connect(self._paste_copied_rows)
-
-    def _smart_undo(self) -> None:
-        focus_w = QApplication.focusWidget()
-        if isinstance(focus_w, QLineEdit) and focus_w.isUndoAvailable() and focus_w.text():
-            focus_w.undo()
-            return
-        self._undo_last_action()
+    def _should_handle_ctrl_action(self, action_code: str, focus_w: QWidget) -> bool:
+        if not action_code:
+            return False
+        in_text_input = isinstance(focus_w, (QLineEdit, QAbstractSpinBox))
+        if action_code in ("c", "v"):
+            # Let text inputs copy/paste text normally; outside text inputs, copy/paste table rows!
+            return not in_text_input
+        if action_code == "z":
+            if isinstance(focus_w, QLineEdit) and focus_w.isUndoAvailable() and focus_w.text():
+                return False
+            return True
+        # 'd' (fill down) and 'p' (duplicate to form) work anywhere inside the active tab
+        return True
 
     def eventFilter(self, obj, event) -> bool:
-        if event.type() == QEvent.Type.KeyPress:
+        etype = event.type()
+        if etype in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            if not self.isVisible():
+                return super().eventFilter(obj, event)
+            if not isinstance(obj, QWidget):
+                return super().eventFilter(obj, event)
+            focus_w = QApplication.focusWidget()
+            if obj is not focus_w:
+                return super().eventFilter(obj, event)
+            if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+                return super().eventFilter(obj, event)
+            win = self.window()
+            if win is None or not win.isActiveWindow():
+                return super().eventFilter(obj, event)
+            if obj is not self and not self.isAncestorOf(obj):
+                return super().eventFilter(obj, event)
+
             mods = event.modifiers()
-            if mods & Qt.KeyboardModifier.ControlModifier:
-                vk = event.nativeVirtualKey()
-                if vk == 0x44:  # Ctrl+D
-                    self._ctrl_d_fill_down()
-                    return True
-                if vk == 0x50:  # Ctrl+P
-                    self._duplicate_to_form()
-                    return True
-                if vk == 0x5A:  # Ctrl+Z
-                    self._smart_undo()
-                    return True
-                if obj is self.table_view and vk == 0x43:  # Ctrl+C
-                    self._copy_selected_rows()
-                    return True
-                if obj is self.table_view and vk == 0x56:  # Ctrl+V
-                    self._paste_copied_rows()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and not (mods & Qt.KeyboardModifier.AltModifier):
+                action_code = resolve_ctrl_shortcut_key(
+                    event.nativeVirtualKey(),
+                    event.nativeScanCode(),
+                    event.key(),
+                    event.text(),
+                )
+                if self._should_handle_ctrl_action(action_code, obj):
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    # Execute on KeyPress
+                    if action_code == "d":
+                        self._ctrl_d_fill_down()
+                    elif action_code == "p":
+                        self._duplicate_to_form()
+                    elif action_code == "c":
+                        self._copy_selected_rows()
+                    elif action_code == "v":
+                        self._paste_copied_rows()
+                    elif action_code == "z":
+                        self._undo_last_action()
                     return True
         return super().eventFilter(obj, event)
+
+    def _show_table_context_menu(self, pos: QPoint) -> None:
+        index = self.table_view.indexAt(pos)
+        if index.isValid():
+            sel_model = self.table_view.selectionModel()
+            sel_rows = {i.row() for i in sel_model.selectedRows()} if sel_model else set()
+            if index.row() not in sel_rows:
+                self.table_view.selectRow(index.row())
+
+        recs = self._selected_records()
+        is_active = self._is_active_sheet_selected()
+
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #FFFFFF;
+                border: 1px solid #BDC3C7;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 20px 6px 12px;
+                border-radius: 4px;
+            }
+            QMenu::item:selected {
+                background-color: #D4EFDF;
+                color: #145A32;
+            }
+            QMenu::item:disabled {
+                color: #95A5A6;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #E5E8E8;
+                margin: 4px 6px;
+            }
+            """
+        )
+
+        if is_active:
+            act_dup = QAction("Дублировать вниз (Ctrl+D)", menu)
+            act_dup.setEnabled(bool(recs) or self.table_model.rowCount() > 0)
+            act_dup.triggered.connect(self._ctrl_d_fill_down)
+            menu.addAction(act_dup)
+
+            act_form = QAction("Подставить в форму (Ctrl+P)", menu)
+            act_form.setEnabled(bool(recs))
+            act_form.triggered.connect(self._duplicate_to_form)
+            menu.addAction(act_form)
+
+            menu.addSeparator()
+
+            act_copy = QAction("Копировать строку (Ctrl+C)", menu)
+            act_copy.setEnabled(bool(recs))
+            act_copy.triggered.connect(self._copy_selected_rows)
+            menu.addAction(act_copy)
+
+            act_paste = QAction("Вставить строку (Ctrl+V)", menu)
+            act_paste.setEnabled(bool(self._clipboard_records))
+            act_paste.triggered.connect(self._paste_copied_rows)
+            menu.addAction(act_paste)
+
+            menu.addSeparator()
+
+            act_bill = QAction("Счёт (закрасить всю партию)", menu)
+            act_bill.setEnabled(bool(recs))
+            act_bill.triggered.connect(lambda: self._mark_selected_billed(True))
+            menu.addAction(act_bill)
+
+            act_unbill = QAction("Снять счёт (вся партия)", menu)
+            act_unbill.setEnabled(bool(recs))
+            act_unbill.triggered.connect(lambda: self._mark_selected_billed(False))
+            menu.addAction(act_unbill)
+
+            menu.addSeparator()
+
+            act_info = QAction("ℹ Инфо / Редактировать", menu)
+            act_info.setEnabled(bool(recs))
+            act_info.triggered.connect(self._open_selected_info)
+            menu.addAction(act_info)
+
+            act_del = QAction("Удалить выделенные", menu)
+            act_del.setEnabled(bool(recs))
+            act_del.triggered.connect(self._confirm_delete_selected)
+            menu.addAction(act_del)
+        else:
+            act_copy = QAction("Копировать текст (Ctrl+C)", menu)
+            act_copy.setEnabled(bool(recs))
+            act_copy.triggered.connect(self._copy_selected_rows)
+            menu.addAction(act_copy)
+
+            act_info = QAction("ℹ Инфо (только просмотр)", menu)
+            act_info.setEnabled(bool(recs))
+            act_info.triggered.connect(self._open_selected_info)
+            menu.addAction(act_info)
+
+        menu.exec(self.table_view.viewport().mapToGlobal(pos))
+
+    def _confirm_delete_selected(self) -> None:
+        recs = self._selected_records()
+        if not recs:
+            return
+        msg = (
+            f"Удалить выбранную запись ({recs[0].get('cartridge', '')})?"
+            if len(recs) == 1
+            else f"Удалить выделенные записи ({len(recs)} шт.)?"
+        )
+        if QMessageBox.question(
+            self,
+            "Удаление",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            self._delete_records(recs)
 
     def _open_table_settings(self) -> None:
         dlg = TableSettingsDialog(

@@ -36,6 +36,7 @@ from app.price_data import (
     parse_repairs_json,
 )
 from app.price_print_dialog import PricePrintDialog
+from app.themes import get_brand_palette
 from app.widgets import FlowLayout, make_chevron_icon
 
 
@@ -65,7 +66,6 @@ class PriceItemEditDialog(QDialog):
         root.setSpacing(10)
         root.setContentsMargins(14, 12, 14, 12)
 
-        # ---- Basic Info ----
         card = QGroupBox("Основные данные картриджа")
         form = QFormLayout(card)
         form.setSpacing(7)
@@ -85,7 +85,9 @@ class PriceItemEditDialog(QDialog):
             if b not in brands_pool:
                 brands_pool.append(b)
         self.brand_combo.addItems(brands_pool)
-        self.brand_combo.setCurrentText(str((item or {}).get("brand") or default_brand or (brands_pool[0] if brands_pool else "HP")))
+        self.brand_combo.setCurrentText(
+            str((item or {}).get("brand") or default_brand or (brands_pool[0] if brands_pool else "HP"))
+        )
 
         self.cart_edit = QLineEdit(str((item or {}).get("cartridge") or ""))
         self.cart_edit.setPlaceholderText("Например: CE285A (85A) или Kyocera TK-1200")
@@ -97,7 +99,9 @@ class PriceItemEditDialog(QDialog):
         self.construct_combo = QComboBox()
         self.construct_combo.setEditable(True)
         self.btn_apply_preset = QPushButton("Подобрать узлы по типу")
-        self.btn_apply_preset.setToolTip("Автоматически включить/выключить детали ремонта под выбранную конструкцию (например, Туба = только чип)")
+        self.btn_apply_preset.setToolTip(
+            "Автоматически включить/выключить детали ремонта под выбранную конструкцию (например, Туба = только чип)"
+        )
         self.btn_apply_preset.clicked.connect(self._apply_construct_preset)
         ct_row.addWidget(self.construct_combo, 1)
         ct_row.addWidget(self.btn_apply_preset)
@@ -160,7 +164,6 @@ class PriceItemEditDialog(QDialog):
         form.addRow("Примечание:", self.note_edit)
         root.addWidget(card)
 
-        # ---- Laser Repair Parts Constructor ----
         self.repairs_box = QGroupBox("Ремонтные работы (отметьте, что ремонтируется в этой модели)")
         r_grid = QGridLayout(self.repairs_box)
         r_grid.setContentsMargins(12, 10, 12, 10)
@@ -193,14 +196,13 @@ class PriceItemEditDialog(QDialog):
 
         root.addWidget(self.repairs_box)
 
-        # ---- Inkjet notice ----
         self.inkjet_notice = QLabel(
             "Для категории «Струйные» механический ремонт скрыт — задаётся только стоимость заправки "
             "(совместимые и оригинальные чернила)."
         )
         self.inkjet_notice.setWordWrap(True)
         self.inkjet_notice.setStyleSheet(
-            "background: #EBF5FB; color: #1B4F72; border: 1px solid #AED6F1; border-radius: 6px; padding: 8px 10px;"
+            "QLabel { background: #EBF5FB; color: #1B4F72; border: 1px solid #AED6F1; border-radius: 6px; padding: 8px 10px; }"
         )
         root.addWidget(self.inkjet_notice)
         root.addStretch()
@@ -292,7 +294,10 @@ class PriceItemEditDialog(QDialog):
 
 
 class PriceAccordionRow(QFrame):
-    """Single airy row in Variant 1 list; clicking smoothly expands pastel repair-pills card underneath."""
+    """
+    Single airy row in Variant 1 list styled in its brand's calm pastel palette.
+    Clicking smoothly expands a full 4-sided rounded pastel card with repair price badges underneath.
+    """
 
     edit_requested = Signal(dict)
     delete_requested = Signal(dict)
@@ -302,9 +307,30 @@ class PriceAccordionRow(QFrame):
         self.item = item
         self._edit_mode = edit_mode
         self._expanded = False
-        self._detail_panel: Optional[QFrame] = None
+        self._detail_wrap: Optional[QWidget] = None
+        self._pal = get_brand_palette(str(item.get("brand") or ""))
 
         self.setObjectName("PriceRowCard")
+        self.setStyleSheet(
+            f"""
+            QFrame#PriceRowCard {{
+                background-color: #FFFFFF;
+                border: none;
+                border-bottom: 1px solid #DCE5E0;
+            }}
+            QFrame#PriceRowHeader {{
+                background-color: #FFFFFF;
+                border: none;
+            }}
+            QFrame#PriceRowHeader:hover {{
+                background-color: {self._pal['row_hover']};
+            }}
+            QFrame#PriceRowHeader[expanded="true"] {{
+                background-color: {self._pal['row_expanded']};
+            }}
+            """
+        )
+
         self._main_lay = QVBoxLayout(self)
         self._main_lay.setContentsMargins(0, 0, 0, 0)
         self._main_lay.setSpacing(0)
@@ -319,41 +345,46 @@ class PriceAccordionRow(QFrame):
         h_lay.setContentsMargins(14, 10, 14, 10)
         h_lay.setSpacing(12)
 
-        # Col 1: Cartridge + Brand tag + subtle Tube/Star badge
-        cart_box = QHBoxLayout()
+        # Col 1: Cartridge + Tube/Star badge
+        cart_wrap = QWidget()
+        cart_wrap.setObjectName("CartWrap")
+        cart_wrap.setStyleSheet("QWidget#CartWrap { background: transparent; }")
+        cart_wrap.setFixedWidth(270)
+        cart_box = QHBoxLayout(cart_wrap)
         cart_box.setContentsMargins(0, 0, 0, 0)
         cart_box.setSpacing(6)
 
         cart_lbl = QLabel(str(item.get("cartridge") or ""))
-        cart_lbl.setStyleSheet("font-weight: 700; font-size: 10.5pt; color: #1C2833; background: transparent; border: none;")
+        cart_lbl.setStyleSheet(
+            "QLabel { font-weight: 700; font-size: 10.5pt; color: #1C2833; background: transparent; border: none; }"
+        )
         cart_box.addWidget(cart_lbl)
 
         ctype = str(item.get("construct_type") or "").strip()
         if item.get("category") != "inkjet" and ctype.lower() in ("туба", "тонер-картридж"):
             tag = QLabel(ctype)
             tag.setStyleSheet(
-                "background: #EDF2F4; color: #4A6070; border: 1px solid #D5DEE3; "
-                "border-radius: 4px; padding: 1px 6px; font-size: 8pt; font-weight: 600;"
+                f"QLabel {{ background-color: {self._pal['pill_bg']}; color: {self._pal['pill_text']}; "
+                f"border: 1px solid {self._pal['pill_border']}; border-radius: 4px; "
+                f"padding: 1px 6px; font-size: 8pt; font-weight: 600; }}"
             )
             cart_box.addWidget(tag)
 
         if item.get("is_ours"):
             star_tag = QLabel("★")
             star_tag.setToolTip("Популярная модель из вашей базы")
-            star_tag.setStyleSheet("color: #D4AC0D; font-size: 10.5pt; font-weight: bold; background: transparent; border: none;")
+            star_tag.setStyleSheet(
+                "QLabel { color: #D4AC0D; font-size: 10.5pt; font-weight: bold; background: transparent; border: none; }"
+            )
             cart_box.addWidget(star_tag)
 
         cart_box.addStretch()
-        cart_wrap = QWidget()
-        cart_wrap.setStyleSheet("background: transparent;")
-        cart_wrap.setLayout(cart_box)
-        cart_wrap.setFixedWidth(270)
 
         # Col 2: Printers
         printers_str = str(item.get("printers") or "")
         printers_lbl = QLabel(printers_str)
         printers_lbl.setToolTip(printers_str)
-        printers_lbl.setStyleSheet("color: #4D5656; font-size: 9.5pt; background: transparent; border: none;")
+        printers_lbl.setStyleSheet("QLabel { color: #4D5656; font-size: 9.5pt; background: transparent; border: none; }")
 
         # Col 3: Yield / Volume
         yld = int(item.get("yield_pages") or 0)
@@ -367,22 +398,24 @@ class PriceAccordionRow(QFrame):
         meta_lbl = QLabel(meta_txt)
         meta_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         meta_lbl.setFixedWidth(96)
-        meta_lbl.setStyleSheet("color: #566573; font-size: 9.5pt; background: transparent; border: none;")
+        meta_lbl.setStyleSheet("QLabel { color: #566573; font-size: 9.5pt; background: transparent; border: none; }")
 
         # Col 4: Refill Price
         price_lbl = QLabel(_fmt_price(int(item.get("refill_price") or 0)))
         price_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         price_lbl.setFixedWidth(92)
-        price_lbl.setStyleSheet("font-weight: 700; font-size: 11pt; color: #145A32; background: transparent; border: none;")
+        price_lbl.setStyleSheet(
+            f"QLabel {{ font-weight: 700; font-size: 11pt; color: {self._pal['price_text']}; background: transparent; border: none; }}"
+        )
 
         # Crisp unified dropdown arrow
         self._pix_down = make_chevron_icon(down=True, color_hex="#566573", size=10).pixmap(10, 10)
-        self._pix_up = make_chevron_icon(down=False, color_hex="#145A32", size=10).pixmap(10, 10)
+        self._pix_up = make_chevron_icon(down=False, color_hex=self._pal["accent"], size=10).pixmap(10, 10)
         self.chev_lbl = QLabel()
         self.chev_lbl.setFixedSize(22, 22)
         self.chev_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.chev_lbl.setPixmap(self._pix_down)
-        self.chev_lbl.setStyleSheet("background: transparent; border: none;")
+        self.chev_lbl.setStyleSheet("QLabel { background: transparent; border: none; }")
 
         h_lay.addWidget(cart_wrap)
         h_lay.addWidget(printers_lbl, 1)
@@ -393,55 +426,76 @@ class PriceAccordionRow(QFrame):
 
     def set_edit_mode(self, enabled: bool) -> None:
         self._edit_mode = enabled
-        if self._detail_panel is not None:
-            # Rebuild lazily so edit buttons appear/disappear cleanly
+        if self._detail_wrap is not None:
             was_exp = self._expanded
-            self._main_lay.removeWidget(self._detail_panel)
-            self._detail_panel.deleteLater()
-            self._detail_panel = None
+            self._main_lay.removeWidget(self._detail_wrap)
+            self._detail_wrap.deleteLater()
+            self._detail_wrap = None
             if was_exp:
                 self._build_detail_panel()
-                self._detail_panel.setVisible(True)
+                self._detail_wrap.setVisible(True)
 
     def toggle_expanded(self) -> None:
         self._expanded = not self._expanded
         if self._expanded:
-            if self._detail_panel is None:
+            if self._detail_wrap is None:
                 self._build_detail_panel()
-            self._detail_panel.setVisible(True)
+            self._detail_wrap.setVisible(True)
             self.chev_lbl.setPixmap(self._pix_up)
             self.header_btn.setProperty("expanded", True)
         else:
-            if self._detail_panel is not None:
-                self._detail_panel.setVisible(False)
+            if self._detail_wrap is not None:
+                self._detail_wrap.setVisible(False)
             self.chev_lbl.setPixmap(self._pix_down)
             self.header_btn.setProperty("expanded", False)
         self.header_btn.style().unpolish(self.header_btn)
         self.header_btn.style().polish(self.header_btn)
 
     def _build_detail_panel(self) -> None:
+        # Outer padded wrapper so the rounded 4-sided border of PriceExpandedBody renders cleanly all around!
+        wrap = QWidget()
+        wrap.setObjectName("PriceExpandedWrap")
+        wrap.setStyleSheet("QWidget#PriceExpandedWrap { background-color: #FFFFFF; }")
+        w_lay = QVBoxLayout(wrap)
+        w_lay.setContentsMargins(14, 4, 14, 12)
+        w_lay.setSpacing(0)
+
         panel = QFrame()
         panel.setObjectName("PriceExpandedBody")
+        panel.setStyleSheet(
+            f"""
+            QFrame#PriceExpandedBody {{
+                background-color: {self._pal['card_bg']};
+                border: 1.2px solid {self._pal['card_border']};
+                border-radius: 9px;
+            }}
+            """
+        )
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(16, 10, 16, 12)
+        lay.setContentsMargins(14, 10, 14, 11)
         lay.setSpacing(8)
 
-        # Compact type caption only (no duplicate printer list!)
+        # Compact brand + construction caption (NO duplicate printer list!)
         brand = str(self.item.get("brand") or "")
         ctype = str(self.item.get("construct_type") or "")
         if brand or ctype:
             info_lbl = QLabel(f"<b>{brand}</b>  •  {ctype}")
-            info_lbl.setStyleSheet("font-size: 8.8pt; color: #3D6B52; background: transparent; border: none;")
+            info_lbl.setStyleSheet(
+                f"QLabel {{ font-size: 9pt; color: {self._pal['banner_text']}; background: transparent; border: none; }}"
+            )
             lay.addWidget(info_lbl)
 
-        # Rounded Price Pills for ONLY active services!
+        # Rounded Price Badges for ONLY active services!
         pills_host = QWidget()
-        pills_host.setStyleSheet("background: transparent;")
+        pills_host.setObjectName("RepairPillsHost")
+        pills_host.setStyleSheet("QWidget#RepairPillsHost { background: transparent; }")
         pills_flow = FlowLayout(pills_host, margin=0, h_spacing=8, v_spacing=6)
 
         is_ink = self.item.get("category") == "inkjet"
         if is_ink:
-            pills_flow.addWidget(self._make_pill("Заправка (совместимые)", int(self.item.get("refill_price") or 0), primary=True))
+            pills_flow.addWidget(
+                self._make_pill("Заправка (совместимые)", int(self.item.get("refill_price") or 0), primary=True)
+            )
             orig_p = int(self.item.get("refill_orig_price") or 0)
             if orig_p > 0:
                 pills_flow.addWidget(self._make_pill("Заправка (оригинал)", orig_p))
@@ -469,58 +523,66 @@ class PriceAccordionRow(QFrame):
             if note:
                 n_lbl = QLabel(f"<i>{note}</i>")
                 n_lbl.setWordWrap(True)
-                n_lbl.setStyleSheet("font-size: 8.8pt; color: #566573; background: transparent; border: none;")
+                n_lbl.setStyleSheet(
+                    "QLabel { font-size: 8.8pt; color: #566573; background: transparent; border: none; }"
+                )
                 bot.addWidget(n_lbl, 1)
             else:
                 bot.addStretch()
 
             if self._edit_mode:
                 btn_ed = QPushButton("Изменить")
+                btn_ed.setFixedHeight(26)
                 btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_ed.clicked.connect(lambda: self.edit_requested.emit(dict(self.item)))
                 btn_del = QPushButton("Удалить")
+                btn_del.setFixedHeight(26)
                 btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_del.setStyleSheet(
-                    "QPushButton { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; }"
-                    "QPushButton:hover { background: #FADBD8; }"
+                    "QPushButton { background-color: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; border-radius: 5px; padding: 0px 10px; }"
+                    "QPushButton:hover { background-color: #FADBD8; }"
                 )
                 btn_del.clicked.connect(lambda: self.delete_requested.emit(dict(self.item)))
                 bot.addWidget(btn_ed)
                 bot.addWidget(btn_del)
             lay.addLayout(bot)
 
-        self._detail_panel = panel
-        self._main_lay.addWidget(panel)
+        w_lay.addWidget(panel)
+        self._detail_wrap = wrap
+        self._main_lay.addWidget(wrap)
 
-    @staticmethod
-    def _make_pill(label: str, price: int, primary: bool = False) -> QLabel:
+    def _make_pill(self, label: str, price: int, primary: bool = False) -> QLabel:
         lbl = QLabel(f"{label} — <b>{_fmt_price(price)}</b>")
         lbl.setFixedHeight(28)
         if primary:
             lbl.setStyleSheet(
-                "QLabel { background-color: #1E6F43; color: #FFFFFF; border: 1px solid #145A32; "
-                "border-radius: 8px; padding: 0px 12px; font-size: 9.2pt; }"
+                f"QLabel {{ background-color: {self._pal['accent']}; color: #FFFFFF; "
+                f"border: 1px solid {self._pal['accent']}; border-radius: 8px; padding: 0px 12px; font-size: 9.2pt; }}"
             )
         else:
             lbl.setStyleSheet(
-                "QLabel { background-color: #FFFFFF; color: #1C2833; border: 1px solid #B2D8C0; "
-                "border-radius: 8px; padding: 0px 12px; font-size: 9.2pt; }"
+                f"QLabel {{ background-color: #FFFFFF; color: #1C2833; "
+                f"border: 1px solid {self._pal['badge_border']}; border-radius: 8px; padding: 0px 12px; font-size: 9.2pt; }}"
             )
         return lbl
 
-    @staticmethod
-    def _make_info_pill(text: str) -> QLabel:
+    def _make_info_pill(self, text: str) -> QLabel:
         lbl = QLabel(text)
         lbl.setFixedHeight(28)
         lbl.setStyleSheet(
-            "QLabel { background-color: #F4F7F5; color: #566573; border: 1px solid #CFDCD4; "
-            "border-radius: 8px; padding: 0px 12px; font-size: 9pt; }"
+            f"QLabel {{ background-color: #FFFFFF; color: #566573; "
+            f"border: 1px solid {self._pal['badge_border']}; border-radius: 8px; padding: 0px 12px; font-size: 9pt; }}"
         )
         return lbl
 
 
 class PriceTab(QWidget):
-    """Variant 1 airy accordion Price List tab with password-protected editing and branded A4 Print/PDF."""
+    """
+    Variant 1 airy accordion Price List tab:
+    - Per-brand calm pastel palettes (plus 10 reserve palettes for any new brand/category)
+    - Scoped stylesheets so active brand pills and rounded repair cards ALWAYS render crisply
+    - Password-protected editing (1234) and branded A4 Print / PDF
+    """
 
     price_changed = Signal()
 
@@ -558,7 +620,6 @@ class PriceTab(QWidget):
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
-        # Segmented category switch
         cat_frame = QFrame()
         cat_frame.setObjectName("CatSegFrame")
         cf_lay = QHBoxLayout(cat_frame)
@@ -580,7 +641,9 @@ class PriceTab(QWidget):
         self._cat_btns["laser_mono"].setChecked(True)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Поиск по модели картриджа или принтера (например, 85A, M1132, TK-1200)...")
+        self.search_edit.setPlaceholderText(
+            "Поиск по модели картриджа или принтера (например, 85A, M1132, TK-1200)..."
+        )
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setFixedHeight(32)
         self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
@@ -609,17 +672,18 @@ class PriceTab(QWidget):
         row1.addWidget(self.btn_print)
         tb_lay.addLayout(row1)
 
-        # Second row: Brand Pills
+        # Second row: Color-coded Brand Pills (strictly scoped host name so styles never override child buttons!)
         row2 = QHBoxLayout()
         row2.setSpacing(6)
         self.brand_pills_host = QWidget()
-        self.brand_pills_host.setStyleSheet("background: transparent;")
+        self.brand_pills_host.setObjectName("BrandPillsHost")
+        self.brand_pills_host.setStyleSheet("QWidget#BrandPillsHost { background: transparent; }")
         self.brand_flow = FlowLayout(self.brand_pills_host, margin=0, h_spacing=6, v_spacing=5)
         self.brand_group = QButtonGroup(self)
         self.brand_group.setExclusive(True)
 
         self.count_lbl = QLabel("")
-        self.count_lbl.setStyleSheet("color: #5D7366; font-size: 9pt; font-weight: 600;")
+        self.count_lbl.setStyleSheet("QLabel { color: #5D7366; font-size: 9pt; font-weight: 600; background: transparent; }")
 
         row2.addWidget(self.brand_pills_host, 1)
         row2.addWidget(self.count_lbl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -653,7 +717,7 @@ class PriceTab(QWidget):
         h_sp.setFixedWidth(22)
 
         for lbl in (h_cart, h_dev, self.h_meta, h_price):
-            lbl.setStyleSheet("font-weight: 700; color: #566573; font-size: 9.2pt; background: transparent;")
+            lbl.setStyleSheet("QLabel { font-weight: 700; color: #566573; font-size: 9.2pt; background: transparent; }")
 
         h_lay.addWidget(h_cart)
         h_lay.addWidget(h_dev, 1)
@@ -662,14 +726,18 @@ class PriceTab(QWidget):
         h_lay.addWidget(h_sp)
         lc_lay.addWidget(hdr)
 
-        # ---- Scrollable Accordion Body ----
+        # ---- Scrollable Accordion Body (STRICTLY scoped by #PriceListBody so child frames keep their fills!) ----
         self.scroll = QScrollArea()
+        self.scroll.setObjectName("PriceScrollArea")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setStyleSheet("QScrollArea { background: #FFFFFF; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }")
+        self.scroll.setStyleSheet(
+            "QScrollArea#PriceScrollArea { background-color: #FFFFFF; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }"
+        )
 
         self.list_body = QWidget()
-        self.list_body.setStyleSheet("background: #FFFFFF;")
+        self.list_body.setObjectName("PriceListBody")
+        self.list_body.setStyleSheet("QWidget#PriceListBody { background-color: #FFFFFF; }")
         self.list_layout = QVBoxLayout(self.list_body)
         self.list_layout.setContentsMargins(0, 0, 0, 12)
         self.list_layout.setSpacing(0)
@@ -680,89 +748,80 @@ class PriceTab(QWidget):
         root.addWidget(list_container, 1)
 
     def _apply_styles(self) -> None:
+        pal = get_brand_palette(self._active_brand)
         self.setStyleSheet(
-            """
-            PriceTab {
-                background-color: #EEF7F1;
-            }
-            QFrame#PriceTopCard {
+            f"""
+            PriceTab {{
+                background-color: {pal['card_bg']};
+            }}
+            QFrame#PriceTopCard {{
                 background-color: #FFFFFF;
-                border: 1px solid #C8E2D1;
+                border: 1px solid {pal['card_border']};
                 border-radius: 10px;
-            }
-            QFrame#CatSegFrame {
-                background-color: #EAF3ED;
-                border: 1px solid #D2E4D9;
+            }}
+            QFrame#CatSegFrame {{
+                background-color: {pal['pill_bg']};
+                border: 1px solid {pal['pill_border']};
                 border-radius: 12px;
-            }
-            QFrame#CatSegFrame QPushButton[catSeg="true"] {
+            }}
+            QFrame#CatSegFrame QPushButton[catSeg="true"] {{
                 background-color: transparent;
                 border: none;
                 border-radius: 10px;
                 padding: 0px 14px;
                 font-weight: 600;
-                color: #3D5647;
-            }
-            QFrame#CatSegFrame QPushButton[catSeg="true"]:hover:!checked {
-                background-color: #DCECE2;
-            }
-            QFrame#CatSegFrame QPushButton[catSeg="true"]:checked {
-                background-color: #145A32;
+                color: {pal['pill_text']};
+            }}
+            QFrame#CatSegFrame QPushButton[catSeg="true"]:hover:!checked {{
+                background-color: {pal['pill_hover']};
+            }}
+            QFrame#CatSegFrame QPushButton[catSeg="true"]:checked {{
+                background-color: {pal['accent']};
                 color: #FFFFFF;
-            }
-            QFrame#PriceTopCard QPushButton[brandPill="true"] {
-                background-color: #F4F8F5;
-                border: 1px solid #CCE0D3;
+            }}
+            QFrame#PriceListContainer {{
+                background-color: #FFFFFF;
+                border: 1px solid {pal['card_border']};
+                border-radius: 10px;
+            }}
+            QFrame#PriceListHeader {{
+                background-color: {pal['banner_bg']};
+                border-bottom: 1.5px solid {pal['card_border']};
+                border-top-left-radius: 9px;
+                border-top-right-radius: 9px;
+            }}
+            """
+        )
+
+    @staticmethod
+    def _style_brand_pill(btn: QPushButton, brand_name: str) -> None:
+        pal = get_brand_palette(brand_name)
+        btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {pal['pill_bg']};
+                border: 1px solid {pal['pill_border']};
                 border-radius: 10px;
                 padding: 0px 13px;
                 font-size: 9.2pt;
-                font-weight: 500;
-                color: #2C3E34;
-            }
-            QFrame#PriceTopCard QPushButton[brandPill="true"]:hover:!checked {
-                background-color: #E3F1E8;
-                border-color: #9CC9AC;
-            }
-            QFrame#PriceTopCard QPushButton[brandPill="true"]:checked {
-                background-color: #145A32;
-                border: 1px solid #145A32;
+                font-weight: 600;
+                color: {pal['pill_text']};
+            }}
+            QPushButton:hover:!checked {{
+                background-color: {pal['pill_hover']};
+                border-color: {pal['accent']};
+            }}
+            QPushButton:checked {{
+                background-color: {pal['accent']};
+                border: 1px solid {pal['accent']};
                 color: #FFFFFF;
                 font-weight: 700;
-            }
-            QFrame#PriceListContainer {
-                background-color: #FFFFFF;
-                border: 1px solid #C8E2D1;
-                border-radius: 10px;
-            }
-            QFrame#PriceListHeader {
-                background-color: #F7FBF8;
-                border-bottom: 1.5px solid #C8DFD1;
-                border-top-left-radius: 9px;
-                border-top-right-radius: 9px;
-            }
-            QFrame#PriceRowCard {
-                background-color: #FFFFFF;
-                border-bottom: 1px solid #DCE7E0;
-            }
-            QFrame#PriceRowHeader {
-                background: #FFFFFF;
-            }
-            QFrame#PriceRowHeader:hover {
-                background: #F6FBF8;
-            }
-            QFrame#PriceRowHeader[expanded="true"] {
-                background: #EFF8F2;
-            }
-            QFrame#PriceExpandedBody {
-                background: #E9F6EE;
-                border-top: 1px solid #D0E8D9;
-                margin: 0px 12px 10px 12px;
-                border-radius: 8px;
-            }
+            }}
             """
         )
 
     def refresh_all(self) -> None:
+        self._apply_styles()
         self._rebuild_brand_pills()
         self._rebuild_list()
 
@@ -772,11 +831,13 @@ class PriceTab(QWidget):
         self._active_category = category_code
         self._active_brand = ""
         self.h_meta.setText("Объём" if category_code == "inkjet" else "Ресурс")
+        self._apply_styles()
         self._rebuild_brand_pills()
         self._rebuild_list()
 
     def _select_brand(self, brand_name: str) -> None:
         self._active_brand = brand_name
+        self._apply_styles()
         self._rebuild_list()
 
     def _rebuild_brand_pills(self) -> None:
@@ -792,9 +853,9 @@ class PriceTab(QWidget):
 
         all_btn = QPushButton("Все")
         all_btn.setCheckable(True)
-        all_btn.setProperty("brandPill", True)
         all_btn.setFixedHeight(28)
         all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._style_brand_pill(all_btn, "")
         all_btn.setChecked(self._active_brand == "")
         all_btn.clicked.connect(lambda: self._select_brand(""))
         self.brand_group.addButton(all_btn)
@@ -803,16 +864,15 @@ class PriceTab(QWidget):
         for b in brands:
             btn = QPushButton(b)
             btn.setCheckable(True)
-            btn.setProperty("brandPill", True)
             btn.setFixedHeight(28)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._style_brand_pill(btn, b)
             btn.setChecked(self._active_brand == b)
             btn.clicked.connect(lambda _=False, br=b: self._select_brand(br))
             self.brand_group.addButton(btn)
             self.brand_flow.addWidget(btn)
 
     def _rebuild_list(self) -> None:
-        # Clear existing row widgets cleanly
         self._row_widgets.clear()
         while self.list_layout.count() > 1:
             it = self.list_layout.takeAt(0)
@@ -820,7 +880,6 @@ class PriceTab(QWidget):
                 it.widget().deleteLater()
 
         q = self.search_edit.text().strip()
-        # When user types a search query, search across all brands within current category (or all if empty)
         brand_filter = "" if q else self._active_brand
         items = self.cache_db.get_price_items(
             category=self._active_category,
@@ -831,7 +890,7 @@ class PriceTab(QWidget):
         if not items:
             empty = QLabel("По вашему запросу моделей не найдено.")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setStyleSheet("color: #7F8C8D; padding: 40px; font-size: 10.5pt;")
+            empty.setStyleSheet("QLabel { color: #7F8C8D; padding: 40px; font-size: 10.5pt; background: transparent; }")
             self.list_layout.insertWidget(0, empty)
             self.count_lbl.setText("Позиций: 0")
             return
@@ -844,10 +903,12 @@ class PriceTab(QWidget):
             br = str(rec.get("brand") or "Прочие")
             if show_brand_banners and br != cur_brand_banner:
                 cur_brand_banner = br
+                b_pal = get_brand_palette(br)
                 b_lbl = QLabel(f"  {br}")
                 b_lbl.setStyleSheet(
-                    "background: #F1F8F4; color: #145A32; font-weight: 700; font-size: 9.5pt; "
-                    "padding: 5px 12px; border-bottom: 1px solid #D5E6DC;"
+                    f"QLabel {{ background-color: {b_pal['banner_bg']}; color: {b_pal['banner_text']}; "
+                    f"font-weight: 700; font-size: 9.5pt; padding: 6px 12px; "
+                    f"border-left: 4px solid {b_pal['accent']}; border-bottom: 1px solid {b_pal['card_border']}; }}"
                 )
                 self.list_layout.insertWidget(insert_pos, b_lbl)
                 insert_pos += 1
@@ -887,7 +948,7 @@ class PriceTab(QWidget):
         self._edit_unlocked = True
         self.btn_lock.setText("🔓 Завершить правку")
         self.btn_lock.setStyleSheet(
-            "QPushButton { background: #FEF9E7; color: #7D6608; border: 1.5px solid #F4D03F; font-weight: 700; }"
+            "QPushButton { background-color: #FEF9E7; color: #7D6608; border: 1.5px solid #F4D03F; font-weight: 700; }"
         )
         self.btn_add_model.setVisible(True)
         for rw in self._row_widgets:
