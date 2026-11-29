@@ -26,6 +26,7 @@ class LanPresenceService(QObject):
         user_name: str,
         user_avatar: str,
         app_version: str = "",
+        chat_port: int = 0,
         parent: Optional[QObject] = None,
     ):
         super().__init__(parent)
@@ -33,6 +34,7 @@ class LanPresenceService(QObject):
         self._name = user_name
         self._avatar = user_avatar
         self._version = app_version
+        self._chat_port = int(chat_port or 0)
 
         self._lock = threading.Lock()
         self._peers: Dict[str, Dict[str, Any]] = {}
@@ -45,6 +47,11 @@ class LanPresenceService(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(HEARTBEAT_INTERVAL_MS)
         self._timer.timeout.connect(self._on_tick)
+
+    def set_chat_port(self, port: int) -> None:
+        self._chat_port = int(port or 0)
+        if self._running:
+            self._send_packet("hello")
 
     def update_identity(self, user_name: str, user_avatar: str) -> None:
         self._name = (user_name or "").strip() or "Сотрудник"
@@ -149,6 +156,7 @@ class LanPresenceService(QObject):
                 "name": self._name,
                 "avatar": self._avatar,
                 "ver": self._version,
+                "chat_port": self._chat_port,
             },
             ensure_ascii=False,
         ).encode("utf-8")
@@ -190,6 +198,7 @@ class LanPresenceService(QObject):
                         "name": str(data.get("name") or "Сотрудник")[:40],
                         "avatar": str(data.get("avatar") or "cap_master")[:40],
                         "ver": str(data.get("ver") or "")[:20],
+                        "chat_port": int(data.get("chat_port") or 0),
                         "ip": str(addr[0]) if addr else "",
                         "last_seen": time.monotonic(),
                     }
@@ -208,7 +217,7 @@ class LanPresenceService(QObject):
                 key=lambda x: (str(x.get("name") or "").lower(), str(x.get("uid") or "")),
             )
 
-        sig = json.dumps([(p["uid"], p["name"], p["avatar"], p["ip"]) for p in peers], ensure_ascii=False)
+        sig = json.dumps([(p["uid"], p["name"], p["avatar"], p["ip"], p.get("chat_port", 0)) for p in peers], ensure_ascii=False)
         if sig != self._last_emitted_sig:
             self._last_emitted_sig = sig
             self.peers_changed.emit(peers)

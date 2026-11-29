@@ -141,6 +141,32 @@ class CacheDB:
 
                 CREATE INDEX IF NOT EXISTS idx_audit_file_row ON record_audit(file_id, sheet_name, row_num);
                 CREATE INDEX IF NOT EXISTS idx_audit_key ON record_audit(file_id, sheet_name, record_key);
+
+                CREATE TABLE IF NOT EXISTS user_profiles (
+                    user_id TEXT PRIMARY KEY,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    user_avatar TEXT NOT NULL DEFAULT 'cap_master',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    msg_uid TEXT UNIQUE NOT NULL,
+                    peer_uid TEXT NOT NULL,
+                    peer_name TEXT NOT NULL DEFAULT '',
+                    peer_avatar TEXT NOT NULL DEFAULT 'cap_master',
+                    direction TEXT NOT NULL DEFAULT 'in',
+                    kind TEXT NOT NULL DEFAULT 'text',
+                    text TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    timestamp_str TEXT NOT NULL DEFAULT '',
+                    is_read INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_peer ON chat_messages(peer_uid, id);
+                CREATE INDEX IF NOT EXISTS idx_chat_unread ON chat_messages(peer_uid, is_read);
                 """
             )
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
@@ -411,7 +437,7 @@ class CacheDB:
                 """
                 SELECT * FROM records
                 WHERE file_id = ? AND sheet_name = ?
-                ORDER BY pending DESC, row_num DESC, id DESC
+                ORDER BY row_num DESC, id DESC
                 LIMIT 1
                 """,
                 (file_id, sheet_name),
@@ -599,7 +625,7 @@ class CacheDB:
             )
             params.extend([like, like, like, like, like, like])
 
-        order_sql = "ORDER BY pending ASC, row_num ASC, id ASC" if chronological else "ORDER BY row_num DESC, id DESC"
+        order_sql = "ORDER BY row_num ASC, id ASC" if chronological else "ORDER BY row_num DESC, id DESC"
         sql = f"SELECT * FROM records WHERE {where} {order_sql}"
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
@@ -611,7 +637,7 @@ class CacheDB:
                 """
                 SELECT * FROM records
                 WHERE sheet_name = ?
-                ORDER BY file_name ASC, pending ASC, row_num ASC, id ASC
+                ORDER BY file_name ASC, row_num ASC, id ASC
                 """,
                 (active_year,),
             ).fetchall()
@@ -1214,3 +1240,190 @@ class CacheDB:
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+
+    # ==================== USER PROFILES REGISTRY (UNIQUE NAME & AVATAR) ====================
+    def upsert_user_profile(
+        self,
+        user_id: str,
+        user_name: str,
+        user_avatar: str,
+        updated_at: str = "",
+    ) -> None:
+        uid = (user_id or "").strip()
+        if not uid:
+            return
+        ts = (updated_at or "").strip() or datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_profiles (user_id, user_name, user_avatar, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    user_avatar = excluded.user_avatar,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, (user_name or "").strip(), (user_avatar or "cap_master").strip(), ts),
+            )
+
+    def merge_remote_profiles(self, profiles: List[Dict[str, Any]]) -> int:
+        if not profiles:
+            return 0
+        rows_data = []
+        for p in profiles:
+            uid = str(p.get("user_id") or "").strip()
+            if not uid:
+                continue
+            rows_data.append(
+                (
+                    uid,
+                    str(p.get("user_name") or "").strip(),
+                    str(p.get("user_avatar") or "cap_master").strip() or "cap_master",
+                    str(p.get("updated_at") or "").strip(),
+                )
+            )
+        if not rows_data:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO user_profiles (user_id, user_name, user_avatar, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    user_avatar = excluded.user_avatar,
+                    updated_at = excluded.updated_at
+                """,
+                rows_data,
+            )
+        return len(rows_data)
+
+    def get_other_profiles(self, exclude_user_id: str = "") -> List[Dict[str, Any]]:
+        ex = (exclude_user_id or "").strip()
+        with self._connect() as conn:
+            if ex:
+                rows = conn.execute(
+                    "SELECT * FROM user_profiles WHERE user_id != ? ORDER BY user_name ASC",
+                    (ex,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM user_profiles ORDER BY user_name ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    # ==================== OFFICE LAN CHAT HISTORY ====================
+    def add_chat_message(
+        self,
+        peer_uid: str,
+        peer_name: str,
+        peer_avatar: str,
+        direction: str,
+        kind: str = "text",
+        text: str = "",
+        file_name: str = "",
+        file_path: str = "",
+        file_size: int = 0,
+        timestamp_str: str = "",
+        is_read: bool = False,
+        msg_uid: str = "",
+    ) -> Dict[str, Any]:
+        uid = (msg_uid or "").strip() or uuid.uuid4().hex[:16]
+        ts = (timestamp_str or "").strip() or datetime.now().strftime("%d.%m.%Y %H:%M")
+        msg = {
+            "msg_uid": uid,
+            "peer_uid": str(peer_uid or "").strip(),
+            "peer_name": str(peer_name or "Сотрудник").strip(),
+            "peer_avatar": str(peer_avatar or "cap_master").strip() or "cap_master",
+            "direction": "out" if direction == "out" else "in",
+            "kind": str(kind or "text").strip(),
+            "text": str(text or ""),
+            "file_name": str(file_name or ""),
+            "file_path": str(file_path or ""),
+            "file_size": int(file_size or 0),
+            "timestamp_str": ts,
+            "is_read": 1 if is_read else 0,
+        }
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_messages (
+                    msg_uid, peer_uid, peer_name, peer_avatar, direction, kind,
+                    text, file_name, file_path, file_size, timestamp_str, is_read
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg["msg_uid"],
+                    msg["peer_uid"],
+                    msg["peer_name"],
+                    msg["peer_avatar"],
+                    msg["direction"],
+                    msg["kind"],
+                    msg["text"],
+                    msg["file_name"],
+                    msg["file_path"],
+                    msg["file_size"],
+                    msg["timestamp_str"],
+                    msg["is_read"],
+                ),
+            )
+        return msg
+
+    def get_chat_history(self, peer_uid: str, limit: int = 250) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM chat_messages
+                    WHERE peer_uid = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                ) sub
+                ORDER BY id ASC
+                """,
+                (str(peer_uid or "").strip(), int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_chat_read(self, peer_uid: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE chat_messages SET is_read = 1 WHERE peer_uid = ? AND direction = 'in' AND is_read = 0",
+                (str(peer_uid or "").strip(),),
+            )
+
+    def get_unread_counts(self) -> Dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT peer_uid, COUNT(*) AS cnt
+                FROM chat_messages
+                WHERE direction = 'in' AND is_read = 0
+                GROUP BY peer_uid
+                """
+            ).fetchall()
+        return {str(r["peer_uid"]): int(r["cnt"]) for r in rows if int(r["cnt"]) > 0}
+
+    def get_unread_peers_info(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT peer_uid, peer_name, peer_avatar, COUNT(*) AS unread
+                FROM chat_messages
+                WHERE direction = 'in' AND is_read = 0
+                GROUP BY peer_uid
+                ORDER BY MAX(id) DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "uid": str(r["peer_uid"]),
+                "name": str(r["peer_name"] or "Сотрудник"),
+                "avatar": str(r["peer_avatar"] or "cap_master"),
+                "unread": int(r["unread"]),
+            }
+            for r in rows
+        ]
+
+    def clear_chat_history(self, peer_uid: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chat_messages WHERE peer_uid = ?", (str(peer_uid or "").strip(),))

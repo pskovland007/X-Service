@@ -2,7 +2,7 @@ import math
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
 # 30 diverse avatars in Variant 2 (Schematic Minimalism):
 # crisp dark-slate outlines + harmonious pastel backgrounds + instantly recognizable silhouettes
@@ -46,7 +46,7 @@ AVATAR_CATALOG: List[Dict[str, str]] = [
 AVATAR_BY_ID: Dict[str, Dict[str, str]] = {a["id"]: a for a in AVATAR_CATALOG}
 AVATAR_CATEGORIES: List[str] = ["Все", "Люди", "Животные", "Техника", "Символы"]
 
-_PIXMAP_CACHE: Dict[Tuple[str, int, bool, bool], QPixmap] = {}
+_PIXMAP_CACHE: Dict[Tuple[str, int, bool, bool, int, bool], QPixmap] = {}
 _OUTLINE = QColor("#22303C")
 
 
@@ -543,10 +543,13 @@ def render_avatar_pixmap(
     size: int = 32,
     online_dot: bool = False,
     highlight_ring: bool = False,
+    unread_count: int = 0,
+    dimmed: bool = False,
 ) -> QPixmap:
     """Renders a crisp, 2x supersampled circular minimalist avatar QPixmap."""
     aid = avatar_id if avatar_id in AVATAR_BY_ID else "cap_master"
-    key = (aid, int(size), bool(online_dot), bool(highlight_ring))
+    uc = max(0, int(unread_count or 0))
+    key = (aid, int(size), bool(online_dot), bool(highlight_ring), min(uc, 10), bool(dimmed))
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None:
         return cached
@@ -561,6 +564,9 @@ def render_avatar_pixmap(
 
     scale = S / 100.0
     p.scale(scale, scale)
+
+    if dimmed:
+        p.setOpacity(0.38)
 
     # Clip inner art to circular badge
     circle = QPainterPath()
@@ -579,11 +585,27 @@ def render_avatar_pixmap(
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawEllipse(QRectF(4, 4, 92, 92))
 
+    p.setOpacity(1.0)
+
     # Optional green online indicator dot at bottom-right
     if online_dot:
         p.setPen(QPen(QColor("#FFFFFF"), 3.2))
         p.setBrush(QColor("#2ECC71"))
         p.drawEllipse(QPointF(83, 83), 11.5, 11.5)
+
+    # Optional red unread message counter badge at top-right
+    if uc > 0:
+        badge_txt = "9+" if uc > 9 else str(uc)
+        badge_rect = QRectF(58, 1, 41, 34) if uc > 9 else QRectF(64, 1, 34, 34)
+        p.setPen(QPen(QColor("#FFFFFF"), 3.0))
+        p.setBrush(QColor("#E74C3C"))
+        p.drawRoundedRect(badge_rect, 16, 16)
+        f = QFont("Segoe UI")
+        f.setPixelSize(20 if uc > 9 else 22)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
 
     p.end()
 
@@ -597,5 +619,16 @@ def render_avatar_icon(
     size: int = 32,
     online_dot: bool = False,
     highlight_ring: bool = False,
+    unread_count: int = 0,
+    dimmed: bool = False,
 ) -> QIcon:
-    return QIcon(render_avatar_pixmap(avatar_id, size=size, online_dot=online_dot, highlight_ring=highlight_ring))
+    return QIcon(
+        render_avatar_pixmap(
+            avatar_id,
+            size=size,
+            online_dot=online_dot,
+            highlight_ring=highlight_ring,
+            unread_count=unread_count,
+            dimmed=dimmed,
+        )
+    )

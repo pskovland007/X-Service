@@ -1,5 +1,5 @@
 import getpass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
@@ -23,22 +23,46 @@ from app.config import AppConfig
 
 class ProfileDialog(QDialog):
     """
-    Clean first-run & profile editor dialog:
-    lets each workstation pick their display name and one of 30 schematic minimalist avatars.
+    First-run & profile editor dialog:
+    - Lets each workstation pick a unique display name and one of 30 schematic minimalist avatars.
+    - Blocks choosing an avatar or name already taken by another colleague (from LAN or Google _Профили).
     """
 
     def __init__(
         self,
         config: AppConfig,
         first_run: bool = False,
+        taken_profiles: Optional[List[Dict[str, Any]]] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self.config = config
         self.first_run = first_run
         prof = config.get_user_profile()
+        my_uid = prof["user_id"]
 
-        self._selected_avatar: str = prof["user_avatar"] if prof["user_avatar"] in AVATAR_BY_ID else AVATAR_CATALOG[0]["id"]
+        # Build uniqueness maps from other colleagues' profiles
+        self._taken_avatars: Dict[str, str] = {}  # avatar_id -> owner_name
+        self._taken_names: Dict[str, str] = {}    # lower_name -> owner_name
+        for tp in (taken_profiles or []):
+            t_uid = str(tp.get("user_id") or tp.get("uid") or "").strip()
+            if t_uid and t_uid == my_uid:
+                continue
+            t_name = str(tp.get("user_name") or tp.get("name") or "").strip()
+            t_av = str(tp.get("user_avatar") or tp.get("avatar") or "").strip()
+            if t_name:
+                self._taken_names[t_name.lower()] = t_name
+            if t_av and t_av in AVATAR_BY_ID:
+                self._taken_avatars[t_av] = t_name or "Коллега"
+
+        cur_av = prof["user_avatar"] if prof["user_avatar"] in AVATAR_BY_ID else AVATAR_CATALOG[0]["id"]
+        if cur_av in self._taken_avatars:
+            # Automatically pre-select the first free avatar
+            for item in AVATAR_CATALOG:
+                if item["id"] not in self._taken_avatars:
+                    cur_av = item["id"]
+                    break
+        self._selected_avatar: str = cur_av
         self._active_category: str = "Все"
         self._avatar_buttons: Dict[str, QToolButton] = {}
 
@@ -67,9 +91,9 @@ class ProfileDialog(QDialog):
         name_col = QVBoxLayout()
         name_col.setSpacing(5)
         hint = QLabel(
-            "Выберите ваше имя и иконку — коллеги в локальной сети увидят вас в шапке программы и в истории изменений:"
+            "Выберите уникальное имя и свободную иконку — коллеги в локальной сети увидят вас в шапке и истории изменений:"
             if first_run
-            else "Имя и иконка отображаются у коллег в локальной сети и в журнале изменений «Инфо»:"
+            else "Имя и иконка должны быть уникальными — уже занятые коллегами иконки приглушены:"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #2C3E50; font-size: 9.2pt; background: transparent;")
@@ -84,7 +108,8 @@ class ProfileDialog(QDialog):
         self.name_edit.setPlaceholderText("Например: Костя, Андрей, Офис...")
         init_name = str(config.get("user_name") or "").strip()
         if not init_name:
-            init_name = str(config.get("current_master") or "").strip() or getpass.getuser()
+            cand = str(config.get("current_master") or "").strip() or getpass.getuser()
+            init_name = "" if cand.lower() in self._taken_names else cand
         self.name_edit.setText(init_name)
         name_row.addWidget(lbl_n)
         name_row.addWidget(self.name_edit, 1)
@@ -132,6 +157,10 @@ class ProfileDialog(QDialog):
             self.cat_group.addButton(btn)
             cat_row.addWidget(btn)
         cat_row.addStretch()
+        if self._taken_avatars:
+            taken_hint = QLabel(f"Занято коллегами: {len(self._taken_avatars)}")
+            taken_hint.setStyleSheet("color: #7F8C8D; font-size: 8.6pt; background: transparent;")
+            cat_row.addWidget(taken_hint)
         root.addLayout(cat_row)
 
         # ---- 6x5 Avatar Picker Grid ----
@@ -186,40 +215,62 @@ class ProfileDialog(QDialog):
         cols = 6
         for idx, av in enumerate(items):
             aid = av["id"]
+            owner = self._taken_avatars.get(aid)
+            is_taken = owner is not None
+
             btn = QToolButton()
-            btn.setCheckable(True)
-            btn.setChecked(aid == self._selected_avatar)
-            btn.setIcon(render_avatar_icon(aid, size=48))
+            btn.setCheckable(not is_taken)
+            btn.setEnabled(not is_taken)
+            btn.setChecked((not is_taken) and (aid == self._selected_avatar))
+            btn.setIcon(render_avatar_icon(aid, size=48, dimmed=is_taken))
             btn.setIconSize(QSize(48, 48))
             btn.setFixedSize(68, 64)
-            btn.setToolTip(f"{av['name']} ({av['category']})")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(
-                """
-                QToolButton {
-                    background: #FFFFFF;
-                    border: 2px solid transparent;
-                    border-radius: 10px;
-                    padding: 4px;
-                }
-                QToolButton:hover {
-                    background: #F2FAF5;
-                    border: 2px solid #A9DFBF;
-                }
-                QToolButton:checked {
-                    background: #E6F7EC;
-                    border: 2.5px solid #198744;
-                }
-                """
-            )
-            btn.clicked.connect(lambda _=False, a_id=aid: self._pick_avatar(a_id))
+
+            if is_taken:
+                btn.setToolTip(f"{av['name']} — ЗАНЯТО ({owner})")
+                btn.setStyleSheet(
+                    """
+                    QToolButton {
+                        background: #F4F6F7;
+                        border: 1.5px dashed #CCD1D1;
+                        border-radius: 10px;
+                        padding: 4px;
+                    }
+                    """
+                )
+            else:
+                btn.setToolTip(f"{av['name']} ({av['category']})")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setStyleSheet(
+                    """
+                    QToolButton {
+                        background: #FFFFFF;
+                        border: 2px solid transparent;
+                        border-radius: 10px;
+                        padding: 4px;
+                    }
+                    QToolButton:hover {
+                        background: #F2FAF5;
+                        border: 2px solid #A9DFBF;
+                    }
+                    QToolButton:checked {
+                        background: #E6F7EC;
+                        border: 2.5px solid #198744;
+                    }
+                    """
+                )
+                btn.clicked.connect(lambda _=False, a_id=aid: self._pick_avatar(a_id))
+
             self._avatar_buttons[aid] = btn
             self.grid_layout.addWidget(btn, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
 
     def _pick_avatar(self, avatar_id: str) -> None:
+        if avatar_id in self._taken_avatars:
+            return
         self._selected_avatar = avatar_id
         for aid, btn in self._avatar_buttons.items():
-            btn.setChecked(aid == avatar_id)
+            if btn.isEnabled():
+                btn.setChecked(aid == avatar_id)
         self._update_preview()
 
     def _update_preview(self) -> None:
@@ -234,6 +285,24 @@ class ProfileDialog(QDialog):
         if not name:
             QMessageBox.warning(self, "Имя пользователя", "Введите ваше имя (например, Костя).")
             self.name_edit.setFocus()
+            return
+        owner_of_name = self._taken_names.get(name.lower())
+        if owner_of_name is not None:
+            QMessageBox.warning(
+                self,
+                "Имя уже занято",
+                f"Имя «{owner_of_name}» уже используется другим сотрудником.\nПожалуйста, выберите другое имя.",
+            )
+            self.name_edit.setFocus()
+            self.name_edit.selectAll()
+            return
+        owner_of_av = self._taken_avatars.get(self._selected_avatar)
+        if owner_of_av is not None:
+            QMessageBox.warning(
+                self,
+                "Иконка уже занята",
+                f"Эта иконка уже выбрана сотрудником «{owner_of_av}».\nПожалуйста, выберите свободную иконку.",
+            )
             return
         self.config.set_user_profile(name, self._selected_avatar)
         self.accept()

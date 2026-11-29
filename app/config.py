@@ -43,6 +43,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "user_name": "",
     "user_avatar": "cap_master",
     "profile_configured": False,
+    "chat_sound_enabled": True,
     "last_backup_date": "",
     # Branded A4 Price List Print defaults (all editable in Print dialog!)
     "price_print_org": "ЭКСЕЛЕНТ-ПСКОВ",

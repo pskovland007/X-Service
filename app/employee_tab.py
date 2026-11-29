@@ -1552,7 +1552,7 @@ class EmployeeTab(QWidget):
     def _open_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = self._is_active_sheet_selected() and not bool(rec.get("is_archive"))
         audit_events = self.cache_db.get_audit_for_record(rec, limit=8)
-        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, parent=self)
+        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, cache_db=self.cache_db, parent=self)
         dlg.show_history_requested.connect(self.request_global_history.emit)
         dlg.record_edited.connect(lambda upd, orig=dict(rec): self._apply_record_edit(orig, upd))
         dlg.delete_requested.connect(lambda target: self._delete_records([target]))

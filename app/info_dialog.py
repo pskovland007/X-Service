@@ -23,12 +23,13 @@ from PySide6.QtWidgets import (
 )
 
 from app.avatars import render_avatar_pixmap
-from app.cache_db import is_individual_client
+from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
 from app.widgets import (
     FL_DISPLAY,
     WEAR_LABELS,
     FlowLayout,
+    LiveSearchBox,
     StarWearSelector,
     make_alert_icon,
     make_stars_icon,
@@ -48,11 +49,13 @@ class InfoDialog(QDialog):
         config: AppConfig,
         can_edit: bool = True,
         audit_events: Optional[List[Dict[str, Any]]] = None,
+        cache_db: Optional[CacheDB] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.record = dict(record)
         self.config = config
+        self.cache_db = cache_db
         self.can_edit = can_edit and not bool(record.get("is_archive"))
         self.audit_events: List[Dict[str, Any]] = list(audit_events or [])
 
@@ -274,8 +277,25 @@ class InfoDialog(QDialog):
         form.setContentsMargins(12, 10, 12, 10)
 
         org_val = str(self.record.get("org") or "")
-        self.ed_org = QLineEdit(FL_DISPLAY if is_individual_client(org_val) else org_val)
-        self.ed_cart = QLineEdit(str(self.record.get("cartridge") or ""))
+        self.ed_org = LiveSearchBox(
+            placeholder="Организация или Физ. лицо...",
+            pinned_items=[FL_DISPLAY],
+            select_all_on_focus=True,
+            open_on_empty_click=True,
+        )
+        self.ed_cart = LiveSearchBox(
+            placeholder="Модель картриджа...",
+            select_all_on_focus=True,
+        )
+        if self.cache_db is not None:
+            self.ed_org.set_items(self.cache_db.get_all_orgs(by_frequency=True), keep_text=False)
+            self.ed_cart.set_items(
+                [m for m, _ink in self.cache_db.get_all_models(by_frequency=True)],
+                keep_text=False,
+            )
+            self.ed_cart.itemSelected.connect(self._on_edit_cart_selected)
+        self.ed_org.setText(FL_DISPLAY if is_individual_client(org_val) else org_val)
+        self.ed_cart.setText(str(self.record.get("cartridge") or ""))
         self.ed_num = QLineEdit(str(self.record.get("number") or ""))
 
         type_row = QHBoxLayout()
@@ -481,6 +501,15 @@ class InfoDialog(QDialog):
         if ans == QMessageBox.StandardButton.Yes:
             self.delete_requested.emit(dict(self.record))
             self.accept()
+
+    def _on_edit_cart_selected(self, model_name: str) -> None:
+        if self.cache_db is None:
+            return
+        m_type = self.cache_db.get_model_type(model_name)
+        if m_type == 1:
+            self.ed_rb_inkjet.setChecked(True)
+        elif m_type == 0:
+            self.ed_rb_laser.setChecked(True)
 
     def _save_edits(self) -> None:
         org_raw = self.ed_org.text().strip()

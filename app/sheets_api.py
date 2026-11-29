@@ -1100,6 +1100,83 @@ class SheetsClient:
             return cnt
         return cache_db.count_price_items()
 
+    PROFILES_SHEET_NAME = "_Профили"
+    PROFILES_HEADERS = ["user_id", "user_name", "user_avatar", "updated_at"]
+
+    def ensure_profiles_sheet(self, sh):
+        try:
+            return _retry_on_quota(lambda: sh.worksheet(self.PROFILES_SHEET_NAME))
+        except gspread.WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.PROFILES_SHEET_NAME, rows=100, cols=len(self.PROFILES_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:D1",
+                    values=[self.PROFILES_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    def upsert_remote_profile(self, main_table: Dict[str, Any], profile: Dict[str, Any]) -> None:
+        if not main_table or not profile:
+            return
+        uid = str(profile.get("user_id") or "").strip()
+        if not uid:
+            return
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_profiles_sheet(sh)
+        values = _retry_on_quota(lambda: ws.get("A2:D", value_render_option="FORMATTED_VALUE")) or []
+        row_vals = [
+            uid,
+            str(profile.get("user_name") or "").strip(),
+            str(profile.get("user_avatar") or "cap_master").strip() or "cap_master",
+            str(profile.get("updated_at") or datetime.now().strftime("%d.%m.%Y %H:%M:%S")),
+        ]
+        target_row = 0
+        for idx, row in enumerate(values, start=2):
+            if row and str(row[0]).strip() == uid:
+                target_row = idx
+                break
+        if target_row >= 2:
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name=f"A{target_row}:D{target_row}",
+                    values=[row_vals],
+                    value_input_option="RAW",
+                )
+            )
+        else:
+            _retry_on_quota(
+                lambda: ws.append_rows([row_vals], value_input_option="RAW", insert_data_option="INSERT_ROWS")
+            )
+
+    def sync_profiles_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        if not main_table:
+            return 0
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.PROFILES_SHEET_NAME))
+        except gspread.WorksheetNotFound:
+            return 0
+        values = _retry_on_quota(lambda: ws.get("A2:D", value_render_option="FORMATTED_VALUE")) or []
+        parsed: List[Dict[str, Any]] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 4 - len(row))
+            uid = padded[0].strip()
+            if not uid:
+                continue
+            parsed.append(
+                {
+                    "user_id": uid,
+                    "user_name": padded[1].strip(),
+                    "user_avatar": padded[2].strip() or "cap_master",
+                    "updated_at": padded[3].strip(),
+                }
+            )
+        return cache_db.merge_remote_profiles(parsed)
+
     AUDIT_SHEET_NAME = "_История"
     AUDIT_HEADERS = [
         "event_uid",
@@ -1260,6 +1337,9 @@ class SheetsClient:
                             resolved_events.append(ev_copy)
                         main_tbl = self.config.get_main_table() or tbl
                         self.append_audit_events(main_tbl, resolved_events)
+                elif op_type == "upsert_profile":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.upsert_remote_profile(main_tbl, payload)
 
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1

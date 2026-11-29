@@ -282,12 +282,14 @@ class StyledTableDelegate(QStyledItemDelegate):
         self.wear_col = wear_col
         self.palette_cfg = palette_cfg
         self.prefs = prefs
+        self._first_visible_col: int = 0
         self._last_visible_col: int = wear_col
 
     def set_prefs(self, prefs: Dict[str, Any], total_cols: int = 7) -> None:
         self.prefs = prefs
         hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
         vis = [c for c in range(total_cols) if c not in hidden]
+        self._first_visible_col = vis[0] if vis else 0
         self._last_visible_col = vis[-1] if vis else (total_cols - 1)
 
     def _effective_day_gap(self, index) -> int:
@@ -368,10 +370,13 @@ class StyledTableDelegate(QStyledItemDelegate):
             painter.setPen(QPen(border_col, 1.2))
             painter.drawLine(content_rect.left(), content_rect.top(), content_rect.right(), content_rect.top())
 
-        # Crisp outer right border on the rightmost visible column (grounds the sheet cleanly on wide monitors!)
+        # Crisp outer left & right borders ONLY on content_rect (ZERO vertical lines in the gap between days!)
+        if col == self._first_visible_col:
+            painter.setPen(QPen(border_col, 1.2))
+            painter.drawLine(content_rect.left(), content_rect.top(), content_rect.left(), content_rect.bottom())
         if col == self._last_visible_col:
             painter.setPen(QPen(border_col, 1.2))
-            painter.drawLine(r.right(), r.top(), r.right(), r.bottom())
+            painter.drawLine(content_rect.right(), content_rect.top(), content_rect.right(), content_rect.bottom())
 
         # Crisp outer bottom border on the very last row
         model = index.model()

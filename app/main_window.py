@@ -1,4 +1,5 @@
 import os
+import sys
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (
 from app.backup import DailyBackupThread
 from app.avatars import render_avatar_icon
 from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
+from app.chat_dialog import ChatDialog
+from app.lan_chat import DEFAULT_CHAT_PORT, LanChatService
 from app.lan_presence import LanPresenceService
 from app.profile_dialog import ProfileDialog
 from app.config import AppConfig
@@ -283,6 +286,10 @@ class SyncWorker(QThread):
                     self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
                 except Exception:
                     pass
+                try:
+                    self.sheets.sync_profiles_sheet(main_tbl, self.cache_db)
+                except Exception:
+                    pass
 
                 if len(self.config.get_reserved_numbers()) < 5:
                     self.progress.emit("Бронирование локального запаса номеров...")
@@ -399,19 +406,36 @@ class MainWindow(QMainWindow):
 
         prof = self.config.get_user_profile()
         self._online_peers: List[Dict[str, Any]] = []
+        self._chat_windows: Dict[str, ChatDialog] = {}
+        self._pending_send_peer: Dict[str, str] = {}  # msg_uid -> peer_uid
+
+        self._lan_chat = LanChatService(
+            user_id=prof["user_id"],
+            user_name=prof["user_name"],
+            user_avatar=prof["user_avatar"],
+            parent=self,
+        )
+        chat_port = self._lan_chat.start()
+        self._lan_chat.message_received.connect(self._on_chat_message_received)
+        self._lan_chat.send_finished.connect(self._on_chat_send_finished)
+
         self._lan_presence = LanPresenceService(
             user_id=prof["user_id"],
             user_name=prof["user_name"],
             user_avatar=prof["user_avatar"],
             app_version=APP_VERSION,
+            chat_port=chat_port,
             parent=self,
         )
         self._lan_presence.peers_changed.connect(self._on_lan_peers_changed)
         self._refresh_online_avatars()
         self._lan_presence.start()
 
-        if not prof["configured"]:
-            QTimer.singleShot(250, self._prompt_first_run_profile)
+        if prof["configured"]:
+            self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
+        else:
+            # Brief delay so initial LAN beacons & Google profile sync can populate taken names/avatars
+            QTimer.singleShot(650, self._prompt_first_run_profile)
 
         if self.config.get_tables() and self.config.resolve_credentials_path().exists():
             QTimer.singleShot(450, lambda: self._start_sync())
@@ -920,24 +944,216 @@ class MainWindow(QMainWindow):
         for tab in self.employee_tabs.values():
             tab.update_reserve_badge()
 
+    def _collect_taken_profiles(self) -> List[Dict[str, Any]]:
+        prof = self.config.get_user_profile()
+        my_uid = prof["user_id"]
+        by_uid: Dict[str, Dict[str, Any]] = {}
+        for row in self.cache_db.get_other_profiles(exclude_user_id=my_uid):
+            uid = str(row.get("user_id") or "").strip()
+            if uid and uid != my_uid:
+                by_uid[uid] = {
+                    "user_id": uid,
+                    "user_name": str(row.get("user_name") or "").strip(),
+                    "user_avatar": str(row.get("user_avatar") or "cap_master").strip(),
+                }
+        for peer in self._online_peers:
+            uid = str(peer.get("uid") or "").strip()
+            if uid and uid != my_uid:
+                by_uid[uid] = {
+                    "user_id": uid,
+                    "user_name": str(peer.get("name") or "").strip(),
+                    "user_avatar": str(peer.get("avatar") or "cap_master").strip(),
+                }
+        return list(by_uid.values())
+
+    def _after_profile_saved(self) -> None:
+        prof = self.config.get_user_profile()
+        self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
+        self._lan_chat.update_identity(prof["user_name"], prof["user_avatar"])
+        self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.enqueue_op(
+                op_type="upsert_profile",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="_Профили",
+                local_record_id=0,
+                payload={
+                    "user_id": prof["user_id"],
+                    "user_name": prof["user_name"],
+                    "user_avatar": prof["user_avatar"],
+                },
+            )
+            self._start_sync(only_flush_queue=True, silent=True)
+        self._refresh_online_avatars()
+
     def _prompt_first_run_profile(self) -> None:
         if self.config.get("profile_configured", False):
             return
-        dlg = ProfileDialog(self.config, first_run=True, parent=self)
+        dlg = ProfileDialog(
+            self.config,
+            first_run=True,
+            taken_profiles=self._collect_taken_profiles(),
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            prof = self.config.get_user_profile()
-            self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
-            self._refresh_online_avatars()
+            self._after_profile_saved()
 
     def _open_profile_dialog(self) -> None:
-        dlg = ProfileDialog(self.config, first_run=False, parent=self)
+        dlg = ProfileDialog(
+            self.config,
+            first_run=False,
+            taken_profiles=self._collect_taken_profiles(),
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            prof = self.config.get_user_profile()
-            self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
-            self._refresh_online_avatars()
+            self._after_profile_saved()
 
     def _on_lan_peers_changed(self, peers: List[Dict[str, Any]]) -> None:
         self._online_peers = list(peers)
+        peers_by_uid = {}
+        for peer in self._online_peers:
+            uid = str(peer.get("uid") or "").strip()
+            if uid:
+                peers_by_uid[uid] = peer
+                self.cache_db.upsert_user_profile(
+                    uid,
+                    str(peer.get("name") or "Сотрудник"),
+                    str(peer.get("avatar") or "cap_master"),
+                )
+        for uid, win in list(self._chat_windows.items()):
+            if uid in peers_by_uid:
+                win.update_peer_info(peers_by_uid[uid], online=True)
+            else:
+                win.update_peer_info({"uid": uid}, online=False)
+        self._refresh_online_avatars()
+
+    def _play_chat_sound(self) -> None:
+        if not bool(self.config.get("chat_sound_enabled", True)):
+            return
+        if sys.platform.startswith("win"):
+            try:
+                import winsound
+
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                return
+            except Exception:
+                pass
+        QApplication.beep()
+
+    def _open_chat_with_peer(self, peer: Dict[str, Any], online: bool = True) -> None:
+        uid = str(peer.get("uid") or "").strip()
+        if not uid:
+            return
+        win = self._chat_windows.get(uid)
+        if win is None:
+            p_copy = dict(peer)
+            p_copy["online"] = online
+            win = ChatDialog(p_copy, self.config, self.cache_db, parent=self)
+            win.send_payload_requested.connect(self._on_chat_send_requested)
+            win.marked_read.connect(lambda _u: self._refresh_online_avatars())
+            win.sound_toggled.connect(self._sync_chat_sound_buttons)
+            self._chat_windows[uid] = win
+        else:
+            win.update_peer_info(peer, online=online)
+
+        self.cache_db.mark_chat_read(uid)
+        self._refresh_online_avatars()
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _sync_chat_sound_buttons(self, _enabled: bool) -> None:
+        for win in self._chat_windows.values():
+            win.sync_sound_state()
+
+    def _on_chat_send_requested(self, payload: Dict[str, Any]) -> None:
+        peer_uid = str(payload.get("peer_uid") or "").strip()
+        msg_uid = str(payload.get("msg_uid") or "").strip()
+        if not peer_uid or not msg_uid:
+            return
+
+        # Resolve freshest IP / chat_port from live peers
+        target_ip = str(payload.get("peer_ip") or "")
+        target_port = int(payload.get("peer_chat_port") or 0)
+        for p in self._online_peers:
+            if str(p.get("uid") or "") == peer_uid:
+                target_ip = str(p.get("ip") or target_ip)
+                target_port = int(p.get("chat_port") or target_port)
+                break
+        if target_port <= 0:
+            target_port = DEFAULT_CHAT_PORT
+
+        saved_msg = self.cache_db.add_chat_message(
+            peer_uid=peer_uid,
+            peer_name=str(payload.get("peer_name") or "Сотрудник"),
+            peer_avatar=str(payload.get("peer_avatar") or "cap_master"),
+            direction="out",
+            kind=str(payload.get("kind") or "text"),
+            text=str(payload.get("text") or ""),
+            file_name=str(payload.get("file_name") or ""),
+            file_path=str(payload.get("file_path") or ""),
+            file_size=int(payload.get("file_size") or 0),
+            timestamp_str=str(payload.get("timestamp_str") or ""),
+            is_read=True,
+            msg_uid=msg_uid,
+        )
+        win = self._chat_windows.get(peer_uid)
+        if win is not None:
+            win.append_message(saved_msg)
+
+        self._pending_send_peer[msg_uid] = peer_uid
+        self._lan_chat.send_message_async(
+            target_ip=target_ip,
+            target_port=target_port,
+            msg_uid=msg_uid,
+            kind=saved_msg["kind"],
+            text=saved_msg["text"],
+            file_path=saved_msg["file_path"],
+            timestamp_str=saved_msg["timestamp_str"],
+        )
+
+    def _on_chat_send_finished(self, msg_uid: str, ok: bool, err: str) -> None:
+        peer_uid = self._pending_send_peer.pop(msg_uid, "")
+        if not ok and peer_uid:
+            win = self._chat_windows.get(peer_uid)
+            if win is not None:
+                win.show_send_error(err or "Не удалось доставить сообщение")
+            self.statusBar().showMessage(f"Чат: {err}", 5000)
+
+    def _on_chat_message_received(self, msg: Dict[str, Any]) -> None:
+        peer_uid = str(msg.get("peer_uid") or "").strip()
+        if not peer_uid:
+            return
+        peer_name = str(msg.get("peer_name") or "Сотрудник")
+        peer_avatar = str(msg.get("peer_avatar") or "cap_master")
+
+        win = self._chat_windows.get(peer_uid)
+        is_actively_viewing = bool(win is not None and win.isVisible() and win.isActiveWindow())
+
+        saved_msg = self.cache_db.add_chat_message(
+            peer_uid=peer_uid,
+            peer_name=peer_name,
+            peer_avatar=peer_avatar,
+            direction="in",
+            kind=str(msg.get("kind") or "text"),
+            text=str(msg.get("text") or ""),
+            file_name=str(msg.get("file_name") or ""),
+            file_path=str(msg.get("file_path") or ""),
+            file_size=int(msg.get("file_size") or 0),
+            timestamp_str=str(msg.get("timestamp_str") or ""),
+            is_read=is_actively_viewing,
+            msg_uid=str(msg.get("msg_uid") or ""),
+        )
+        if win is not None:
+            win.append_message(saved_msg)
+
+        if not is_actively_viewing:
+            self._play_chat_sound()
+            preview = saved_msg["text"][:45] if saved_msg["text"] else f"файл: {saved_msg['file_name']}"
+            self.statusBar().showMessage(f"Новое сообщение от {peer_name}: {preview}", 7000)
+
         self._refresh_online_avatars()
 
     def _refresh_online_avatars(self) -> None:
@@ -947,6 +1163,7 @@ class MainWindow(QMainWindow):
                 it.widget().deleteLater()
 
         prof = self.config.get_user_profile()
+        unread_map = self.cache_db.get_unread_counts()
 
         # Self avatar (clickable to change name/icon anytime)
         self_btn = QToolButton()
@@ -962,28 +1179,67 @@ class MainWindow(QMainWindow):
         self_btn.clicked.connect(self._open_profile_dialog)
         self.online_avatars_lay.addWidget(self_btn)
 
-        # Online LAN colleagues
+        shown_uids = set()
+
+        # Online LAN colleagues (click opens office mini-chat!)
         for peer in self._online_peers:
+            uid = str(peer.get("uid") or "")
+            shown_uids.add(uid)
             p_name = str(peer.get("name") or "Сотрудник")
             p_av = str(peer.get("avatar") or "cap_master")
             p_ip = str(peer.get("ip") or "")
+            u_cnt = unread_map.get(uid, 0)
+
             p_btn = QToolButton()
-            p_btn.setIcon(render_avatar_icon(p_av, size=28, online_dot=True, highlight_ring=False))
+            p_btn.setIcon(
+                render_avatar_icon(
+                    p_av,
+                    size=28,
+                    online_dot=True,
+                    highlight_ring=False,
+                    unread_count=u_cnt,
+                )
+            )
             p_btn.setIconSize(QSize(28, 28))
             p_btn.setFixedSize(32, 32)
             p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             ip_note = f" ({p_ip})" if p_ip else ""
-            p_btn.setToolTip(f"{p_name} — в сети{ip_note}")
+            unread_note = f"\nНепрочитанных сообщений: {u_cnt}" if u_cnt > 0 else ""
+            p_btn.setToolTip(f"{p_name} — в сети{ip_note}{unread_note}\nНажмите, чтобы открыть чат / отправить файл")
             p_btn.setStyleSheet(
                 "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
                 "QToolButton:hover { background: #EBF5FB; }"
             )
-            p_btn.clicked.connect(
-                lambda _=False, n=p_name, ip=p_ip: self.statusBar().showMessage(
-                    f"В сети: {n}{(' (' + ip + ')') if ip else ''} — офисный мини-чат появится в следующем обновлении",
-                    4500,
+            p_btn.clicked.connect(lambda _=False, pr=dict(peer): self._open_chat_with_peer(pr, online=True))
+            self.online_avatars_lay.addWidget(p_btn)
+
+        # Offline colleagues who still have unread messages (so messages are never missed!)
+        for u_peer in self.cache_db.get_unread_peers_info():
+            uid = u_peer["uid"]
+            if uid in shown_uids:
+                continue
+            p_btn = QToolButton()
+            p_btn.setIcon(
+                render_avatar_icon(
+                    u_peer["avatar"],
+                    size=28,
+                    online_dot=False,
+                    highlight_ring=False,
+                    unread_count=u_peer["unread"],
+                    dimmed=True,
                 )
             )
+            p_btn.setIconSize(QSize(28, 28))
+            p_btn.setFixedSize(32, 32)
+            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            p_btn.setToolTip(
+                f"{u_peer['name']} — не в сети\nНепрочитанных сообщений: {u_peer['unread']}\nНажмите, чтобы прочитать"
+            )
+            p_btn.setStyleSheet(
+                "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
+                "QToolButton:hover { background: #F4F6F7; }"
+            )
+            p_btn.clicked.connect(lambda _=False, pr=dict(u_peer): self._open_chat_with_peer(pr, online=False))
             self.online_avatars_lay.addWidget(p_btn)
 
     def _open_settings(self) -> None:
@@ -1155,7 +1411,7 @@ class MainWindow(QMainWindow):
     def _open_search_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = not bool(rec.get("is_archive"))
         audit_events = self.cache_db.get_audit_for_record(rec, limit=8)
-        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, parent=self)
+        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, cache_db=self.cache_db, parent=self)
         dlg.show_history_requested.connect(self._jump_to_global_history)
         dlg.record_edited.connect(self._on_search_record_edited)
         dlg.delete_requested.connect(self._on_search_record_deleted)
@@ -1290,6 +1546,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if getattr(self, "_lan_presence", None) is not None:
             self._lan_presence.stop()
+        if getattr(self, "_lan_chat", None) is not None:
+            self._lan_chat.stop()
+        for cw in list(getattr(self, "_chat_windows", {}).values()):
+            try:
+                cw.close()
+            except Exception:
+                pass
         # Flush any pending column-width debounces across all tables & Price tab
         search_flush = getattr(self.search_table.horizontalHeader(), "_flush_column_widths", None)
         if callable(search_flush):
