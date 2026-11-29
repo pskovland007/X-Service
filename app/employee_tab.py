@@ -1499,11 +1499,19 @@ class EmployeeTab(QWidget):
 
     def _apply_inline_number(self, original: Dict[str, Any], new_num: str) -> None:
         clean = (new_num or "").strip()
-        if clean == str(original.get("number") or "").strip():
+        # Re-fetch freshest local row in case 40s background sync rotated SQLite IDs while popup was open
+        fresh = self.cache_db.resolve_record(
+            record_id=int(original.get("id") or 0),
+            file_id=str(original.get("file_id") or self.table_cfg["spreadsheet_id"]),
+            sheet_name=str(original.get("sheet_name") or self.sheet_combo.currentText() or self.active_year),
+            row_num=int(original.get("row_num") or 0),
+        )
+        base = fresh or dict(original)
+        if clean == str(base.get("number") or "").strip():
             return
-        updated = dict(original)
+        updated = dict(base)
         updated["number"] = clean
-        self._apply_record_edit(original, updated)
+        self._apply_record_edit(base, updated)
 
     def _on_row_double_click(self, index: QModelIndex) -> None:
         rec = self.table_model.row_at(index.row())
@@ -1550,28 +1558,52 @@ class EmployeeTab(QWidget):
             )
 
     def _open_info_for(self, rec: Dict[str, Any]) -> None:
-        can_edit = self._is_active_sheet_selected() and not bool(rec.get("is_archive"))
-        audit_events = self.cache_db.get_audit_for_record(rec, limit=8)
-        dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, cache_db=self.cache_db, parent=self)
+        fresh = self.cache_db.resolve_record(
+            record_id=int(rec.get("id") or 0),
+            file_id=str(rec.get("file_id") or self.table_cfg["spreadsheet_id"]),
+            sheet_name=str(rec.get("sheet_name") or self.sheet_combo.currentText() or self.active_year),
+            row_num=int(rec.get("row_num") or 0),
+        )
+        target_rec = fresh or dict(rec)
+        can_edit = self._is_active_sheet_selected() and not bool(target_rec.get("is_archive"))
+        audit_events = self.cache_db.get_audit_for_record(target_rec, limit=8)
+        dlg = InfoDialog(
+            target_rec,
+            self.config,
+            can_edit=can_edit,
+            audit_events=audit_events,
+            cache_db=self.cache_db,
+            parent=self,
+        )
         dlg.show_history_requested.connect(self.request_global_history.emit)
-        dlg.record_edited.connect(lambda upd, orig=dict(rec): self._apply_record_edit(orig, upd))
+        dlg.record_edited.connect(lambda upd, orig=dict(target_rec): self._apply_record_edit(orig, upd))
         dlg.delete_requested.connect(lambda target: self._delete_records([target]))
         dlg.exec()
 
     def _apply_record_edit(self, original: Dict[str, Any], updated: Dict[str, Any], push_undo: bool = True) -> None:
-        rec_id = int(updated.get("id") or 0)
-        if rec_id <= 0:
+        rec_id = int(updated.get("id") or original.get("id") or 0)
+        file_id = str(updated.get("file_id") or original.get("file_id") or self.table_cfg["spreadsheet_id"])
+        sheet_name = str(updated.get("sheet_name") or original.get("sheet_name") or self.active_year)
+        row_num = int(updated.get("row_num") or original.get("row_num") or 0)
+        if rec_id <= 0 and row_num < 2:
             return
+
+        updated["file_id"] = file_id
+        updated["sheet_name"] = sheet_name
+        updated["row_num"] = row_num
         was_pending = bool(original.get("pending"))
         updated["pending"] = True
-        self.cache_db.update_record_local(rec_id, updated)
+        actual_id = self.cache_db.update_record_local(rec_id, updated)
+        if actual_id > 0:
+            updated["id"] = actual_id
+            rec_id = actual_id
 
         if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, updated)):
             self.cache_db.enqueue_op(
                 op_type="edit_record",
-                file_id=self.table_cfg["spreadsheet_id"],
+                file_id=file_id,
                 file_name=self.table_cfg["name"],
-                sheet_name=str(updated.get("sheet_name") or self.active_year),
+                sheet_name=sheet_name,
                 local_record_id=rec_id,
                 payload=updated,
             )

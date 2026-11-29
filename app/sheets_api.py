@@ -124,6 +124,98 @@ def parse_materials_ru(mat_str: str, type_str: str, parts_str: str) -> Dict[str,
     return d
 
 
+def format_work_for_cloud(record: Dict[str, Any]) -> str:
+    """
+    Appends laser toner separated by a space right after 'Заправка' for Google Sheets
+    (e.g. 'Заправка, Чип' + toner 'SC' -> 'Заправка SC, Чип'), while keeping inkjet untouched.
+    """
+    work = str(record.get("work") or "").strip()
+    if not work:
+        return work
+    details: Dict[str, Any] = {}
+    raw_det = record.get("details_json")
+    if raw_det:
+        try:
+            details = json.loads(raw_det) if isinstance(raw_det, str) else dict(raw_det)
+        except Exception:
+            details = {}
+
+    if details.get("type") == "inkjet" or bool(record.get("is_inkjet")):
+        return work
+
+    toner = str(details.get("toner") or "").strip()
+    if not toner:
+        return work
+
+    # Avoid duplicating toner if it's already right after 'Заправка'
+    already_pat = re.compile(rf"(?i)\bзаправка\s+{re.escape(toner)}(?=\s*(?:,|$))")
+    if already_pat.search(work):
+        return work
+
+    # Replace standalone 'Заправка' (not followed by '(' like inkjet) with 'Заправка <toner>'
+    return re.sub(
+        r"(?i)\b(заправка)(?=\s*(?:,|$))",
+        lambda m: f"{m.group(1)} {toner}",
+        work,
+        count=1,
+    )
+
+
+def strip_toner_for_app_display(
+    work: str,
+    details_json: str,
+    is_inkjet: bool,
+    known_toners: List[str],
+) -> Tuple[str, str]:
+    """
+    Strips toner written after 'Заправка ' in Google Sheets so the in-app table stays clean
+    ('Заправка, Чип'), while preserving the toner inside details_json for the Info dialog.
+    """
+    clean_work = str(work or "").strip()
+    if not clean_work or is_inkjet:
+        return clean_work, details_json
+
+    details: Dict[str, Any] = {}
+    if details_json:
+        try:
+            parsed = json.loads(details_json)
+            if isinstance(parsed, dict):
+                details = parsed
+        except Exception:
+            details = {}
+
+    if details.get("type") == "inkjet":
+        return clean_work, details_json
+
+    candidates: List[str] = []
+    det_toner = str(details.get("toner") or "").strip()
+    if det_toner:
+        candidates.append(det_toner)
+    for t in known_toners or []:
+        ts = str(t or "").strip()
+        if ts and ts.lower() not in {c.lower() for c in candidates}:
+            candidates.append(ts)
+
+    # Sort longest first so multi-word toners match before shorter prefixes
+    candidates.sort(key=len, reverse=True)
+
+    extracted = ""
+    for cand in candidates:
+        pat = re.compile(rf"(?i)\b(заправка)\s+{re.escape(cand)}(?=\s*(?:,|$))")
+        if pat.search(clean_work):
+            clean_work = pat.sub(r"\1", clean_work, count=1)
+            extracted = cand
+            break
+
+    if extracted and not det_toner:
+        details.setdefault("type", "laser")
+        details["refill"] = True
+        details["toner"] = extracted
+        details_json = json.dumps(details, ensure_ascii=False)
+
+    return clean_work, details_json
+
+
 def _clean_num_str(val: Any) -> str:
     s = str(val or "").strip()
     if not s:
@@ -412,6 +504,9 @@ class SheetsClient:
                         is_inkjet = d.get("type") == "inkjet"
                     except Exception:
                         pass
+
+            known_toners = list(self.config.get("toners") or [])
+            work, details_json = strip_toner_for_app_display(work, details_json, is_inkjet, known_toners)
 
             legacy_billed = padded[8].strip().lower() in ("да", "1", "true", "yes", "+")
             is_billed = (idx in green_rows) or legacy_billed
@@ -767,7 +862,7 @@ class SheetsClient:
             sheet_org,
             record.get("cartridge", ""),
             record.get("number", ""),
-            record.get("work", ""),
+            format_work_for_cloud(record),
             record.get("master", ""),
             sheet_date,
         ]
@@ -874,7 +969,7 @@ class SheetsClient:
             sheet_org,
             record.get("cartridge", ""),
             record.get("number", ""),
-            record.get("work", ""),
+            format_work_for_cloud(record),
             record.get("master", ""),
             "" if same_day else rec_date,
         ]
@@ -1297,15 +1392,24 @@ class SheetsClient:
                 if op_type == "add_record":
                     row_num = self.append_work_record(tbl, payload, active_year=sheet_name)
                     if local_id > 0:
-                        cache_db.mark_record_synced(local_id, row_num)
+                        cache_db.mark_record_synced(
+                            local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
                         cache_db.update_audit_row_num(local_id, row_num)
                 elif op_type == "edit_record":
-                    rec = cache_db.get_record_by_id(local_id) if local_id > 0 else None
+                    rec = cache_db.resolve_record(
+                        record_id=local_id,
+                        file_id=tbl["spreadsheet_id"],
+                        sheet_name=sheet_name,
+                        row_num=int(payload.get("row_num") or 0),
+                    )
                     target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
+                    actual_id = int((rec or {}).get("id") or local_id or 0)
                     if target_row >= 2:
                         self.update_work_record(tbl, sheet_name, target_row, payload)
-                        if local_id > 0:
-                            cache_db.mark_record_synced(local_id, target_row)
+                        cache_db.mark_record_synced(
+                            actual_id, target_row, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
                 elif op_type == "delete_record":
                     target_row = int(payload.get("row_num") or 0)
                     if target_row >= 2:

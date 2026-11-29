@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -716,7 +717,13 @@ class UnifiedSelectBox(QWidget):
     currentTextChanged = Signal(str)
     currentIndexChanged = Signal(int)
 
-    def __init__(self, min_width: int = 92, accent_hex: str = "#198744", parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        min_width: int = 92,
+        accent_hex: str = "#198744",
+        fixed_width: int = 0,
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self._items: List[Tuple[str, Any]] = []
         self._index: int = -1
@@ -731,7 +738,7 @@ class UnifiedSelectBox(QWidget):
         self.main_btn.setObjectName("UnifiedSelectLeft")
         self.main_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.main_btn.setFixedHeight(28)
-        self.main_btn.setMinimumWidth(max(46, min_width - 26))
+        self.main_btn.setMinimumWidth(max(46, (fixed_width or min_width) - 26))
 
         self.arrow_btn = QPushButton("▼")
         self.arrow_btn.setObjectName("LiveSearchBtn")
@@ -742,6 +749,9 @@ class UnifiedSelectBox(QWidget):
         lay.addWidget(self.main_btn, 1)
         lay.addWidget(self.arrow_btn)
         self.setFixedHeight(28)
+        if fixed_width > 0:
+            self.setFixedWidth(int(fixed_width))
+            self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setFocusProxy(self.main_btn)
 
         self._menu = QMenu(self)

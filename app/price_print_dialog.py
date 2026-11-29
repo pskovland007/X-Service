@@ -3,8 +3,8 @@ from datetime import datetime
 from html import escape
 from typing import Any, Dict, List, Set
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextDocument
+from PySide6.QtCore import QMarginsF, Qt
+from PySide6.QtGui import QPageLayout, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -45,6 +45,29 @@ def _fmt_rub(val: int) -> str:
     if not val or val <= 0:
         return "—"
     return f"{int(val):,} ₽".replace(",", " ")
+
+
+def _format_printers_single_line(raw_printers: str) -> tuple:
+    """
+    Returns (html_text, font_pt, nowrap_css) tuned so even dense model lists
+    like 'Canon MF4018 / MF4120 / ... / FAX-L100' stay on a single crisp line.
+    """
+    txt = str(raw_printers or "").strip()
+    n = len(txt)
+    if n <= 48:
+        pt = 7.6
+    elif n <= 60:
+        pt = 7.1
+    elif n <= 74:
+        pt = 6.5
+    elif n <= 90:
+        pt = 6.0
+    else:
+        pt = 5.6
+    # Use non-breaking hyphen inside model codes (e.g. FAX-L100) so Qt never splits a model name
+    safe = escape(txt).replace("-", "&#8209;")
+    nowrap = "white-space:nowrap;" if n <= 105 else ""
+    return safe, pt, nowrap
 
 
 def build_price_list_html(
@@ -93,7 +116,7 @@ def build_price_list_html(
         grouped_sections[sec_index[key]][2].append(it)
 
     sections_html = []
-    for cat_code, brand, grp_items in grouped_sections:
+    for sec_idx, (cat_code, brand, grp_items) in enumerate(grouped_sections):
         cat_label = CATEGORY_LABELS.get(cat_code, "")
         # Friendly section banner title matching approved mockup
         all_tubes = all(str(x.get("construct_type") or "").strip().lower() == "туба" for x in grp_items)
@@ -106,45 +129,48 @@ def build_price_list_html(
 
         if cat_code == "inkjet":
             headers = ["Картридж", "Принтеры и МФУ", "Совм. чернила", "Оригинал"]
-            widths = ["25%", "47%", "14%", "14%"]
+            widths = ["20%", "52%", "15%", "13%"]
         elif detailed:
             headers = ["Картридж", "Принтеры и МФУ", "Ресурс", "Заправка"]
-            widths = ["19%", "61%", "8%", "12%"]
+            widths = ["17%", "61%", "10%", "12%"]
         else:
             headers = ["Картридж", "Принтеры и МФУ", "Заправка", "Барабан / Чип"]
-            widths = ["25%", "45%", "14%", "16%"]
+            widths = ["20%", "52%", "12%", "16%"]
 
+        # All column headers centered and strictly single-line (no 'Ресу / рс' or 'Заправ / ка' wraps!)
         th_cells = []
         for h_txt, w_pct in zip(headers, widths):
-            align = "right" if h_txt in ("Заправка", "Совм. чернила", "Оригинал", "Ресурс") else (
-                "center" if h_txt == "Барабан / Чип" else "left"
-            )
             th_cells.append(
-                f'<th width="{w_pct}" style="text-align:{align};padding:5px 7px;font-size:8.6pt;font-weight:bold;'
-                f'color:#145A32;border-bottom:1.5px solid #145A32;background:#FFFFFF;">{escape(h_txt)}</th>'
+                f'<th width="{w_pct}" style="text-align:center;white-space:nowrap;padding:4px 4px;'
+                f'font-size:8.2pt;font-weight:bold;color:#145A32;border-bottom:1.5px solid #145A32;'
+                f'background:#FFFFFF;">{escape(h_txt)}</th>'
             )
 
         row_html_list = []
         for r_i, it in enumerate(grp_items):
             bg = "#F8FCF9" if r_i % 2 == 1 else "#FFFFFF"
-            td_s = f"padding:5px 7px;border-bottom:1px solid #D3E1D8;vertical-align:top;background:{bg};font-size:8.9pt;"
+            td_s = f"padding:4px 5px;border-bottom:1px solid #D3E1D8;vertical-align:middle;background:{bg};font-size:8.5pt;"
             cart_name = escape(str(it.get("cartridge") or ""))
-            printers = escape(str(it.get("printers") or ""))
+            prn_html, prn_pt, prn_nowrap = _format_printers_single_line(str(it.get("printers") or ""))
             ctype = str(it.get("construct_type") or "").strip()
             if cat_code != "inkjet" and ctype.lower() in ("туба", "тонер-картридж"):
-                cart_disp = f'<b>{cart_name}</b> <span style="color:#5D7366;font-size:7.6pt;">({escape(ctype.lower())})</span>'
+                cart_disp = f'<b>{cart_name}</b> <span style="color:#5D7366;font-size:7.3pt;">({escape(ctype.lower())})</span>'
             else:
                 cart_disp = f"<b>{cart_name}</b>"
 
             if cat_code == "inkjet":
                 p_c = _fmt_rub(int(it.get("refill_price") or 0))
                 p_o = _fmt_rub(int(it.get("refill_orig_price") or 0))
+                td_prn_ink = (
+                    f"padding:4px 5px;border-bottom:1px solid #D3E1D8;vertical-align:middle;"
+                    f"background:{bg};font-size:{prn_pt:.1f}pt;color:#34495E;{prn_nowrap}"
+                )
                 row_html_list.append(
                     f"<tr>"
-                    f'<td style="{td_s}">{cart_disp}</td>'
-                    f'<td style="{td_s}color:#34495E;">{printers}</td>'
-                    f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.7pt;color:#0E4726;"><b>{p_c}</b></td>'
-                    f'<td style="{td_s}text-align:right;font-weight:700;font-size:9.3pt;color:#1C2833;"><b>{p_o}</b></td>'
+                    f'<td style="{td_s}white-space:nowrap;">{cart_disp}</td>'
+                    f'<td style="{td_prn_ink}">{prn_html}</td>'
+                    f'<td style="{td_s}text-align:center;font-weight:900;font-size:9.5pt;color:#0E4726;white-space:nowrap;"><b>{p_c}</b></td>'
+                    f'<td style="{td_s}text-align:center;font-weight:700;font-size:9.0pt;color:#1C2833;white-space:nowrap;"><b>{p_o}</b></td>'
                     f"</tr>"
                 )
             elif detailed:
@@ -162,39 +188,39 @@ def build_price_list_html(
                         )
 
                 if rep_parts:
-                    td_top = f"padding:4px 5px 1px 6px;border-bottom:none;vertical-align:middle;background:{bg};font-size:8.6pt;"
+                    td_top = f"padding:4px 4px 1px 5px;border-bottom:none;vertical-align:middle;background:{bg};font-size:8.4pt;"
                     td_prn = (
-                        f"padding:4px 5px 1px 5px;border-bottom:none;vertical-align:middle;"
-                        f"background:{bg};font-size:7.6pt;color:#34495E;"
+                        f"padding:4px 4px 1px 4px;border-bottom:none;vertical-align:middle;"
+                        f"background:{bg};font-size:{prn_pt:.1f}pt;color:#34495E;{prn_nowrap}"
                     )
                     td_sub = (
-                        f"padding:0px 6px 4px 10px;border-bottom:1px solid #D5E2DA;"
-                        f"background:{bg};font-size:7.2pt;color:#73857B;"
+                        f"padding:0px 5px 4px 8px;border-bottom:1px solid #D5E2DA;"
+                        f"background:{bg};font-size:7.1pt;color:#73857B;white-space:nowrap;"
                     )
                     rep_line = " &nbsp;·&nbsp; ".join(rep_parts)
                     row_html_list.append(
                         f"<tr>"
                         f'<td style="{td_top}white-space:nowrap;">{cart_disp}</td>'
-                        f'<td style="{td_prn}">{printers}</td>'
-                        f'<td style="{td_top}text-align:right;font-size:8.0pt;color:#566573;white-space:nowrap;">{yld_s}</td>'
-                        f'<td style="{td_top}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
+                        f'<td style="{td_prn}">{prn_html}</td>'
+                        f'<td style="{td_top}text-align:center;font-size:7.9pt;color:#566573;white-space:nowrap;">{yld_s}</td>'
+                        f'<td style="{td_top}text-align:right;font-weight:900;font-size:9.6pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
                         f"</tr>"
                         f"<tr>"
                         f'<td colspan="4" style="{td_sub}">{rep_line}</td>'
                         f"</tr>"
                     )
                 else:
-                    td_one = f"padding:4px 5px 4px 6px;border-bottom:1px solid #D5E2DA;vertical-align:middle;background:{bg};font-size:8.6pt;"
+                    td_one = f"padding:4px 4px 4px 5px;border-bottom:1px solid #D5E2DA;vertical-align:middle;background:{bg};font-size:8.4pt;"
                     td_prn_one = (
-                        f"padding:4px 5px 4px 5px;border-bottom:1px solid #D5E2DA;vertical-align:middle;"
-                        f"background:{bg};font-size:7.6pt;color:#34495E;"
+                        f"padding:4px 4px 4px 4px;border-bottom:1px solid #D5E2DA;vertical-align:middle;"
+                        f"background:{bg};font-size:{prn_pt:.1f}pt;color:#34495E;{prn_nowrap}"
                     )
                     row_html_list.append(
                         f"<tr>"
                         f'<td style="{td_one}white-space:nowrap;">{cart_disp}</td>'
-                        f'<td style="{td_prn_one}">{printers}</td>'
-                        f'<td style="{td_one}text-align:right;font-size:8.0pt;color:#566573;white-space:nowrap;">{yld_s}</td>'
-                        f'<td style="{td_one}text-align:right;font-weight:900;font-size:9.8pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
+                        f'<td style="{td_prn_one}">{prn_html}</td>'
+                        f'<td style="{td_one}text-align:center;font-size:7.9pt;color:#566573;white-space:nowrap;">{yld_s}</td>'
+                        f'<td style="{td_one}text-align:right;font-weight:900;font-size:9.6pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
                         f"</tr>"
                     )
             else:
@@ -204,29 +230,40 @@ def build_price_list_html(
                 c_ent = repairs.get("chip") or {}
                 d_s = _fmt_rub(int(d_ent["price"])) if (d_ent.get("enabled") and int(d_ent.get("price") or 0) > 0) else "—"
                 c_s = _fmt_rub(int(c_ent["price"])) if (c_ent.get("enabled") and int(c_ent.get("price") or 0) > 0) else "—"
+                td_prn_cmp = (
+                    f"padding:4px 5px;border-bottom:1px solid #D3E1D8;vertical-align:middle;"
+                    f"background:{bg};font-size:{prn_pt:.1f}pt;color:#34495E;{prn_nowrap}"
+                )
                 row_html_list.append(
                     f"<tr>"
-                    f'<td style="{td_s}">{cart_disp}</td>'
-                    f'<td style="{td_s}color:#34495E;">{printers}</td>'
-                    f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.7pt;color:#0E4726;"><b>{p_ref}</b></td>'
-                    f'<td style="{td_s}text-align:center;font-weight:700;font-size:9.1pt;color:#1C2833;"><b>{d_s} / {c_s}</b></td>'
+                    f'<td style="{td_s}white-space:nowrap;">{cart_disp}</td>'
+                    f'<td style="{td_prn_cmp}">{prn_html}</td>'
+                    f'<td style="{td_s}text-align:right;font-weight:900;font-size:9.5pt;color:#0E4726;white-space:nowrap;"><b>{p_ref}</b></td>'
+                    f'<td style="{td_s}text-align:center;font-weight:700;font-size:8.8pt;color:#1C2833;white-space:nowrap;"><b>{d_s} / {c_s}</b></td>'
                     f"</tr>"
                 )
 
+        # Explicit non-collapsing spacer table so QTextDocument cleanly separates every new brand/category!
+        spacer_html = (
+            '<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">'
+            '<tr><td style="height:14px;font-size:1px;line-height:14px;background:#FFFFFF;">&nbsp;</td></tr>'
+            '</table>'
+            if sec_idx > 0
+            else ""
+        )
         sec_html = f"""
-        <div style="margin-top:11px;margin-bottom:2px;">
-          <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
-            <tr>
-              <td style="background:#E3F2E8;color:#145A32;font-weight:bold;font-size:10.5pt;padding:5px 9px;border-left:4px solid #145A32;">
-                {escape(banner_title)}
-              </td>
-            </tr>
-          </table>
-          <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
-            <thead><tr>{"".join(th_cells)}</tr></thead>
-            <tbody>{"".join(row_html_list)}</tbody>
-          </table>
-        </div>
+        {spacer_html}
+        <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+          <tr>
+            <td style="background:#E3F2E8;color:#145A32;font-weight:bold;font-size:10.3pt;padding:5px 9px;border-left:4px solid #145A32;border-top:1.5px solid #B7DEC5;border-bottom:1px solid #B7DEC5;">
+              {escape(banner_title)}
+            </td>
+          </tr>
+        </table>
+        <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+          <thead><tr>{"".join(th_cells)}</tr></thead>
+          <tbody>{"".join(row_html_list)}</tbody>
+        </table>
         """
         sections_html.append(sec_html)
 
@@ -242,7 +279,7 @@ def build_price_list_html(
 <head>
 <meta charset="utf-8">
 <style>
-  body {{ font-family: "Segoe UI", Arial, sans-serif; color: #1C2833; margin: 0; padding: 8px 12px; }}
+  body {{ font-family: "Segoe UI", Arial, sans-serif; color: #1C2833; margin: 0; padding: 4px 6px; }}
 </style>
 </head>
 <body>
@@ -504,8 +541,15 @@ class PricePrintDialog(QDialog):
     def _refresh_preview(self) -> None:
         self.preview.setHtml(self._current_html())
 
+    def _configure_printer_margins(self, printer: QPrinter) -> None:
+        try:
+            printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout.Unit.Millimeter)
+        except Exception:
+            pass
+
     def _print_now(self) -> None:
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        self._configure_printer_margins(printer)
         dlg = QPrintDialog(printer, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             doc = QTextDocument()
@@ -523,6 +567,7 @@ class PricePrintDialog(QDialog):
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
         printer.setOutputFileName(path)
+        self._configure_printer_margins(printer)
         doc = QTextDocument()
         doc.setHtml(self._current_html())
         doc.print_(printer)

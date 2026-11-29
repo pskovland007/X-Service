@@ -18,9 +18,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QStackedWidget,
+    QTabBar,
     QTableView,
     QToolButton,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -515,7 +516,7 @@ class MainWindow(QMainWindow):
 
         hdr_lay.addSpacing(10)
         hdr_lay.addWidget(QLabel("Мастер:"))
-        self.master_combo = UnifiedSelectBox(min_width=112, accent_hex="#198744")
+        self.master_combo = UnifiedSelectBox(min_width=112, fixed_width=118, accent_hex="#198744")
         self._populate_masters()
         self.master_combo.currentTextChanged.connect(self._on_master_changed)
         btn_add_master = QPushButton()
@@ -549,11 +550,98 @@ class MainWindow(QMainWindow):
         sb_lay.addWidget(btn_go_setup)
         root.addWidget(self.setup_banner)
 
-        self.tabs = QTabWidget()
-        self.tabs.setMovable(True)
-        self.tabs.tabBar().tabMoved.connect(self._on_tab_moved)
-        self.tabs.currentChanged.connect(self._on_current_tab_changed)
-        root.addWidget(self.tabs, 1)
+        tabs_shell = QWidget()
+        tabs_shell_lay = QVBoxLayout(tabs_shell)
+        tabs_shell_lay.setContentsMargins(0, 0, 0, 0)
+        tabs_shell_lay.setSpacing(0)
+
+        tab_strip = QWidget()
+        tab_strip.setObjectName("SplitTabStrip")
+        tab_strip_lay = QHBoxLayout(tab_strip)
+        tab_strip_lay.setContentsMargins(0, 0, 0, 0)
+        tab_strip_lay.setSpacing(0)
+
+        tab_bar_qss = """
+            QTabBar {
+                background: transparent;
+            }
+            QTabBar::tab {
+                background: #E8EEEC;
+                color: #2C3E50;
+                border: 1px solid #BDC3C7;
+                border-bottom: none;
+                border-top-left-radius: 5px;
+                border-top-right-radius: 5px;
+                padding: 6px 14px;
+                margin-right: 2px;
+                font-size: 9.6pt;
+            }
+            QTabBar::tab:hover {
+                background: #F4F8F6;
+            }
+            QTabBar[inactiveBar="false"]::tab:selected {
+                background: #FFFFFF;
+                color: #145A32;
+                font-weight: 700;
+                border-top: 2px solid #198744;
+                border-left: 1px solid #BDC3C7;
+                border-right: 1px solid #BDC3C7;
+                border-bottom: 1px solid #FFFFFF;
+                padding-top: 5px;
+            }
+            QTabBar[inactiveBar="true"]::tab:selected {
+                background: #E8EEEC;
+                color: #2C3E50;
+                font-weight: 400;
+                border: 1px solid #BDC3C7;
+                border-bottom: none;
+            }
+            QTabBar[inactiveBar="true"]::tab:selected:hover {
+                background: #F4F8F6;
+            }
+        """
+
+        self.left_tab_bar = QTabBar()
+        self.left_tab_bar.setMovable(True)
+        self.left_tab_bar.setExpanding(False)
+        self.left_tab_bar.setDrawBase(False)
+        self.left_tab_bar.setProperty("inactiveBar", False)
+        self.left_tab_bar.setStyleSheet(tab_bar_qss)
+        self.left_tab_bar.tabMoved.connect(self._on_tab_moved)
+        self.left_tab_bar.tabBarClicked.connect(self._on_left_tab_clicked)
+        self.left_tab_bar.currentChanged.connect(self._on_left_tab_changed)
+
+        self.right_tab_bar = QTabBar()
+        self.right_tab_bar.setMovable(False)
+        self.right_tab_bar.setExpanding(False)
+        self.right_tab_bar.setDrawBase(False)
+        self.right_tab_bar.setProperty("inactiveBar", True)
+        self.right_tab_bar.setStyleSheet(tab_bar_qss)
+        self.right_tab_bar.tabBarClicked.connect(self._on_right_tab_clicked)
+        self.right_tab_bar.currentChanged.connect(self._on_right_tab_changed)
+
+        tab_strip_lay.addWidget(self.left_tab_bar, 0, Qt.AlignmentFlag.AlignBottom)
+        tab_strip_lay.addStretch(1)
+        tab_strip_lay.addWidget(self.right_tab_bar, 0, Qt.AlignmentFlag.AlignBottom)
+        tabs_shell_lay.addWidget(tab_strip)
+
+        self.tabs_pane = QFrame()
+        self.tabs_pane.setObjectName("TabsContentPane")
+        self.tabs_pane.setStyleSheet(
+            "QFrame#TabsContentPane { background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 3px; }"
+        )
+        pane_lay = QVBoxLayout(self.tabs_pane)
+        pane_lay.setContentsMargins(0, 0, 0, 0)
+        pane_lay.setSpacing(0)
+
+        self.pages_stack = QStackedWidget()
+        pane_lay.addWidget(self.pages_stack, 1)
+        tabs_shell_lay.addWidget(self.tabs_pane, 1)
+        root.addWidget(tabs_shell, 1)
+
+        self._left_widgets: List[QWidget] = []
+        self._right_widgets: List[QWidget] = []
+        self._active_side: str = "left"
 
         self.search_page = self._build_search_tab()
         self.price_tab = PriceTab(self.config, self.cache_db)
@@ -763,12 +851,76 @@ class MainWindow(QMainWindow):
             self.master_combo.setCurrentText(name.strip())
             self._push_lists_async()
 
+    def _set_tab_bars_active_side(self, side: str) -> None:
+        self._active_side = "right" if side == "right" else "left"
+        self.left_tab_bar.setProperty("inactiveBar", self._active_side != "left")
+        self.right_tab_bar.setProperty("inactiveBar", self._active_side != "right")
+        for bar in (self.left_tab_bar, self.right_tab_bar):
+            bar.style().unpolish(bar)
+            bar.style().polish(bar)
+            bar.update()
+
+    def _activate_tab_widget(self, w: Optional[QWidget], persist: bool = True) -> None:
+        if w is None:
+            return
+        if w in self._left_widgets:
+            idx = self._left_widgets.index(w)
+            self.left_tab_bar.blockSignals(True)
+            self.left_tab_bar.setCurrentIndex(idx)
+            self.left_tab_bar.blockSignals(False)
+            self._set_tab_bars_active_side("left")
+        elif w in self._right_widgets:
+            idx = self._right_widgets.index(w)
+            self.right_tab_bar.blockSignals(True)
+            self.right_tab_bar.setCurrentIndex(idx)
+            self.right_tab_bar.blockSignals(False)
+            self._set_tab_bars_active_side("right")
+        else:
+            return
+
+        self.pages_stack.setCurrentWidget(w)
+        if persist:
+            key = self._tab_key_for_widget(w)
+            if key:
+                self.config.set("last_active_tab", key)
+
+    def _on_left_tab_clicked(self, idx: int) -> None:
+        if self._handling_tab_move or not (0 <= idx < len(self._left_widgets)):
+            return
+        self._activate_tab_widget(self._left_widgets[idx], persist=True)
+
+    def _on_left_tab_changed(self, idx: int) -> None:
+        if self._handling_tab_move or not (0 <= idx < len(self._left_widgets)):
+            return
+        self._activate_tab_widget(self._left_widgets[idx], persist=True)
+
+    def _on_right_tab_clicked(self, idx: int) -> None:
+        if self._handling_tab_move or not (0 <= idx < len(self._right_widgets)):
+            return
+        self._activate_tab_widget(self._right_widgets[idx], persist=True)
+
+    def _on_right_tab_changed(self, idx: int) -> None:
+        if self._handling_tab_move or not (0 <= idx < len(self._right_widgets)):
+            return
+        self._activate_tab_widget(self._right_widgets[idx], persist=True)
+
     def _rebuild_tabs(self) -> None:
-        prev_tab_text = self.tabs.tabText(self.tabs.currentIndex()) if self.tabs.count() > 0 else ""
+        prev_widget = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
+        prev_tab_key = self._tab_key_for_widget(prev_widget) if prev_widget is not None else ""
 
         self._handling_tab_move = True
-        while self.tabs.count():
-            self.tabs.removeTab(0)
+        self.left_tab_bar.blockSignals(True)
+        self.right_tab_bar.blockSignals(True)
+
+        while self.left_tab_bar.count():
+            self.left_tab_bar.removeTab(0)
+        while self.right_tab_bar.count():
+            self.right_tab_bar.removeTab(0)
+
+        for w in list(self._left_widgets) + list(self._right_widgets):
+            self.pages_stack.removeWidget(w)
+        self._left_widgets.clear()
+        self._right_widgets.clear()
 
         for old_tab in self.employee_tabs.values():
             old_tab.deleteLater()
@@ -779,7 +931,10 @@ class MainWindow(QMainWindow):
             (len(tables) == 0) or (not self.config.resolve_credentials_path().exists())
         )
 
-        self.tabs.addTab(self.search_page, "Поиск по всей базе")
+        # Left side: Global Search + Employee sheets
+        self.pages_stack.addWidget(self.search_page)
+        self._left_widgets.append(self.search_page)
+        self.left_tab_bar.addTab("Поиск по всей базе")
 
         for tbl in tables:
             pal = get_theme_palette(tbl.get("theme", "mint"), tbl.get("custom_color", ""))
@@ -793,29 +948,33 @@ class MainWindow(QMainWindow):
             emp_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             emp_tab.data_changed.connect(self._on_any_data_changed)
             self.employee_tabs[tbl["spreadsheet_id"]] = emp_tab
-            self.tabs.addTab(emp_tab, make_color_dot_icon(pal["dot"], size=11), tbl["name"])
+            self.pages_stack.addWidget(emp_tab)
+            self._left_widgets.append(emp_tab)
+            self.left_tab_bar.addTab(make_color_dot_icon(pal["dot"], size=11), tbl["name"])
 
-        self.tabs.addTab(self.price_tab, "Прайс")
+        # Right side: Price List (and future Typography tab right next to it!)
+        self.pages_stack.addWidget(self.price_tab)
+        self._right_widgets.append(self.price_tab)
+        self.right_tab_bar.addTab("Прайс")
 
+        self.left_tab_bar.blockSignals(False)
+        self.right_tab_bar.blockSignals(False)
         self._handling_tab_move = False
 
+        target_key = prev_tab_key or str(self.config.get("last_active_tab", "") or "")
+        all_widgets = list(self._left_widgets) + list(self._right_widgets)
         restored = False
-        if prev_tab_text:
-            for i in range(self.tabs.count()):
-                if self.tabs.tabText(i) == prev_tab_text:
-                    self.tabs.setCurrentIndex(i)
+        if target_key:
+            for w in all_widgets:
+                if self._tab_key_for_widget(w) == target_key:
+                    self._activate_tab_widget(w, persist=False)
                     restored = True
                     break
         if not restored:
-            saved_tab = str(self.config.get("last_active_tab", "") or "")
-            if saved_tab:
-                for i in range(self.tabs.count()):
-                    if self._tab_key_for_widget(self.tabs.widget(i)) == saved_tab:
-                        self.tabs.setCurrentIndex(i)
-                        restored = True
-                        break
-        if not restored and len(tables) > 0:
-            self.tabs.setCurrentIndex(1)
+            if len(self._left_widgets) > 1:
+                self._activate_tab_widget(self._left_widgets[1], persist=False)
+            elif self._left_widgets:
+                self._activate_tab_widget(self._left_widgets[0], persist=False)
 
     def _sync_employee_table_prefs(self, prefs: Dict[str, Any]) -> None:
         sender = self.sender()
@@ -823,7 +982,7 @@ class MainWindow(QMainWindow):
             if tab is not sender:
                 tab.apply_table_prefs(prefs)
 
-    def _tab_key_for_widget(self, w: QWidget) -> str:
+    def _tab_key_for_widget(self, w: Optional[QWidget]) -> str:
         if w is self.search_page:
             return "search"
         if w is self.price_tab:
@@ -832,35 +991,35 @@ class MainWindow(QMainWindow):
             return str(w.table_cfg.get("spreadsheet_id") or "")
         return ""
 
-    def _on_current_tab_changed(self, idx: int) -> None:
-        if self._handling_tab_move or idx < 0:
-            return
-        key = self._tab_key_for_widget(self.tabs.widget(idx))
-        if key:
-            self.config.set("last_active_tab", key)
-
-    def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+    def _on_tab_moved(self, from_idx: int, to_idx: int) -> None:
         if self._handling_tab_move:
             return
         self._handling_tab_move = True
         try:
-            search_idx = self.tabs.indexOf(self.search_page)
-            if search_idx > 0:
-                self.tabs.tabBar().moveTab(search_idx, 0)
+            if 0 <= from_idx < len(self._left_widgets) and 0 <= to_idx < len(self._left_widgets):
+                moved_w = self._left_widgets.pop(from_idx)
+                self._left_widgets.insert(to_idx, moved_w)
 
-            price_idx = self.tabs.indexOf(self.price_tab)
-            last_idx = self.tabs.count() - 1
-            if 0 <= price_idx < last_idx:
-                self.tabs.tabBar().moveTab(price_idx, last_idx)
+            if self.search_page in self._left_widgets:
+                search_idx = self._left_widgets.index(self.search_page)
+                if search_idx > 0:
+                    self.left_tab_bar.moveTab(search_idx, 0)
+                    self._left_widgets.pop(search_idx)
+                    self._left_widgets.insert(0, self.search_page)
 
-            ordered_ids = []
-            for i in range(1, self.tabs.count()):
-                w = self.tabs.widget(i)
-                if isinstance(w, EmployeeTab):
-                    ordered_ids.append(w.table_cfg["spreadsheet_id"])
+            ordered_ids = [
+                w.table_cfg["spreadsheet_id"]
+                for w in self._left_widgets
+                if isinstance(w, EmployeeTab)
+            ]
             if ordered_ids:
                 self.config.reorder_tables_by_ids(ordered_ids)
                 self._refresh_filter_combos()
+
+            if self._active_side == "left":
+                cur_i = self.left_tab_bar.currentIndex()
+                if 0 <= cur_i < len(self._left_widgets):
+                    self.pages_stack.setCurrentWidget(self._left_widgets[cur_i])
         finally:
             self._handling_tab_move = False
 
@@ -1331,7 +1490,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg)
 
         # If user made edits (e.g. in Price or journal) while previous sync was busy, flush them right away!
-        if self._resync_flush_needed or (online and self.cache_db.has_pending_price_sync()):
+        if self._resync_flush_needed or (online and self.cache_db.count_pending_ops() > 0):
             self._resync_flush_needed = False
             QTimer.singleShot(180, lambda: self._start_sync(only_flush_queue=True, silent=True))
 
@@ -1376,7 +1535,7 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _jump_to_global_history(self, number: str) -> None:
-        self.tabs.setCurrentIndex(0)
+        self._activate_tab_widget(self.search_page, persist=True)
         self.file_filter_combo.setCurrentIndex(0)
         self.sheet_filter_combo.setCurrentIndex(0)
         self.chk_only_comments.setChecked(False)
@@ -1447,7 +1606,10 @@ class MainWindow(QMainWindow):
         if rec_id <= 0:
             return
         updated["pending"] = True
-        self.cache_db.update_record_local(rec_id, updated)
+        actual_id = self.cache_db.update_record_local(rec_id, updated)
+        if actual_id > 0:
+            rec_id = actual_id
+            updated["id"] = actual_id
         prof = self.config.get_user_profile()
         ev = self.cache_db.add_audit_event(
             file_id=str(updated.get("file_id") or ""),
@@ -1576,7 +1738,7 @@ class MainWindow(QMainWindow):
             },
             autosave=False,
         )
-        cur_tab_key = self._tab_key_for_widget(self.tabs.currentWidget())
+        cur_tab_key = self._tab_key_for_widget(self.pages_stack.currentWidget())
         if cur_tab_key:
             self.config.set("last_active_tab", cur_tab_key, autosave=False)
         self.config.save()

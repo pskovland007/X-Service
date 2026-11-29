@@ -288,11 +288,38 @@ class CacheDB:
                     model_inkjet[cart] = 0
 
         with self._connect() as conn:
+            # Protect any row_num that currently has unsynced local edits or pending deletions
+            # so an in-flight background sync NEVER duplicates or overwrites user edits!
+            protected_rows = {
+                int(row["row_num"])
+                for row in conn.execute(
+                    "SELECT row_num FROM records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2",
+                    (file_id, sheet_name),
+                ).fetchall()
+            }
+            for op_row in conn.execute(
+                "SELECT op_type, payload_json FROM pending_ops WHERE file_id = ? AND sheet_name = ? AND op_type IN ('edit_record', 'delete_record')",
+                (file_id, sheet_name),
+            ).fetchall():
+                try:
+                    pl = json.loads(op_row["payload_json"] or "{}")
+                    rn = int(pl.get("row_num") or 0)
+                    if rn >= 2:
+                        protected_rows.add(rn)
+                except Exception:
+                    pass
+
+            filtered_rows = (
+                [row_t for row_t in rows_to_insert if int(row_t[3]) not in protected_rows]
+                if protected_rows
+                else rows_to_insert
+            )
+
             conn.execute(
                 "DELETE FROM records WHERE file_id = ? AND sheet_name = ? AND pending = 0",
                 (file_id, sheet_name),
             )
-            if rows_to_insert:
+            if filtered_rows:
                 conn.executemany(
                     """
                     INSERT INTO records (
@@ -302,7 +329,7 @@ class CacheDB:
                         comment, comment_lower, billed, details_json, pending
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    rows_to_insert,
+                    filtered_rows,
                 )
 
             conn.execute(
@@ -416,20 +443,61 @@ class CacheDB:
                 )
             return local_id
 
-    def mark_record_synced(self, local_id: int, actual_row_num: int) -> None:
+    def mark_record_synced(
+        self,
+        local_id: int,
+        actual_row_num: int,
+        file_id: str = "",
+        sheet_name: str = "",
+    ) -> None:
         with self._connect() as conn:
-            if actual_row_num > 0:
+            updated = 0
+            if local_id > 0:
+                if actual_row_num > 0:
+                    cur = conn.execute(
+                        "UPDATE records SET row_num = ?, pending = 0 WHERE id = ?",
+                        (actual_row_num, local_id),
+                    )
+                else:
+                    cur = conn.execute("UPDATE records SET pending = 0 WHERE id = ?", (local_id,))
+                updated = cur.rowcount
+            if updated == 0 and file_id and sheet_name and actual_row_num >= 2:
                 conn.execute(
-                    "UPDATE records SET row_num = ?, pending = 0 WHERE id = ?",
-                    (actual_row_num, local_id),
+                    "UPDATE records SET pending = 0 WHERE file_id = ? AND sheet_name = ? AND row_num = ?",
+                    (file_id, sheet_name, int(actual_row_num)),
                 )
-            else:
-                conn.execute("UPDATE records SET pending = 0 WHERE id = ?", (local_id,))
 
     def get_record_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
             return dict(row) if row else None
+
+    def resolve_record(
+        self,
+        record_id: int = 0,
+        file_id: str = "",
+        sheet_name: str = "",
+        row_num: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """Finds a record by local ID, falling back to (file_id, sheet_name, row_num) if sync rotated IDs."""
+        with self._connect() as conn:
+            if record_id and int(record_id) > 0:
+                row = conn.execute("SELECT * FROM records WHERE id = ?", (int(record_id),)).fetchone()
+                if row is not None:
+                    return dict(row)
+            if file_id and sheet_name and int(row_num or 0) >= 2:
+                row = conn.execute(
+                    """
+                    SELECT * FROM records
+                    WHERE file_id = ? AND sheet_name = ? AND row_num = ?
+                    ORDER BY pending DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (file_id, sheet_name, int(row_num)),
+                ).fetchone()
+                if row is not None:
+                    return dict(row)
+        return None
 
     def get_last_sheet_record(self, file_id: str, sheet_name: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
@@ -452,7 +520,7 @@ class CacheDB:
             conn.execute("DELETE FROM records WHERE id = ?", (record_id,))
         return rec
 
-    def update_record_local(self, record_id: int, updates: Dict[str, Any]) -> None:
+    def update_record_local(self, record_id: int, updates: Dict[str, Any]) -> int:
         org = str(updates.get("org", "")).strip()
         cart = str(updates.get("cartridge", "")).strip()
         num = str(updates.get("number", "")).strip()
@@ -463,40 +531,62 @@ class CacheDB:
         comment = str(updates.get("comment", "")).strip()
         details_json = str(updates.get("details_json", "")).strip()
         pending = 1 if updates.get("pending") else 0
+        file_id = str(updates.get("file_id") or "").strip()
+        sheet_name = str(updates.get("sheet_name") or "").strip()
+        row_num = int(updates.get("row_num") or 0)
 
+        vals = (
+            org,
+            org.lower(),
+            cart,
+            cart.lower(),
+            num,
+            work,
+            work.lower(),
+            master,
+            date_str,
+            wear,
+            comment,
+            comment.lower(),
+            details_json,
+            pending,
+        )
+        upd_sql = """
+            UPDATE records SET
+                org = ?, org_lower = ?, cartridge = ?, cartridge_lower = ?,
+                number = ?, work = ?, work_lower = ?, master = ?, date_str = ?,
+                wear = ?, comment = ?, comment_lower = ?, details_json = ?,
+                pending = CASE WHEN pending = 1 THEN 1 ELSE ? END
+            WHERE id = ?
+        """
+        matched_id = int(record_id or 0)
         with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE records SET
-                    org = ?, org_lower = ?, cartridge = ?, cartridge_lower = ?,
-                    number = ?, work = ?, work_lower = ?, master = ?, date_str = ?,
-                    wear = ?, comment = ?, comment_lower = ?, details_json = ?,
-                    pending = CASE WHEN pending = 1 THEN 1 ELSE ? END
-                WHERE id = ?
-                """,
-                (
-                    org,
-                    org.lower(),
-                    cart,
-                    cart.lower(),
-                    num,
-                    work,
-                    work.lower(),
-                    master,
-                    date_str,
-                    wear,
-                    comment,
-                    comment.lower(),
-                    details_json,
-                    pending,
-                    record_id,
-                ),
-            )
+            updated = 0
+            if matched_id > 0:
+                cur = conn.execute(upd_sql, vals + (matched_id,))
+                updated = cur.rowcount
+
+            # Fallback if background sync rotated SQLite IDs while popup / Info dialog was open!
+            if updated == 0 and file_id and sheet_name and row_num >= 2:
+                row = conn.execute(
+                    """
+                    SELECT id FROM records
+                    WHERE file_id = ? AND sheet_name = ? AND row_num = ?
+                    ORDER BY pending DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (file_id, sheet_name, row_num),
+                ).fetchone()
+                if row is not None:
+                    matched_id = int(row["id"])
+                    conn.execute(upd_sql, vals + (matched_id,))
+
             if org and not is_individual_client(org):
                 conn.execute(
                     "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
                     (org, org.lower()),
                 )
+        return matched_id
 
     def set_records_billed_local(self, record_ids: List[int], billed: bool) -> None:
         if not record_ids:
