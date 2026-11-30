@@ -1681,6 +1681,7 @@ class MainWindow(QMainWindow):
     def _on_printers_data_changed(self) -> None:
         self.printers_search_tab.refresh_filters()
         self.printers_search_tab.run_search()
+        self.reports_tab.refresh_if_unlocked()
         self._update_status_indicators()
 
     def _on_printer_search_record_edited(self, updated: Dict[str, Any]) -> None:

@@ -30,8 +30,10 @@ from app.config import AppConfig
 from app.reports_logic import (
     MONTH_NAMES_RU,
     available_report_years,
+    build_printer_report_print_html,
     build_report_print_html,
     compute_cartridge_report,
+    compute_printer_report,
 )
 from app.widgets import UnifiedSelectBox
 
@@ -43,11 +45,18 @@ class _VerticalBarChart(QWidget):
         super().__init__(parent)
         self._items: List[Dict[str, Any]] = []
         self._title: str = ""
+        self._empty_text: str = "За выбранный период записей не было"
         self.setMinimumHeight(205)
 
-    def set_data(self, items: List[Dict[str, Any]], title: str = "") -> None:
+    def set_data(
+        self,
+        items: List[Dict[str, Any]],
+        title: str = "",
+        empty_text: str = "За выбранный период записей не было",
+    ) -> None:
         self._items = list(items or [])
         self._title = title
+        self._empty_text = empty_text
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -61,14 +70,12 @@ class _VerticalBarChart(QWidget):
         chart_w = max(40.0, w - pad_l - pad_r)
         chart_h = max(40.0, h - pad_t - pad_b)
 
-        # Subtle title + legend
         f_title = QFont("Segoe UI", 9)
         f_title.setBold(True)
         p.setFont(f_title)
         p.setPen(QColor("#145A32"))
         p.drawText(QRectF(10, 4, w * 0.65, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
 
-        # Legend at top-right
         f_leg = QFont("Segoe UI", 8)
         p.setFont(f_leg)
         leg_x = w - 195.0
@@ -92,11 +99,10 @@ class _VerticalBarChart(QWidget):
         max_val = max((int(it.get("total") or 0) for it in self._items), default=0)
         if max_val <= 0:
             p.setPen(QColor("#7F8C8D"))
-            p.drawText(QRectF(0, pad_t, w, chart_h), Qt.AlignmentFlag.AlignCenter, "За выбранный период картриджей не было")
+            p.drawText(QRectF(0, pad_t, w, chart_h), Qt.AlignmentFlag.AlignCenter, self._empty_text)
             p.end()
             return
 
-        # Horizontal grid lines (4 levels)
         f_axis = QFont("Segoe UI", 8)
         p.setFont(f_axis)
         grid_steps = 4
@@ -193,7 +199,7 @@ class _HorizontalMasterChart(QWidget):
 
         max_tot = max((int(m.get("total") or 0) for m in self._masters), default=1) or 1
         label_w = 108.0
-        right_w = 68.0
+        right_w = 72.0
         track_w = max(50.0, w - label_w - right_w - 16.0)
         y = 32.0
 
@@ -212,12 +218,10 @@ class _HorizontalMasterChart(QWidget):
             p.setPen(QColor("#1C2833"))
             p.drawText(QRectF(8, y, label_w - 6, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
 
-            # Background track
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#EEF4F0"))
             p.drawRoundedRect(QRectF(label_w, y + 4, track_w, 16), 5, 5)
 
-            # Filled bar
             bw = max(6.0, (tot / max_tot) * track_w) if tot > 0 else 0.0
             if bw > 0:
                 p.setBrush(col)
@@ -236,7 +240,7 @@ class _HorizontalMasterChart(QWidget):
 
 
 class _ReportPrintPreviewDialog(QDialog):
-    """Print / PDF preview dialog for Monthly & Yearly Cartridge Reports."""
+    """Print / PDF preview dialog for Monthly & Yearly Reports."""
 
     def __init__(self, html: str, default_pdf_name: str, parent=None):
         super().__init__(parent)
@@ -303,8 +307,8 @@ class _ReportPrintPreviewDialog(QDialog):
 class ReportsTab(QWidget):
     """
     Password-protected Monthly & Yearly Reports tab («Отчёты»):
-    - Covers Cartridges now (with prepared slot for Equipment/Printers later; NO typography, NO billing, NO COGS/profit).
-    - Write-offs excluded; 'Новый' cartridges count as completed AND added into Refills.
+    - Section 1: Картриджи (write-offs excluded; 'Новый' quietly counted in 'Заправки')
+    - Section 2: Техника (Printers, MFPs, PCs, projectors — masters, devices, works, timeline)
     """
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
@@ -312,7 +316,8 @@ class ReportsTab(QWidget):
         self.config = config
         self.cache_db = cache_db
         self._unlocked: bool = False
-        self._mode: str = "month"  # "month" | "year"
+        self._section: str = "cartridges"  # "cartridges" | "printers"
+        self._mode: str = "month"          # "month" | "year"
         self._last_report: Dict[str, Any] = {}
 
         self._build_ui()
@@ -354,7 +359,7 @@ class ReportsTab(QWidget):
         title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title_lbl.setStyleSheet("font-size: 12.5pt; font-weight: 800; color: #145A32; background: transparent;")
 
-        hint_lbl = QLabel("Месячные и годовые итоги по картриджам.\nВведите пароль для открытия статистики.")
+        hint_lbl = QLabel("Месячные и годовые итоги по картриджам и технике.\nВведите пароль для открытия статистики.")
         hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint_lbl.setWordWrap(True)
         hint_lbl.setStyleSheet("font-size: 9.2pt; color: #566573; background: transparent;")
@@ -400,24 +405,34 @@ class ReportsTab(QWidget):
         tb.setContentsMargins(12, 8, 12, 8)
         tb.setSpacing(8)
 
-        # Section pills (Cartridges active, Equipment placeholder for future printer repair tab)
+        # Section pills: Картриджи | Техника (BOTH active!)
         sec_frame = QFrame()
         sec_frame.setObjectName("ReportSegFrame")
         sf_lay = QHBoxLayout(sec_frame)
         sf_lay.setContentsMargins(3, 3, 3, 3)
         sf_lay.setSpacing(3)
-        btn_cart = QPushButton("Картриджи")
-        btn_cart.setCheckable(True)
-        btn_cart.setChecked(True)
-        btn_cart.setProperty("repSeg", True)
-        btn_cart.setFixedHeight(26)
-        btn_equip = QPushButton("Техника (скоро)")
-        btn_equip.setEnabled(False)
-        btn_equip.setProperty("repSeg", True)
-        btn_equip.setFixedHeight(26)
-        btn_equip.setToolTip("Раздел отчёта по технике появится после добавления модуля ремонта принтеров")
-        sf_lay.addWidget(btn_cart)
-        sf_lay.addWidget(btn_equip)
+        self.section_group = QButtonGroup(self)
+        self.section_group.setExclusive(True)
+
+        self.btn_sec_cart = QPushButton("Картриджи")
+        self.btn_sec_cart.setCheckable(True)
+        self.btn_sec_cart.setChecked(True)
+        self.btn_sec_cart.setProperty("repSeg", True)
+        self.btn_sec_cart.setFixedHeight(26)
+        self.btn_sec_cart.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sec_cart.clicked.connect(lambda: self._set_section("cartridges"))
+
+        self.btn_sec_equip = QPushButton("Техника")
+        self.btn_sec_equip.setCheckable(True)
+        self.btn_sec_equip.setProperty("repSeg", True)
+        self.btn_sec_equip.setFixedHeight(26)
+        self.btn_sec_equip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sec_equip.clicked.connect(lambda: self._set_section("printers"))
+
+        self.section_group.addButton(self.btn_sec_cart)
+        self.section_group.addButton(self.btn_sec_equip)
+        sf_lay.addWidget(self.btn_sec_cart)
+        sf_lay.addWidget(self.btn_sec_equip)
 
         # Period mode pills (Месячный / Годовой)
         mode_frame = QFrame()
@@ -447,7 +462,6 @@ class ReportsTab(QWidget):
         mf_lay.addWidget(self.btn_mode_month)
         mf_lay.addWidget(self.btn_mode_year)
 
-        # Month & Year & File selectors
         self.month_combo = UnifiedSelectBox(min_width=116, fixed_width=122, accent_hex="#198744")
         for idx, m_name in enumerate(MONTH_NAMES_RU, start=1):
             self.month_combo.addItem(m_name, idx)
@@ -500,18 +514,17 @@ class ReportsTab(QWidget):
         b_lay.setContentsMargins(0, 0, 2, 10)
         b_lay.setSpacing(10)
 
-        # Period subtitle
         self.subtitle_lbl = QLabel("")
         self.subtitle_lbl.setStyleSheet("color: #5D7366; font-size: 9pt; font-weight: 600; padding-left: 2px;")
         b_lay.addWidget(self.subtitle_lbl)
 
-        # 4 KPI Summary Cards
+        # 4 KPI Summary Cards (dynamic titles for Cartridges vs Equipment)
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
-        self.kpi_total_val, self.kpi_total_sub = self._make_kpi_card(kpi_row, "ВСЕГО СДЕЛАНО", "#145A32")
-        self.kpi_refill_val, self.kpi_refill_sub = self._make_kpi_card(kpi_row, "ЗАПРАВКИ (+ НОВЫЕ)", "#198744")
-        self.kpi_repair_val, self.kpi_repair_sub = self._make_kpi_card(kpi_row, "РЕМОНТЫ", "#1B4F72")
-        self.kpi_avg_val, self.kpi_avg_sub = self._make_kpi_card(kpi_row, "СРЕДНЕЕ В ДЕНЬ", "#2C3E50")
+        self.kpi1_title, self.kpi1_val, self.kpi1_sub = self._make_kpi_card(kpi_row, "ВСЕГО СДЕЛАНО", "#145A32")
+        self.kpi2_title, self.kpi2_val, self.kpi2_sub = self._make_kpi_card(kpi_row, "ЗАПРАВКИ", "#198744")
+        self.kpi3_title, self.kpi3_val, self.kpi3_sub = self._make_kpi_card(kpi_row, "РЕМОНТЫ", "#1B4F72")
+        self.kpi4_title, self.kpi4_val, self.kpi4_sub = self._make_kpi_card(kpi_row, "СРЕДНЕЕ В ДЕНЬ", "#2C3E50")
         b_lay.addLayout(kpi_row)
 
         # Timeline Chart Card
@@ -537,7 +550,7 @@ class ReportsTab(QWidget):
         mt_lay.addWidget(m_hdr)
 
         self.masters_tbl = QTableWidget(0, 5)
-        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки (+ нов.)", "Ремонты", "Доля"])
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки", "Ремонты", "Доля"])
         self.masters_tbl.verticalHeader().setVisible(False)
         self.masters_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.masters_tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -571,7 +584,7 @@ class ReportsTab(QWidget):
         mo_lay.addWidget(mo_hdr)
 
         self.months_tbl = QTableWidget(0, 4)
-        self.months_tbl.setHorizontalHeaderLabels(["Месяц", "Всего сделано", "Заправки (+ новые)", "Ремонты"])
+        self.months_tbl.setHorizontalHeaderLabels(["Месяц", "Всего сделано", "Заправки", "Ремонты"])
         self.months_tbl.verticalHeader().setVisible(False)
         self.months_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.months_tbl.setAlternatingRowColors(True)
@@ -584,12 +597,12 @@ class ReportsTab(QWidget):
         self.months_card.setVisible(False)
         b_lay.addWidget(self.months_card)
 
-        # Top Clients & Top Cartridge Models side-by-side
+        # Top 2 tables side-by-side (dynamic titles)
         tops_row = QHBoxLayout()
         tops_row.setSpacing(10)
 
-        self.clients_tbl = self._make_top_table_card(tops_row, "Топ клиентов за период", "Клиент")
-        self.models_tbl = self._make_top_table_card(tops_row, "Топ моделей картриджей", "Модель")
+        self.top1_hdr, self.top1_tbl = self._make_top_table_card(tops_row, "Топ клиентов за период", "Клиент")
+        self.top2_hdr, self.top2_tbl = self._make_top_table_card(tops_row, "Топ моделей картриджей", "Модель")
         b_lay.addLayout(tops_row)
 
         b_lay.addStretch(1)
@@ -616,10 +629,10 @@ class ReportsTab(QWidget):
         lay.addWidget(v_lbl)
         lay.addWidget(s_lbl)
         parent_row.addWidget(card, 1)
-        return v_lbl, s_lbl
+        return t_lbl, v_lbl, s_lbl
 
     @staticmethod
-    def _make_top_table_card(parent_row: QHBoxLayout, title: str, col0_title: str) -> QTableWidget:
+    def _make_top_table_card(parent_row: QHBoxLayout, title: str, col0_title: str):
         card = QFrame()
         card.setObjectName("ReportCard")
         lay = QVBoxLayout(card)
@@ -642,7 +655,7 @@ class ReportsTab(QWidget):
         lay.addWidget(tbl)
 
         parent_row.addWidget(card, 1)
-        return tbl
+        return hdr, tbl
 
     def _apply_styles(self) -> None:
         self.setStyleSheet(
@@ -735,8 +748,28 @@ class ReportsTab(QWidget):
         if self._unlocked:
             self.refresh_controls_and_recalculate()
 
+    def _set_section(self, section: str) -> None:
+        sec = "printers" if section == "printers" else "cartridges"
+        if sec == self._section:
+            return
+        self._section = sec
+        self.file_combo.setVisible(self._section == "cartridges")
+        self.refresh_controls_and_recalculate()
+
+    def _set_mode(self, mode: str) -> None:
+        self._mode = "year" if mode == "year" else "month"
+        self.month_combo.setVisible(self._mode == "month")
+        self.months_card.setVisible(self._mode == "year")
+        self.recalculate()
+
     def refresh_controls_and_recalculate(self) -> None:
-        all_recs = self.cache_db.get_records_for_reports()
+        self.file_combo.setVisible(self._section == "cartridges")
+
+        if self._section == "printers":
+            all_recs = self.cache_db.get_printer_records_for_reports()
+        else:
+            all_recs = self.cache_db.get_records_for_reports()
+
         years = available_report_years(all_recs)
 
         cur_year = self.year_combo.currentData()
@@ -753,125 +786,219 @@ class ReportsTab(QWidget):
             self.year_combo.setCurrentIndex(idx_now if idx_now >= 0 else 0)
         self.year_combo.blockSignals(False)
 
-        cur_file = self.file_combo.currentData()
-        self.file_combo.blockSignals(True)
-        self.file_combo.clear()
-        self.file_combo.addItem("Все файлы", "")
-        for tbl in self.config.get_tables():
-            self.file_combo.addItem(tbl["name"], tbl["spreadsheet_id"])
-        idx_f = self.file_combo.findData(cur_file)
-        self.file_combo.setCurrentIndex(idx_f if idx_f >= 0 else 0)
-        self.file_combo.blockSignals(False)
+        if self._section == "cartridges":
+            cur_file = self.file_combo.currentData()
+            self.file_combo.blockSignals(True)
+            self.file_combo.clear()
+            self.file_combo.addItem("Все файлы", "")
+            for tbl in self.config.get_tables():
+                self.file_combo.addItem(tbl["name"], tbl["spreadsheet_id"])
+            idx_f = self.file_combo.findData(cur_file)
+            self.file_combo.setCurrentIndex(idx_f if idx_f >= 0 else 0)
+            self.file_combo.blockSignals(False)
 
         self.recalculate(preloaded_records=all_recs)
-
-    def _set_mode(self, mode: str) -> None:
-        self._mode = "year" if mode == "year" else "month"
-        self.month_combo.setVisible(self._mode == "month")
-        self.months_card.setVisible(self._mode == "year")
-        self.recalculate()
 
     def recalculate(self, preloaded_records: Optional[List[Dict[str, Any]]] = None) -> None:
         if not self._unlocked:
             return
-        file_id = str(self.file_combo.currentData() or "")
         year = int(self.year_combo.currentData() or datetime.now().year)
         month = int(self.month_combo.currentData() or datetime.now().month)
 
-        records = preloaded_records if preloaded_records is not None else self.cache_db.get_records_for_reports(file_id=file_id)
-        rep = compute_cartridge_report(
-            records,
-            mode=self._mode,
-            year=year,
-            month=month,
-            file_id=file_id,
-        )
-        self._last_report = rep
-        self._render_report(rep)
+        if self._section == "printers":
+            records = (
+                preloaded_records
+                if preloaded_records is not None
+                else self.cache_db.get_printer_records_for_reports()
+            )
+            rep = compute_printer_report(records, mode=self._mode, year=year, month=month)
+            self._last_report = rep
+            self._render_printer_report(rep)
+        else:
+            file_id = str(self.file_combo.currentData() or "")
+            records = (
+                preloaded_records
+                if preloaded_records is not None
+                else self.cache_db.get_records_for_reports(file_id=file_id)
+            )
+            rep = compute_cartridge_report(
+                records,
+                mode=self._mode,
+                year=year,
+                month=month,
+                file_id=file_id,
+            )
+            self._last_report = rep
+            self._render_cartridge_report(rep)
 
-    def _render_report(self, rep: Dict[str, Any]) -> None:
+    def _render_cartridge_report(self, rep: Dict[str, Any]) -> None:
         scope_lbl = self.file_combo.currentText() or "Все файлы"
         self.subtitle_lbl.setText(
-            f"{rep['period_title']}  •  Журнал: {scope_lbl}  •  «Новый» учтён в заправках, списанные не учитываются"
+            f"{rep['period_title']}  •  Журнал: {scope_lbl}  •  Списанные картриджи не учитываются"
         )
 
         tot = int(rep["total_done"])
         ref = int(rep["refills_total"])
-        new_c = int(rep["new_count"])
         rem = int(rep["repairs_total"])
+        ref_pct = round((ref / tot) * 100.0, 1) if tot > 0 else 0.0
         rem_pct = round((rem / tot) * 100.0, 1) if tot > 0 else 0.0
 
-        self.kpi_total_val.setText(f"{tot:,}".replace(",", " "))
-        self.kpi_total_sub.setText(f"Лазерные: {rep['laser_count']}  •  Струйные: {rep['inkjet_count']}")
+        self.kpi1_title.setText("ВСЕГО СДЕЛАНО")
+        self.kpi1_val.setText(f"{tot:,}".replace(",", " "))
+        self.kpi1_sub.setText(f"Лазерные: {rep['laser_count']}  •  Струйные: {rep['inkjet_count']}")
 
-        self.kpi_refill_val.setText(f"{ref:,}".replace(",", " "))
-        self.kpi_refill_sub.setText(f"В том числе новых: {new_c}")
+        self.kpi2_title.setText("ЗАПРАВКИ")
+        self.kpi2_val.setText(f"{ref:,}".replace(",", " "))
+        self.kpi2_sub.setText(f"{ref_pct:.1f}% от всех работ")
 
-        self.kpi_repair_val.setText(f"{rem:,}".replace(",", " "))
-        self.kpi_repair_sub.setText(f"{rem_pct:.1f}% от всех картриджей")
+        self.kpi3_title.setText("РЕМОНТЫ")
+        self.kpi3_val.setText(f"{rem:,}".replace(",", " "))
+        self.kpi3_sub.setText(f"{rem_pct:.1f}% от всех картриджей")
 
-        self.kpi_avg_val.setText(str(rep["avg_per_day"]))
-        self.kpi_avg_sub.setText(f"Раб. дней: {rep['active_days']}  •  Клиентов: {rep['unique_clients']}")
+        self.kpi4_title.setText("СРЕДНЕЕ В ДЕНЬ")
+        self.kpi4_val.setText(str(rep["avg_per_day"]))
+        self.kpi4_sub.setText(f"Раб. дней: {rep['active_days']}  •  Клиентов: {rep['unique_clients']}")
 
         chart_title = (
             f"Динамика по месяцам ({rep['year']} г.)"
             if rep["mode"] == "year"
             else f"Динамика по дням ({MONTH_NAMES_RU[rep['month'] - 1]} {rep['year']})"
         )
-        self.timeline_chart.set_data(rep["timeline"], title=chart_title)
+        self.timeline_chart.set_data(
+            rep["timeline"],
+            title=chart_title,
+            empty_text="За выбранный период картриджей не было",
+        )
 
-        # Masters table & chart
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки", "Ремонты", "Доля"])
         masters = rep["by_master"]
         self.masters_tbl.setRowCount(len(masters))
         for r, m in enumerate(masters):
             self.masters_tbl.setItem(r, 0, QTableWidgetItem(m["master"]))
-
-            it_t = QTableWidgetItem(str(m["total"]))
-            it_t.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            f_b = it_t.font()
-            f_b.setBold(True)
-            it_t.setFont(f_b)
-            self.masters_tbl.setItem(r, 1, it_t)
-
-            ref_txt = f"{m['refills']} (нов.: {m['new_count']})" if m["new_count"] > 0 else str(m["refills"])
-            it_r = QTableWidgetItem(ref_txt)
-            it_r.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.masters_tbl.setItem(r, 2, it_r)
-
-            it_rep = QTableWidgetItem(str(m["repairs"]))
-            it_rep.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.masters_tbl.setItem(r, 3, it_rep)
-
+            self._set_center_cell(self.masters_tbl, r, 1, str(m["total"]), bold=True)
+            self._set_center_cell(self.masters_tbl, r, 2, str(m["refills"]))
+            self._set_center_cell(self.masters_tbl, r, 3, str(m["repairs"]))
             it_p = QTableWidgetItem(f"{m['share_pct']:.1f}%")
             it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.masters_tbl.setItem(r, 4, it_p)
 
         self.masters_chart.set_data(masters)
 
-        # Yearly 12-month table
         if rep["mode"] == "year":
+            self.months_tbl.setHorizontalHeaderLabels(["Месяц", "Всего сделано", "Заправки", "Ремонты"])
             tl = rep["timeline"]
             self.months_tbl.setRowCount(len(tl) + 1)
             for r, b in enumerate(tl):
                 self.months_tbl.setItem(r, 0, QTableWidgetItem(b["full_label"]))
-                for c_idx, key in ((1, "total"), (2, "refills"), (3, "repairs")):
-                    cell = QTableWidgetItem(str(b[key]))
-                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    self.months_tbl.setItem(r, c_idx, cell)
-            # Total footer row
+                self._set_center_cell(self.months_tbl, r, 1, str(b["total"]))
+                self._set_center_cell(self.months_tbl, r, 2, str(b["refills"]))
+                self._set_center_cell(self.months_tbl, r, 3, str(b["repairs"]))
             r_tot = len(tl)
-            for c_idx, val in ((0, "ИТОГО ЗА ГОД"), (1, str(tot)), (2, str(ref)), (3, str(rem))):
-                cell = QTableWidgetItem(val)
-                fb = cell.font()
-                fb.setBold(True)
-                cell.setFont(fb)
-                if c_idx > 0:
-                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.months_tbl.setItem(r_tot, c_idx, cell)
+            self._set_left_bold(self.months_tbl, r_tot, 0, "ИТОГО ЗА ГОД")
+            self._set_center_cell(self.months_tbl, r_tot, 1, str(tot), bold=True)
+            self._set_center_cell(self.months_tbl, r_tot, 2, str(ref), bold=True)
+            self._set_center_cell(self.months_tbl, r_tot, 3, str(rem), bold=True)
 
-        # Top clients & models
-        self._fill_top_table(self.clients_tbl, rep["top_clients"])
-        self._fill_top_table(self.models_tbl, rep["top_models"])
+        self.top1_hdr.setText("Топ клиентов за период")
+        self.top1_tbl.setHorizontalHeaderLabels(["Клиент", "Шт."])
+        self._fill_top_table(self.top1_tbl, rep["top_clients"])
+
+        self.top2_hdr.setText("Топ моделей картриджей")
+        self.top2_tbl.setHorizontalHeaderLabels(["Модель", "Шт."])
+        self._fill_top_table(self.top2_tbl, rep["top_models"])
+
+    def _render_printer_report(self, rep: Dict[str, Any]) -> None:
+        self.subtitle_lbl.setText(
+            f"{rep['period_title']}  •  Уникальных аппаратов (S/n): {rep['unique_serials']}  •  Клиентов: {rep['unique_clients']}"
+        )
+
+        tot = int(rep["total_done"])
+        to_c = int(rep["to_total"])
+        rem = int(rep["repairs_total"])
+        to_pct = round((to_c / tot) * 100.0, 1) if tot > 0 else 0.0
+        rem_pct = round((rem / tot) * 100.0, 1) if tot > 0 else 0.0
+
+        self.kpi1_title.setText("ВСЕГО ВЫПОЛНЕНО")
+        self.kpi1_val.setText(f"{tot:,}".replace(",", " "))
+        self.kpi1_sub.setText(f"Принтеры/МФУ: {rep['printers_count']}  •  ПК/прочее: {rep['pc_other_count']}")
+
+        self.kpi2_title.setText("ТО И ПРОФИЛАКТИКА")
+        self.kpi2_val.setText(f"{to_c:,}".replace(",", " "))
+        self.kpi2_sub.setText(f"{to_pct:.1f}% обращений с ТО")
+
+        self.kpi3_title.setText("РЕМОНТЫ / ЗАМЕНЫ")
+        self.kpi3_val.setText(f"{rem:,}".replace(",", " "))
+        self.kpi3_sub.setText(f"{rem_pct:.1f}% с ремонтом узлов")
+
+        self.kpi4_title.setText("СРЕДНЕЕ В ДЕНЬ")
+        self.kpi4_val.setText(str(rep["avg_per_day"]))
+        self.kpi4_sub.setText(f"Раб. дней: {rep['active_days']}  •  Уник. S/n: {rep['unique_serials']}")
+
+        chart_title = (
+            f"Техника — динамика по месяцам ({rep['year']} г.)"
+            if rep["mode"] == "year"
+            else f"Техника — динамика по дням ({MONTH_NAMES_RU[rep['month'] - 1]} {rep['year']})"
+        )
+        self.timeline_chart.set_data(
+            rep["timeline"],
+            title=chart_title,
+            empty_text="За выбранный период ремонтов техники не было",
+        )
+
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "ТО", "Ремонты", "Доля"])
+        masters = rep["by_master"]
+        self.masters_tbl.setRowCount(len(masters))
+        for r, m in enumerate(masters):
+            self.masters_tbl.setItem(r, 0, QTableWidgetItem(m["master"]))
+            self._set_center_cell(self.masters_tbl, r, 1, str(m["total"]), bold=True)
+            self._set_center_cell(self.masters_tbl, r, 2, str(m["to_count"]))
+            self._set_center_cell(self.masters_tbl, r, 3, str(m["repairs"]))
+            it_p = QTableWidgetItem(f"{m['share_pct']:.1f}%")
+            it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.masters_tbl.setItem(r, 4, it_p)
+
+        self.masters_chart.set_data(masters)
+
+        if rep["mode"] == "year":
+            self.months_tbl.setHorizontalHeaderLabels(["Месяц", "Всего работ", "ТО и профилактика", "Ремонты / замены"])
+            tl = rep["timeline"]
+            self.months_tbl.setRowCount(len(tl) + 1)
+            for r, b in enumerate(tl):
+                self.months_tbl.setItem(r, 0, QTableWidgetItem(b["full_label"]))
+                self._set_center_cell(self.months_tbl, r, 1, str(b["total"]))
+                self._set_center_cell(self.months_tbl, r, 2, str(b["to_count"]))
+                self._set_center_cell(self.months_tbl, r, 3, str(b["repairs"]))
+            r_tot = len(tl)
+            self._set_left_bold(self.months_tbl, r_tot, 0, "ИТОГО ЗА ГОД")
+            self._set_center_cell(self.months_tbl, r_tot, 1, str(tot), bold=True)
+            self._set_center_cell(self.months_tbl, r_tot, 2, str(to_c), bold=True)
+            self._set_center_cell(self.months_tbl, r_tot, 3, str(rem), bold=True)
+
+        self.top1_hdr.setText("Топ моделей техники")
+        self.top1_tbl.setHorizontalHeaderLabels(["Аппарат", "Шт."])
+        self._fill_top_table(self.top1_tbl, rep["top_devices"])
+
+        self.top2_hdr.setText("Топ выполненных работ")
+        self.top2_tbl.setHorizontalHeaderLabels(["Вид работы", "Шт."])
+        self._fill_top_table(self.top2_tbl, rep["top_works"])
+
+    @staticmethod
+    def _set_center_cell(tbl: QTableWidget, row: int, col: int, text: str, bold: bool = False) -> None:
+        it = QTableWidgetItem(text)
+        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        if bold:
+            fb = it.font()
+            fb.setBold(True)
+            it.setFont(fb)
+        tbl.setItem(row, col, it)
+
+    @staticmethod
+    def _set_left_bold(tbl: QTableWidget, row: int, col: int, text: str) -> None:
+        it = QTableWidgetItem(text)
+        fb = it.font()
+        fb.setBold(True)
+        it.setFont(fb)
+        tbl.setItem(row, col, it)
 
     @staticmethod
     def _fill_top_table(tbl: QTableWidget, items: List[Dict[str, Any]]) -> None:
@@ -889,13 +1016,17 @@ class ReportsTab(QWidget):
         if not self._last_report:
             self.recalculate()
         org_name = str(self.config.get("price_print_org", "ЭКСЕЛЕНТ-ПСКОВ") or "ЭКСЕЛЕНТ-ПСКОВ")
-        scope_lbl = self.file_combo.currentText() or "Все файлы"
-        html = build_report_print_html(self._last_report, org_name=org_name, scope_label=scope_lbl)
         y = self._last_report.get("year", datetime.now().year)
-        if self._mode == "year":
-            pdf_name = f"Отчёт_X-Сервис_{y}.pdf"
+        m = int(self._last_report.get("month", datetime.now().month))
+        period_tag = f"{y}" if self._mode == "year" else f"{y}-{m:02d}"
+
+        if self._section == "printers":
+            html = build_printer_report_print_html(self._last_report, org_name=org_name)
+            pdf_name = f"Отчёт_Техника_X-Сервис_{period_tag}.pdf"
         else:
-            m = int(self._last_report.get("month", datetime.now().month))
-            pdf_name = f"Отчёт_X-Сервис_{y}-{m:02d}.pdf"
+            scope_lbl = self.file_combo.currentText() or "Все файлы"
+            html = build_report_print_html(self._last_report, org_name=org_name, scope_label=scope_lbl)
+            pdf_name = f"Отчёт_Картриджи_X-Сервис_{period_tag}.pdf"
+
         dlg = _ReportPrintPreviewDialog(html, pdf_name, parent=self)
         dlg.exec()

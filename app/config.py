@@ -76,6 +76,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "price_print_email": "exelent-pskov@mail.ru",
     "price_print_web": "exelent-pskov.ru • vk.com/exelentpskov",
     "price_print_footer": "Цены указаны в рублях. Работаем с физическими и юридическими лицами. Гарантия на все выполненные работы.",
+    "price_print_white_bg": False,
 }
 
 
