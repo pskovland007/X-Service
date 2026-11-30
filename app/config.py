@@ -27,6 +27,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     ],
     "inkjet_parts": ["Промывка", "Прокачка", "Чип"],
     "price_password": "1234",
+    "reports_password": "",
     "counter_start": 38082,
     "counter_block_size": 15,
     "reserved_numbers": [],

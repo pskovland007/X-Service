@@ -1926,3 +1926,28 @@ class CacheDB:
         with self._connect() as conn:
             cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_typo_orders'").fetchone()[0]
             return int(cnt) > 0
+
+
+    # ==================== REPORTS DATA QUERY (CARTRIDGES) ====================
+    def get_records_for_reports(self, file_id: str = "") -> List[Dict[str, Any]]:
+        fid = (file_id or "").strip()
+        with self._connect() as conn:
+            if fid:
+                rows = conn.execute(
+                    """
+                    SELECT file_id, file_name, sheet_name, org, cartridge, number,
+                           work, master, date_str, details_json
+                    FROM records
+                    WHERE file_id = ?
+                    """,
+                    (fid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT file_id, file_name, sheet_name, org, cartridge, number,
+                           work, master, date_str, details_json
+                    FROM records
+                    """
+                ).fetchall()
+        return [dict(r) for r in rows]

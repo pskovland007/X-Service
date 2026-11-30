@@ -39,6 +39,7 @@ from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
 from app.paths import get_icon_ico, get_icon_png
 from app.price_tab import PriceTab
+from app.reports_tab import ReportsTab
 from app.typo_data import TYPO_STATUS_LABELS
 from app.typo_tab import TypographyTab
 from app.print_dialog import PrintPreviewDialog
@@ -663,6 +664,8 @@ class MainWindow(QMainWindow):
         self.price_tab = PriceTab(self.config, self.cache_db)
         self.price_tab.price_changed.connect(self._on_price_changed)
 
+        self.reports_tab = ReportsTab(self.config, self.cache_db)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setFixedWidth(130)
@@ -895,6 +898,9 @@ class MainWindow(QMainWindow):
             return
 
         self.pages_stack.setCurrentWidget(w)
+        if w is self.reports_tab:
+            self.reports_tab.focus_password_if_locked()
+            self.reports_tab.refresh_if_unlocked()
         if persist:
             key = self._tab_key_for_widget(w)
             if key:
@@ -977,6 +983,10 @@ class MainWindow(QMainWindow):
         self._right_widgets.append(self.price_tab)
         self.right_tab_bar.addTab("Прайс")
 
+        self.pages_stack.addWidget(self.reports_tab)
+        self._right_widgets.append(self.reports_tab)
+        self.right_tab_bar.addTab("Отчёты")
+
         self.left_tab_bar.blockSignals(False)
         self.right_tab_bar.blockSignals(False)
         self._handling_tab_move = False
@@ -1009,6 +1019,8 @@ class MainWindow(QMainWindow):
             return "typo"
         if w is self.price_tab:
             return "price"
+        if w is self.reports_tab:
+            return "reports"
         if isinstance(w, EmployeeTab):
             return str(w.table_cfg.get("spreadsheet_id") or "")
         return ""
@@ -1048,6 +1060,7 @@ class MainWindow(QMainWindow):
     def _on_any_data_changed(self) -> None:
         self._refresh_filter_combos()
         self._run_search()
+        self.reports_tab.refresh_if_unlocked()
         self._update_status_indicators()
 
     def _refresh_filter_combos(self) -> None:
@@ -1450,6 +1463,7 @@ class MainWindow(QMainWindow):
         self._run_search()
         self.price_tab.refresh_all()
         self.typo_tab.refresh_all()
+        self.reports_tab.refresh_if_unlocked()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
@@ -1507,6 +1521,7 @@ class MainWindow(QMainWindow):
         if was_full_sync:
             self.price_tab.refresh_all(preserve_state=True)
             self.typo_tab.refresh_all()
+            self.reports_tab.refresh_if_unlocked()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()

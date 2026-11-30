@@ -1475,7 +1475,12 @@ class EmployeeTab(QWidget):
         if index.column() == 1 and str(rec.get("comment") or "").strip():
             self._open_info_for(rec)
             return
-        if index.column() == 2 and self._is_active_sheet_selected() and not bool(rec.get("is_archive")):
+        if (
+            index.column() == 2
+            and self._is_active_sheet_selected()
+            and not bool(rec.get("is_archive"))
+            and not str(rec.get("number") or "").strip()
+        ):
             self._open_inline_number_editor(index, rec)
 
     def _open_inline_number_editor(self, index: QModelIndex, rec: Dict[str, Any]) -> None:

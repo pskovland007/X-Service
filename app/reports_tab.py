@@ -1,0 +1,901 @@
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import QMarginsF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPageLayout, QPainter, QPen, QTextDocument
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.cache_db import CacheDB
+from app.config import AppConfig
+from app.reports_logic import (
+    MONTH_NAMES_RU,
+    available_report_years,
+    build_report_print_html,
+    compute_cartridge_report,
+)
+from app.widgets import UnifiedSelectBox
+
+
+class _VerticalBarChart(QWidget):
+    """Crisp vector QPainter column chart (monthly or daily dynamics) — zero external dependencies."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items: List[Dict[str, Any]] = []
+        self._title: str = ""
+        self.setMinimumHeight(205)
+
+    def set_data(self, items: List[Dict[str, Any]], title: str = "") -> None:
+        self._items = list(items or [])
+        self._title = title
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        p.fillRect(QRectF(0, 0, w, h), QColor("#FFFFFF"))
+
+        pad_l, pad_r, pad_t, pad_b = 34.0, 14.0, 30.0, 28.0
+        chart_w = max(40.0, w - pad_l - pad_r)
+        chart_h = max(40.0, h - pad_t - pad_b)
+
+        # Subtle title + legend
+        f_title = QFont("Segoe UI", 9)
+        f_title.setBold(True)
+        p.setFont(f_title)
+        p.setPen(QColor("#145A32"))
+        p.drawText(QRectF(10, 4, w * 0.65, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+
+        # Legend at top-right
+        f_leg = QFont("Segoe UI", 8)
+        p.setFont(f_leg)
+        leg_x = w - 195.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2E9E5B"))
+        p.drawRoundedRect(QRectF(leg_x, 9, 10, 10), 2, 2)
+        p.setPen(QColor("#34495E"))
+        p.drawText(QRectF(leg_x + 14, 4, 78, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Всего")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#3498DB"))
+        p.drawRoundedRect(QRectF(leg_x + 86, 9, 10, 10), 2, 2)
+        p.setPen(QColor("#34495E"))
+        p.drawText(QRectF(leg_x + 100, 4, 88, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Ремонты")
+
+        if not self._items:
+            p.setPen(QColor("#7F8C8D"))
+            p.drawText(QRectF(0, pad_t, w, chart_h), Qt.AlignmentFlag.AlignCenter, "Нет данных за выбранный период")
+            p.end()
+            return
+
+        max_val = max((int(it.get("total") or 0) for it in self._items), default=0)
+        if max_val <= 0:
+            p.setPen(QColor("#7F8C8D"))
+            p.drawText(QRectF(0, pad_t, w, chart_h), Qt.AlignmentFlag.AlignCenter, "За выбранный период картриджей не было")
+            p.end()
+            return
+
+        # Horizontal grid lines (4 levels)
+        f_axis = QFont("Segoe UI", 8)
+        p.setFont(f_axis)
+        grid_steps = 4
+        for step in range(grid_steps + 1):
+            frac = step / grid_steps
+            y = pad_t + chart_h - frac * chart_h
+            p.setPen(QPen(QColor("#E8EFEA") if step > 0 else QColor("#BDCBC2"), 1.0))
+            p.drawLine(int(pad_l), int(y), int(w - pad_r), int(y))
+            val_lbl = str(int(round(max_val * frac)))
+            p.setPen(QColor("#7F8C8D"))
+            p.drawText(QRectF(2, y - 8, pad_l - 6, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, val_lbl)
+
+        n = len(self._items)
+        slot_w = chart_w / max(1, n)
+        bar_w = max(5.0, min(32.0, slot_w * 0.62))
+        rep_w = max(3.0, bar_w * 0.36)
+
+        f_val = QFont("Segoe UI", 7 if n > 20 else 8)
+        f_val.setBold(True)
+        f_lbl = QFont("Segoe UI", 7 if n > 20 else 8)
+
+        for idx, it in enumerate(self._items):
+            tot = int(it.get("total") or 0)
+            rep = int(it.get("repairs") or 0)
+            cx = pad_l + idx * slot_w + slot_w / 2.0
+            bx = cx - bar_w / 2.0
+
+            if tot > 0:
+                bh = max(3.0, (tot / max_val) * (chart_h - 14.0))
+                by = pad_t + chart_h - bh
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#2E9E5B"))
+                p.drawRoundedRect(QRectF(bx, by, bar_w, bh), 3.0, 3.0)
+
+                if rep > 0:
+                    rh = max(2.0, (rep / max_val) * (chart_h - 14.0))
+                    ry = pad_t + chart_h - rh
+                    p.setBrush(QColor("#3498DB"))
+                    p.drawRoundedRect(QRectF(bx + bar_w - rep_w, ry, rep_w, rh), 2.0, 2.0)
+
+                p.setFont(f_val)
+                p.setPen(QColor("#145A32"))
+                p.drawText(
+                    QRectF(cx - slot_w * 0.55, by - 15, slot_w * 1.1, 14),
+                    Qt.AlignmentFlag.AlignCenter,
+                    str(tot),
+                )
+
+            p.setFont(f_lbl)
+            p.setPen(QColor("#566573"))
+            p.drawText(
+                QRectF(cx - slot_w * 0.55, pad_t + chart_h + 4, slot_w * 1.1, 18),
+                Qt.AlignmentFlag.AlignCenter,
+                str(it.get("label") or ""),
+            )
+
+        p.end()
+
+
+class _HorizontalMasterChart(QWidget):
+    """Crisp vector horizontal bar chart comparing masters for the selected period."""
+
+    BAR_COLORS = ["#198744", "#2E86C1", "#D68910", "#7D3C98", "#16A085", "#C0392B", "#5D6D7E"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._masters: List[Dict[str, Any]] = []
+        self.setMinimumHeight(140)
+
+    def set_data(self, masters: List[Dict[str, Any]]) -> None:
+        self._masters = list(masters or [])
+        needed_h = max(120, 34 + len(self._masters) * 34)
+        self.setMinimumHeight(needed_h)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        p.fillRect(QRectF(0, 0, w, h), QColor("#FFFFFF"))
+
+        f_hdr = QFont("Segoe UI", 9)
+        f_hdr.setBold(True)
+        p.setFont(f_hdr)
+        p.setPen(QColor("#145A32"))
+        p.drawText(QRectF(8, 4, w - 16, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Сравнение по мастерам")
+
+        if not self._masters:
+            p.setPen(QColor("#7F8C8D"))
+            p.drawText(QRectF(0, 26, w, h - 26), Qt.AlignmentFlag.AlignCenter, "Нет данных")
+            p.end()
+            return
+
+        max_tot = max((int(m.get("total") or 0) for m in self._masters), default=1) or 1
+        label_w = 108.0
+        right_w = 68.0
+        track_w = max(50.0, w - label_w - right_w - 16.0)
+        y = 32.0
+
+        f_name = QFont("Segoe UI", 9)
+        f_name.setBold(True)
+        f_val = QFont("Segoe UI", 8.5)
+        f_val.setBold(True)
+
+        for idx, m in enumerate(self._masters):
+            name = str(m.get("master") or "—")
+            tot = int(m.get("total") or 0)
+            pct = float(m.get("share_pct") or 0.0)
+            col = QColor(self.BAR_COLORS[idx % len(self.BAR_COLORS)])
+
+            p.setFont(f_name)
+            p.setPen(QColor("#1C2833"))
+            p.drawText(QRectF(8, y, label_w - 6, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
+
+            # Background track
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#EEF4F0"))
+            p.drawRoundedRect(QRectF(label_w, y + 4, track_w, 16), 5, 5)
+
+            # Filled bar
+            bw = max(6.0, (tot / max_tot) * track_w) if tot > 0 else 0.0
+            if bw > 0:
+                p.setBrush(col)
+                p.drawRoundedRect(QRectF(label_w, y + 4, bw, 16), 5, 5)
+
+            p.setFont(f_val)
+            p.setPen(QColor("#2C3E50"))
+            p.drawText(
+                QRectF(label_w + track_w + 8, y, right_w, 24),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                f"{tot} ({pct:.0f}%)",
+            )
+            y += 32.0
+
+        p.end()
+
+
+class _ReportPrintPreviewDialog(QDialog):
+    """Print / PDF preview dialog for Monthly & Yearly Cartridge Reports."""
+
+    def __init__(self, html: str, default_pdf_name: str, parent=None):
+        super().__init__(parent)
+        self._html = html
+        self._default_pdf = default_pdf_name
+        self.setWindowTitle("Печать отчёта / PDF")
+        self.resize(860, 680)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        browser = QTextBrowser()
+        browser.setHtml(html)
+        browser.setStyleSheet("background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 6px;")
+        root.addWidget(browser, 1)
+
+        btns = QHBoxLayout()
+        b_pdf = QPushButton("Сохранить в PDF...")
+        b_pdf.clicked.connect(self._save_pdf)
+        b_print = QPushButton("Печать...")
+        b_print.setObjectName("PrimaryBtn")
+        b_print.clicked.connect(self._print_now)
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(self.reject)
+        btns.addWidget(b_pdf)
+        btns.addWidget(b_print)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        root.addLayout(btns)
+
+    def _apply_margins(self, printer: QPrinter) -> None:
+        try:
+            printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout.Unit.Millimeter)
+        except Exception:
+            pass
+
+    def _print_now(self) -> None:
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        self._apply_margins(printer)
+        dlg = QPrintDialog(printer, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            doc = QTextDocument()
+            doc.setHtml(self._html)
+            doc.print_(printer)
+            self.accept()
+
+    def _save_pdf(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт в PDF", self._default_pdf, "PDF (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+        printer.setOutputFileName(path)
+        self._apply_margins(printer)
+        doc = QTextDocument()
+        doc.setHtml(self._html)
+        doc.print_(printer)
+        QMessageBox.information(self, "PDF сохранён", f"Отчёт сохранён:\n{path}")
+
+
+class ReportsTab(QWidget):
+    """
+    Password-protected Monthly & Yearly Reports tab («Отчёты»):
+    - Covers Cartridges now (with prepared slot for Equipment/Printers later; NO typography, NO billing, NO COGS/profit).
+    - Write-offs excluded; 'Новый' cartridges count as completed AND added into Refills.
+    """
+
+    def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.cache_db = cache_db
+        self._unlocked: bool = False
+        self._mode: str = "month"  # "month" | "year"
+        self._last_report: Dict[str, Any] = {}
+
+        self._build_ui()
+        self._apply_styles()
+
+    def _expected_password(self) -> str:
+        rep_pwd = str(self.config.get("reports_password") or "").strip()
+        if rep_pwd:
+            return rep_pwd
+        return str(self.config.get("price_password", "1234") or "1234")
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_lock_page())
+        self.stack.addWidget(self._build_report_page())
+        root.addWidget(self.stack, 1)
+
+    def _build_lock_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.addStretch(1)
+
+        card = QFrame()
+        card.setObjectName("ReportLockCard")
+        card.setFixedWidth(390)
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(24, 22, 24, 22)
+        c_lay.setSpacing(12)
+
+        ico_lbl = QLabel("🔒")
+        ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ico_lbl.setStyleSheet("font-size: 28pt; background: transparent;")
+
+        title_lbl = QLabel("Отчёты — вход по паролю")
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet("font-size: 12.5pt; font-weight: 800; color: #145A32; background: transparent;")
+
+        hint_lbl = QLabel("Месячные и годовые итоги по картриджам.\nВведите пароль для открытия статистики.")
+        hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint_lbl.setWordWrap(True)
+        hint_lbl.setStyleSheet("font-size: 9.2pt; color: #566573; background: transparent;")
+
+        self.pwd_edit = QLineEdit()
+        self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pwd_edit.setFixedHeight(32)
+        self.pwd_edit.setPlaceholderText("Введите пароль...")
+        self.pwd_edit.returnPressed.connect(self._try_unlock)
+
+        self.pwd_err_lbl = QLabel("")
+        self.pwd_err_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pwd_err_lbl.setStyleSheet("color: #C0392B; font-size: 8.8pt; font-weight: 600; background: transparent;")
+        self.pwd_err_lbl.setVisible(False)
+
+        btn_open = QPushButton("Открыть отчёты")
+        btn_open.setObjectName("PrimaryBtn")
+        btn_open.setFixedHeight(32)
+        btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open.clicked.connect(self._try_unlock)
+
+        c_lay.addWidget(ico_lbl)
+        c_lay.addWidget(title_lbl)
+        c_lay.addWidget(hint_lbl)
+        c_lay.addWidget(self.pwd_edit)
+        c_lay.addWidget(self.pwd_err_lbl)
+        c_lay.addWidget(btn_open)
+
+        lay.addWidget(card, 0, Qt.AlignmentFlag.AlignCenter)
+        lay.addStretch(1)
+        return page
+
+    def _build_report_page(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(12, 10, 12, 8)
+        root.setSpacing(10)
+
+        # ---- Top Toolbar Card ----
+        top_card = QFrame()
+        top_card.setObjectName("ReportCard")
+        tb = QHBoxLayout(top_card)
+        tb.setContentsMargins(12, 8, 12, 8)
+        tb.setSpacing(8)
+
+        # Section pills (Cartridges active, Equipment placeholder for future printer repair tab)
+        sec_frame = QFrame()
+        sec_frame.setObjectName("ReportSegFrame")
+        sf_lay = QHBoxLayout(sec_frame)
+        sf_lay.setContentsMargins(3, 3, 3, 3)
+        sf_lay.setSpacing(3)
+        btn_cart = QPushButton("Картриджи")
+        btn_cart.setCheckable(True)
+        btn_cart.setChecked(True)
+        btn_cart.setProperty("repSeg", True)
+        btn_cart.setFixedHeight(26)
+        btn_equip = QPushButton("Техника (скоро)")
+        btn_equip.setEnabled(False)
+        btn_equip.setProperty("repSeg", True)
+        btn_equip.setFixedHeight(26)
+        btn_equip.setToolTip("Раздел отчёта по технике появится после добавления модуля ремонта принтеров")
+        sf_lay.addWidget(btn_cart)
+        sf_lay.addWidget(btn_equip)
+
+        # Period mode pills (Месячный / Годовой)
+        mode_frame = QFrame()
+        mode_frame.setObjectName("ReportSegFrame")
+        mf_lay = QHBoxLayout(mode_frame)
+        mf_lay.setContentsMargins(3, 3, 3, 3)
+        mf_lay.setSpacing(3)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.btn_mode_month = QPushButton("Месячный")
+        self.btn_mode_month.setCheckable(True)
+        self.btn_mode_month.setChecked(True)
+        self.btn_mode_month.setProperty("repSeg", True)
+        self.btn_mode_month.setFixedHeight(26)
+        self.btn_mode_month.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_month.clicked.connect(lambda: self._set_mode("month"))
+
+        self.btn_mode_year = QPushButton("Годовой")
+        self.btn_mode_year.setCheckable(True)
+        self.btn_mode_year.setProperty("repSeg", True)
+        self.btn_mode_year.setFixedHeight(26)
+        self.btn_mode_year.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_year.clicked.connect(lambda: self._set_mode("year"))
+
+        self.mode_group.addButton(self.btn_mode_month)
+        self.mode_group.addButton(self.btn_mode_year)
+        mf_lay.addWidget(self.btn_mode_month)
+        mf_lay.addWidget(self.btn_mode_year)
+
+        # Month & Year & File selectors
+        self.month_combo = UnifiedSelectBox(min_width=116, fixed_width=122, accent_hex="#198744")
+        for idx, m_name in enumerate(MONTH_NAMES_RU, start=1):
+            self.month_combo.addItem(m_name, idx)
+        self.month_combo.setCurrentIndex(max(0, datetime.now().month - 1))
+        self.month_combo.currentIndexChanged.connect(lambda _: self.recalculate())
+
+        self.year_combo = UnifiedSelectBox(min_width=86, fixed_width=90, accent_hex="#198744")
+        self.year_combo.currentIndexChanged.connect(lambda _: self.recalculate())
+
+        self.file_combo = UnifiedSelectBox(min_width=126, fixed_width=136, accent_hex="#198744")
+        self.file_combo.currentIndexChanged.connect(lambda _: self.recalculate())
+
+        btn_print = QPushButton("Печать / PDF")
+        btn_print.setFixedHeight(28)
+        btn_print.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_print.clicked.connect(self._open_print_preview)
+
+        btn_chg_pwd = QPushButton("🔑 Пароль")
+        btn_chg_pwd.setFixedHeight(28)
+        btn_chg_pwd.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_chg_pwd.setToolTip("Сменить пароль для входа в раздел «Отчёты»")
+        btn_chg_pwd.clicked.connect(self._change_password)
+
+        btn_lock = QPushButton("🔒 Закрыть")
+        btn_lock.setFixedHeight(28)
+        btn_lock.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_lock.setToolTip("Скрыть отчёты под пароль")
+        btn_lock.clicked.connect(self.lock_reports)
+
+        tb.addWidget(sec_frame)
+        tb.addWidget(mode_frame)
+        tb.addWidget(self.month_combo)
+        tb.addWidget(self.year_combo)
+        tb.addWidget(self.file_combo)
+        tb.addStretch(1)
+        tb.addWidget(btn_print)
+        tb.addWidget(btn_chg_pwd)
+        tb.addWidget(btn_lock)
+        root.addWidget(top_card)
+
+        # ---- Scrollable Analytics Body ----
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        b_lay = QVBoxLayout(body)
+        b_lay.setContentsMargins(0, 0, 2, 10)
+        b_lay.setSpacing(10)
+
+        # Period subtitle
+        self.subtitle_lbl = QLabel("")
+        self.subtitle_lbl.setStyleSheet("color: #5D7366; font-size: 9pt; font-weight: 600; padding-left: 2px;")
+        b_lay.addWidget(self.subtitle_lbl)
+
+        # 4 KPI Summary Cards
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_total_val, self.kpi_total_sub = self._make_kpi_card(kpi_row, "ВСЕГО СДЕЛАНО", "#145A32")
+        self.kpi_refill_val, self.kpi_refill_sub = self._make_kpi_card(kpi_row, "ЗАПРАВКИ (+ НОВЫЕ)", "#198744")
+        self.kpi_repair_val, self.kpi_repair_sub = self._make_kpi_card(kpi_row, "РЕМОНТЫ", "#1B4F72")
+        self.kpi_avg_val, self.kpi_avg_sub = self._make_kpi_card(kpi_row, "СРЕДНЕЕ В ДЕНЬ", "#2C3E50")
+        b_lay.addLayout(kpi_row)
+
+        # Timeline Chart Card
+        chart_card = QFrame()
+        chart_card.setObjectName("ReportCard")
+        cc_lay = QVBoxLayout(chart_card)
+        cc_lay.setContentsMargins(10, 8, 10, 8)
+        self.timeline_chart = _VerticalBarChart()
+        cc_lay.addWidget(self.timeline_chart)
+        b_lay.addWidget(chart_card)
+
+        # Masters Breakdown: Table + Horizontal Comparison Chart
+        masters_row = QHBoxLayout()
+        masters_row.setSpacing(10)
+
+        m_tbl_card = QFrame()
+        m_tbl_card.setObjectName("ReportCard")
+        mt_lay = QVBoxLayout(m_tbl_card)
+        mt_lay.setContentsMargins(12, 10, 12, 10)
+        mt_lay.setSpacing(6)
+        m_hdr = QLabel("Итоги по мастерам")
+        m_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        mt_lay.addWidget(m_hdr)
+
+        self.masters_tbl = QTableWidget(0, 5)
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки (+ нов.)", "Ремонты", "Доля"])
+        self.masters_tbl.verticalHeader().setVisible(False)
+        self.masters_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.masters_tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.masters_tbl.setAlternatingRowColors(True)
+        self.masters_tbl.setMinimumHeight(150)
+        mh = self.masters_tbl.horizontalHeader()
+        mh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3, 4):
+            mh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        mt_lay.addWidget(self.masters_tbl)
+
+        m_chart_card = QFrame()
+        m_chart_card.setObjectName("ReportCard")
+        mc_lay = QVBoxLayout(m_chart_card)
+        mc_lay.setContentsMargins(12, 10, 12, 10)
+        self.masters_chart = _HorizontalMasterChart()
+        mc_lay.addWidget(self.masters_chart)
+
+        masters_row.addWidget(m_tbl_card, 3)
+        masters_row.addWidget(m_chart_card, 2)
+        b_lay.addLayout(masters_row)
+
+        # Yearly Month-by-Month Breakdown Table (visible ONLY in Year mode)
+        self.months_card = QFrame()
+        self.months_card.setObjectName("ReportCard")
+        mo_lay = QVBoxLayout(self.months_card)
+        mo_lay.setContentsMargins(12, 10, 12, 10)
+        mo_lay.setSpacing(6)
+        mo_hdr = QLabel("Разбивка по месяцам года")
+        mo_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        mo_lay.addWidget(mo_hdr)
+
+        self.months_tbl = QTableWidget(0, 4)
+        self.months_tbl.setHorizontalHeaderLabels(["Месяц", "Всего сделано", "Заправки (+ новые)", "Ремонты"])
+        self.months_tbl.verticalHeader().setVisible(False)
+        self.months_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.months_tbl.setAlternatingRowColors(True)
+        self.months_tbl.setMinimumHeight(260)
+        moh = self.months_tbl.horizontalHeader()
+        moh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            moh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        mo_lay.addWidget(self.months_tbl)
+        self.months_card.setVisible(False)
+        b_lay.addWidget(self.months_card)
+
+        # Top Clients & Top Cartridge Models side-by-side
+        tops_row = QHBoxLayout()
+        tops_row.setSpacing(10)
+
+        self.clients_tbl = self._make_top_table_card(tops_row, "Топ клиентов за период", "Клиент")
+        self.models_tbl = self._make_top_table_card(tops_row, "Топ моделей картриджей", "Модель")
+        b_lay.addLayout(tops_row)
+
+        b_lay.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+        return page
+
+    @staticmethod
+    def _make_kpi_card(parent_row: QHBoxLayout, title: str, accent_hex: str):
+        card = QFrame()
+        card.setObjectName("ReportCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+
+        t_lbl = QLabel(title)
+        t_lbl.setStyleSheet("font-size: 8.2pt; font-weight: 700; color: #5D7366; background: transparent;")
+        v_lbl = QLabel("0")
+        v_lbl.setStyleSheet(f"font-size: 19pt; font-weight: 800; color: {accent_hex}; background: transparent;")
+        s_lbl = QLabel("")
+        s_lbl.setStyleSheet("font-size: 8.4pt; color: #566573; background: transparent;")
+
+        lay.addWidget(t_lbl)
+        lay.addWidget(v_lbl)
+        lay.addWidget(s_lbl)
+        parent_row.addWidget(card, 1)
+        return v_lbl, s_lbl
+
+    @staticmethod
+    def _make_top_table_card(parent_row: QHBoxLayout, title: str, col0_title: str) -> QTableWidget:
+        card = QFrame()
+        card.setObjectName("ReportCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        hdr = QLabel(title)
+        hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        lay.addWidget(hdr)
+
+        tbl = QTableWidget(0, 2)
+        tbl.setHorizontalHeaderLabels([col0_title, "Шт."])
+        tbl.verticalHeader().setVisible(False)
+        tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        tbl.setAlternatingRowColors(True)
+        tbl.setMinimumHeight(210)
+        th = tbl.horizontalHeader()
+        th.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        th.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        lay.addWidget(tbl)
+
+        parent_row.addWidget(card, 1)
+        return tbl
+
+    def _apply_styles(self) -> None:
+        self.setStyleSheet(
+            """
+            ReportsTab {
+                background-color: #F0F4F2;
+            }
+            QFrame#ReportLockCard, QFrame#ReportCard {
+                background-color: #FFFFFF;
+                border: 1px solid #C8D8CE;
+                border-radius: 10px;
+            }
+            QFrame#ReportSegFrame {
+                background-color: #EDF6F0;
+                border: 1px solid #C5DDD0;
+                border-radius: 10px;
+            }
+            QFrame#ReportSegFrame QPushButton[repSeg="true"] {
+                background-color: transparent;
+                border: none;
+                border-radius: 8px;
+                padding: 0px 12px;
+                font-size: 9pt;
+                font-weight: 600;
+                color: #2C3E50;
+            }
+            QFrame#ReportSegFrame QPushButton[repSeg="true"]:hover:!checked {
+                background-color: #DCEEE2;
+            }
+            QFrame#ReportSegFrame QPushButton[repSeg="true"]:checked {
+                background-color: #198744;
+                color: #FFFFFF;
+            }
+            QFrame#ReportSegFrame QPushButton[repSeg="true"]:disabled {
+                color: #95A5A6;
+            }
+            """
+        )
+
+    # ==================== PASSWORD GATE ====================
+    def _try_unlock(self) -> None:
+        entered = self.pwd_edit.text()
+        if entered != self._expected_password():
+            self.pwd_err_lbl.setText("Неверный пароль")
+            self.pwd_err_lbl.setVisible(True)
+            self.pwd_edit.selectAll()
+            self.pwd_edit.setFocus()
+            return
+        self.pwd_edit.clear()
+        self.pwd_err_lbl.setVisible(False)
+        self._unlocked = True
+        self.stack.setCurrentIndex(1)
+        self.refresh_controls_and_recalculate()
+
+    def lock_reports(self) -> None:
+        self._unlocked = False
+        self.pwd_edit.clear()
+        self.pwd_err_lbl.setVisible(False)
+        self.stack.setCurrentIndex(0)
+
+    def _change_password(self) -> None:
+        cur_pwd, ok = QInputDialog.getText(
+            self,
+            "Смена пароля отчётов",
+            "Введите текущий пароль:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return
+        if cur_pwd != self._expected_password():
+            QMessageBox.warning(self, "Ошибка", "Текущий пароль введён неверно.")
+            return
+        new_pwd, ok2 = QInputDialog.getText(
+            self,
+            "Смена пароля отчётов",
+            "Введите новый пароль для раздела «Отчёты»:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok2 or not new_pwd.strip():
+            return
+        self.config.set("reports_password", new_pwd.strip())
+        QMessageBox.information(self, "Пароль обновлён", "Новый пароль для отчётов сохранён.")
+
+    def focus_password_if_locked(self) -> None:
+        if not self._unlocked:
+            self.pwd_edit.setFocus()
+
+    # ==================== DATA REFRESH & RENDER ====================
+    def refresh_if_unlocked(self) -> None:
+        if self._unlocked:
+            self.refresh_controls_and_recalculate()
+
+    def refresh_controls_and_recalculate(self) -> None:
+        all_recs = self.cache_db.get_records_for_reports()
+        years = available_report_years(all_recs)
+
+        cur_year = self.year_combo.currentData()
+        self.year_combo.blockSignals(True)
+        self.year_combo.clear()
+        for y in years:
+            self.year_combo.addItem(str(y), y)
+        idx_y = self.year_combo.findData(cur_year)
+        if idx_y >= 0:
+            self.year_combo.setCurrentIndex(idx_y)
+        else:
+            now_y = datetime.now().year
+            idx_now = self.year_combo.findData(now_y)
+            self.year_combo.setCurrentIndex(idx_now if idx_now >= 0 else 0)
+        self.year_combo.blockSignals(False)
+
+        cur_file = self.file_combo.currentData()
+        self.file_combo.blockSignals(True)
+        self.file_combo.clear()
+        self.file_combo.addItem("Все файлы", "")
+        for tbl in self.config.get_tables():
+            self.file_combo.addItem(tbl["name"], tbl["spreadsheet_id"])
+        idx_f = self.file_combo.findData(cur_file)
+        self.file_combo.setCurrentIndex(idx_f if idx_f >= 0 else 0)
+        self.file_combo.blockSignals(False)
+
+        self.recalculate(preloaded_records=all_recs)
+
+    def _set_mode(self, mode: str) -> None:
+        self._mode = "year" if mode == "year" else "month"
+        self.month_combo.setVisible(self._mode == "month")
+        self.months_card.setVisible(self._mode == "year")
+        self.recalculate()
+
+    def recalculate(self, preloaded_records: Optional[List[Dict[str, Any]]] = None) -> None:
+        if not self._unlocked:
+            return
+        file_id = str(self.file_combo.currentData() or "")
+        year = int(self.year_combo.currentData() or datetime.now().year)
+        month = int(self.month_combo.currentData() or datetime.now().month)
+
+        records = preloaded_records if preloaded_records is not None else self.cache_db.get_records_for_reports(file_id=file_id)
+        rep = compute_cartridge_report(
+            records,
+            mode=self._mode,
+            year=year,
+            month=month,
+            file_id=file_id,
+        )
+        self._last_report = rep
+        self._render_report(rep)
+
+    def _render_report(self, rep: Dict[str, Any]) -> None:
+        scope_lbl = self.file_combo.currentText() or "Все файлы"
+        self.subtitle_lbl.setText(
+            f"{rep['period_title']}  •  Журнал: {scope_lbl}  •  «Новый» учтён в заправках, списанные не учитываются"
+        )
+
+        tot = int(rep["total_done"])
+        ref = int(rep["refills_total"])
+        new_c = int(rep["new_count"])
+        rem = int(rep["repairs_total"])
+        rem_pct = round((rem / tot) * 100.0, 1) if tot > 0 else 0.0
+
+        self.kpi_total_val.setText(f"{tot:,}".replace(",", " "))
+        self.kpi_total_sub.setText(f"Лазерные: {rep['laser_count']}  •  Струйные: {rep['inkjet_count']}")
+
+        self.kpi_refill_val.setText(f"{ref:,}".replace(",", " "))
+        self.kpi_refill_sub.setText(f"В том числе новых: {new_c}")
+
+        self.kpi_repair_val.setText(f"{rem:,}".replace(",", " "))
+        self.kpi_repair_sub.setText(f"{rem_pct:.1f}% от всех картриджей")
+
+        self.kpi_avg_val.setText(str(rep["avg_per_day"]))
+        self.kpi_avg_sub.setText(f"Раб. дней: {rep['active_days']}  •  Клиентов: {rep['unique_clients']}")
+
+        chart_title = (
+            f"Динамика по месяцам ({rep['year']} г.)"
+            if rep["mode"] == "year"
+            else f"Динамика по дням ({MONTH_NAMES_RU[rep['month'] - 1]} {rep['year']})"
+        )
+        self.timeline_chart.set_data(rep["timeline"], title=chart_title)
+
+        # Masters table & chart
+        masters = rep["by_master"]
+        self.masters_tbl.setRowCount(len(masters))
+        for r, m in enumerate(masters):
+            self.masters_tbl.setItem(r, 0, QTableWidgetItem(m["master"]))
+
+            it_t = QTableWidgetItem(str(m["total"]))
+            it_t.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            f_b = it_t.font()
+            f_b.setBold(True)
+            it_t.setFont(f_b)
+            self.masters_tbl.setItem(r, 1, it_t)
+
+            ref_txt = f"{m['refills']} (нов.: {m['new_count']})" if m["new_count"] > 0 else str(m["refills"])
+            it_r = QTableWidgetItem(ref_txt)
+            it_r.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.masters_tbl.setItem(r, 2, it_r)
+
+            it_rep = QTableWidgetItem(str(m["repairs"]))
+            it_rep.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.masters_tbl.setItem(r, 3, it_rep)
+
+            it_p = QTableWidgetItem(f"{m['share_pct']:.1f}%")
+            it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.masters_tbl.setItem(r, 4, it_p)
+
+        self.masters_chart.set_data(masters)
+
+        # Yearly 12-month table
+        if rep["mode"] == "year":
+            tl = rep["timeline"]
+            self.months_tbl.setRowCount(len(tl) + 1)
+            for r, b in enumerate(tl):
+                self.months_tbl.setItem(r, 0, QTableWidgetItem(b["full_label"]))
+                for c_idx, key in ((1, "total"), (2, "refills"), (3, "repairs")):
+                    cell = QTableWidgetItem(str(b[key]))
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.months_tbl.setItem(r, c_idx, cell)
+            # Total footer row
+            r_tot = len(tl)
+            for c_idx, val in ((0, "ИТОГО ЗА ГОД"), (1, str(tot)), (2, str(ref)), (3, str(rem))):
+                cell = QTableWidgetItem(val)
+                fb = cell.font()
+                fb.setBold(True)
+                cell.setFont(fb)
+                if c_idx > 0:
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.months_tbl.setItem(r_tot, c_idx, cell)
+
+        # Top clients & models
+        self._fill_top_table(self.clients_tbl, rep["top_clients"])
+        self._fill_top_table(self.models_tbl, rep["top_models"])
+
+    @staticmethod
+    def _fill_top_table(tbl: QTableWidget, items: List[Dict[str, Any]]) -> None:
+        tbl.setRowCount(len(items))
+        for r, it in enumerate(items):
+            tbl.setItem(r, 0, QTableWidgetItem(f"{r + 1}. {it['name']}"))
+            c_it = QTableWidgetItem(str(it["count"]))
+            c_it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            fb = c_it.font()
+            fb.setBold(True)
+            c_it.setFont(fb)
+            tbl.setItem(r, 1, c_it)
+
+    def _open_print_preview(self) -> None:
+        if not self._last_report:
+            self.recalculate()
+        org_name = str(self.config.get("price_print_org", "ЭКСЕЛЕНТ-ПСКОВ") or "ЭКСЕЛЕНТ-ПСКОВ")
+        scope_lbl = self.file_combo.currentText() or "Все файлы"
+        html = build_report_print_html(self._last_report, org_name=org_name, scope_label=scope_lbl)
+        y = self._last_report.get("year", datetime.now().year)
+        if self._mode == "year":
+            pdf_name = f"Отчёт_X-Сервис_{y}.pdf"
+        else:
+            m = int(self._last_report.get("month", datetime.now().month))
+            pdf_name = f"Отчёт_X-Сервис_{y}-{m:02d}.pdf"
+        dlg = _ReportPrintPreviewDialog(html, pdf_name, parent=self)
+        dlg.exec()
