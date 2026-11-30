@@ -167,6 +167,39 @@ class CacheDB:
 
                 CREATE INDEX IF NOT EXISTS idx_chat_peer ON chat_messages(peer_uid, id);
                 CREATE INDEX IF NOT EXISTS idx_chat_unread ON chat_messages(peer_uid, is_read);
+
+                CREATE TABLE IF NOT EXISTS typo_services (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL DEFAULT 'Печать документов',
+                    name TEXT NOT NULL DEFAULT '',
+                    unit TEXT NOT NULL DEFAULT 'шт',
+                    price INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS typo_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_uid TEXT UNIQUE NOT NULL,
+                    order_num INTEGER NOT NULL DEFAULT 0,
+                    client TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    urgent INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    items_json TEXT NOT NULL DEFAULT '[]',
+                    files_json TEXT NOT NULL DEFAULT '[]',
+                    comment TEXT NOT NULL DEFAULT '',
+                    created_by_uid TEXT NOT NULL DEFAULT '',
+                    created_by_name TEXT NOT NULL DEFAULT '',
+                    created_by_avatar TEXT NOT NULL DEFAULT 'cap_master',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_by_name TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    updated_ts REAL NOT NULL DEFAULT 0,
+                    history_json TEXT NOT NULL DEFAULT '[]',
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_typo_orders_status ON typo_orders(deleted, status, order_num);
                 """
             )
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
@@ -1517,3 +1550,379 @@ class CacheDB:
     def clear_chat_history(self, peer_uid: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM chat_messages WHERE peer_uid = ?", (str(peer_uid or "").strip(),))
+
+
+    # ==================== TYPOGRAPHY SERVICES CATALOG ====================
+    def count_typo_services(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM typo_services").fetchone()[0])
+
+    def ensure_default_typo_services_seeded(self) -> bool:
+        if self.count_typo_services() > 0:
+            return False
+        from app.typo_data import DEFAULT_TYPO_SERVICES
+
+        self.replace_all_typo_services(DEFAULT_TYPO_SERVICES)
+        return True
+
+    def get_typo_services(self, category: str = "", query: str = "") -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if category and category != "Все":
+            clauses.append("category = ?")
+            params.append(category)
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM typo_services {where_sql} ORDER BY sort_order ASC, id ASC",
+                params,
+            ).fetchall()
+        q = (query or "").strip().lower()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if q and q not in f"{d.get('category', '')} {d.get('name', '')}".lower():
+                continue
+            out.append(d)
+        return out
+
+    def get_typo_service_categories(self) -> List[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT category, MIN(sort_order) AS ord
+                FROM typo_services
+                WHERE category != ''
+                GROUP BY category
+                ORDER BY ord ASC, category ASC
+                """
+            ).fetchall()
+        return [str(r["category"]) for r in rows]
+
+    def replace_all_typo_services(self, items: List[Dict[str, Any]]) -> int:
+        rows_data = []
+        for idx, it in enumerate(items, start=1):
+            nm = str(it.get("name") or "").strip()
+            if not nm:
+                continue
+            rows_data.append(
+                (
+                    str(it.get("category") or "Печать документов").strip(),
+                    nm,
+                    str(it.get("unit") or "шт").strip() or "шт",
+                    max(0, int(it.get("price") or 0)),
+                    int(it.get("sort_order") or idx * 10),
+                )
+            )
+        with self._connect() as conn:
+            conn.execute("DELETE FROM typo_services")
+            if rows_data:
+                conn.executemany(
+                    "INSERT INTO typo_services (category, name, unit, price, sort_order) VALUES (?, ?, ?, ?, ?)",
+                    rows_data,
+                )
+        return len(rows_data)
+
+    def replace_all_typo_services_if_clean(self, items: List[Dict[str, Any]]) -> Tuple[bool, int]:
+        with self._connect() as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_typo_services'").fetchone()[0])
+            if cnt > 0:
+                return False, int(conn.execute("SELECT COUNT(*) FROM typo_services").fetchone()[0])
+        return True, self.replace_all_typo_services(items)
+
+    def upsert_typo_service(self, item: Dict[str, Any]) -> int:
+        sid = int(item.get("id") or 0)
+        cat = str(item.get("category") or "Печать документов").strip()
+        name = str(item.get("name") or "").strip()
+        unit = str(item.get("unit") or "шт").strip() or "шт"
+        price = max(0, int(item.get("price") or 0))
+        with self._connect() as conn:
+            if sid > 0:
+                cur = conn.execute(
+                    "UPDATE typo_services SET category = ?, name = ?, unit = ?, price = ? WHERE id = ?",
+                    (cat, name, unit, price, sid),
+                )
+                if cur.rowcount > 0:
+                    return sid
+            max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM typo_services").fetchone()[0]
+            cur = conn.execute(
+                "INSERT INTO typo_services (category, name, unit, price, sort_order) VALUES (?, ?, ?, ?, ?)",
+                (cat, name, unit, price, int(max_ord) + 10),
+            )
+            return int(cur.lastrowid)
+
+    def delete_typo_service(self, svc_id: int) -> None:
+        if svc_id <= 0:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM typo_services WHERE id = ?", (int(svc_id),))
+
+    def replace_pending_typo_services_sync(self, main_file_id: str, main_file_name: str) -> None:
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pending_ops WHERE op_type = 'sync_typo_services'")
+            conn.execute(
+                """
+                INSERT INTO pending_ops (op_type, file_id, file_name, sheet_name, local_record_id, payload_json, created_at)
+                VALUES ('sync_typo_services', ?, ?, 'Типография_Услуги', 0, '{}', ?)
+                """,
+                (main_file_id, main_file_name, now_str),
+            )
+
+    def has_pending_typo_services_sync(self) -> bool:
+        with self._connect() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_typo_services'").fetchone()[0]
+            return int(cnt) > 0
+
+    # ==================== TYPOGRAPHY ORDERS (SPLIT-SCREEN QUEUE + LAN P2P) ====================
+    def next_typo_order_num(self) -> int:
+        with self._connect() as conn:
+            max_n = conn.execute("SELECT COALESCE(MAX(order_num), 0) FROM typo_orders").fetchone()[0]
+            return int(max_n) + 1
+
+    @staticmethod
+    def _merge_typo_files_preserving_local(
+        incoming_files: List[Dict[str, Any]],
+        existing_files: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        local_by_uid: Dict[str, str] = {}
+        for ef in existing_files or []:
+            fuid = str(ef.get("file_uid") or "").strip()
+            lp = str(ef.get("local_path") or "").strip()
+            if fuid and lp:
+                local_by_uid[fuid] = lp
+
+        merged: List[Dict[str, Any]] = []
+        for inf in incoming_files or []:
+            if not isinstance(inf, dict):
+                continue
+            item = dict(inf)
+            fuid = str(item.get("file_uid") or "").strip()
+            if not item.get("local_path") and fuid in local_by_uid:
+                item["local_path"] = local_by_uid[fuid]
+            merged.append(item)
+        return merged
+
+    def upsert_typo_order(self, order: Dict[str, Any], from_remote: bool = False) -> Dict[str, Any]:
+        from app.typo_data import normalize_typo_status, parse_json_list
+
+        uid = str(order.get("order_uid") or "").strip() or uuid.uuid4().hex[:14]
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+        now_ts = datetime.now().timestamp()
+
+        with self._connect() as conn:
+            existing_row = conn.execute("SELECT * FROM typo_orders WHERE order_uid = ?", (uid,)).fetchone()
+            existing = dict(existing_row) if existing_row else None
+
+            inc_ts = float(order.get("updated_ts") or now_ts)
+            if from_remote and existing is not None:
+                ex_ts = float(existing.get("updated_ts") or 0.0)
+                # Ignore stale remote snapshot older than our local version
+                if ex_ts > inc_ts + 0.5:
+                    return existing
+
+            items_list = parse_json_list(order.get("items") if "items" in order else order.get("items_json"))
+            raw_files = parse_json_list(order.get("files") if "files" in order else order.get("files_json"))
+            if from_remote:
+                # Never trust a remote peer's local disk path; preserve only OUR own local_path!
+                for rf in raw_files:
+                    rf["local_path"] = ""
+            ex_files = parse_json_list(existing.get("files_json")) if existing else []
+            merged_files = self._merge_typo_files_preserving_local(raw_files, ex_files)
+            history_list = parse_json_list(order.get("history") if "history" in order else order.get("history_json"))
+
+            order_num = int(order.get("order_num") or (existing["order_num"] if existing else 0))
+            if order_num <= 0:
+                max_n = conn.execute("SELECT COALESCE(MAX(order_num), 0) FROM typo_orders").fetchone()[0]
+                order_num = int(max_n) + 1
+
+            status = normalize_typo_status(order.get("status") or (existing["status"] if existing else "new"))
+            rec = {
+                "order_uid": uid,
+                "order_num": order_num,
+                "client": str(order.get("client") or "").strip(),
+                "phone": str(order.get("phone") or "").strip(),
+                "urgent": 1 if order.get("urgent") else 0,
+                "status": status,
+                "items_json": json.dumps(items_list, ensure_ascii=False),
+                "files_json": json.dumps(merged_files, ensure_ascii=False),
+                "comment": str(order.get("comment") or "").strip(),
+                "created_by_uid": str(order.get("created_by_uid") or (existing["created_by_uid"] if existing else "")).strip(),
+                "created_by_name": str(order.get("created_by_name") or (existing["created_by_name"] if existing else "")).strip(),
+                "created_by_avatar": str(order.get("created_by_avatar") or (existing["created_by_avatar"] if existing else "cap_master")).strip() or "cap_master",
+                "created_at": str(order.get("created_at") or (existing["created_at"] if existing else now_str)).strip(),
+                "updated_by_name": str(order.get("updated_by_name") or "").strip(),
+                "updated_at": str(order.get("updated_at") or now_str).strip(),
+                "updated_ts": inc_ts,
+                "history_json": json.dumps(history_list, ensure_ascii=False),
+                "deleted": 1 if order.get("deleted") else 0,
+            }
+
+            conn.execute(
+                """
+                INSERT INTO typo_orders (
+                    order_uid, order_num, client, phone, urgent, status,
+                    items_json, files_json, comment,
+                    created_by_uid, created_by_name, created_by_avatar, created_at,
+                    updated_by_name, updated_at, updated_ts, history_json, deleted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(order_uid) DO UPDATE SET
+                    order_num = excluded.order_num,
+                    client = excluded.client,
+                    phone = excluded.phone,
+                    urgent = excluded.urgent,
+                    status = excluded.status,
+                    items_json = excluded.items_json,
+                    files_json = excluded.files_json,
+                    comment = excluded.comment,
+                    created_by_uid = excluded.created_by_uid,
+                    created_by_name = excluded.created_by_name,
+                    created_by_avatar = excluded.created_by_avatar,
+                    created_at = excluded.created_at,
+                    updated_by_name = excluded.updated_by_name,
+                    updated_at = excluded.updated_at,
+                    updated_ts = excluded.updated_ts,
+                    history_json = excluded.history_json,
+                    deleted = excluded.deleted
+                """,
+                (
+                    rec["order_uid"],
+                    rec["order_num"],
+                    rec["client"],
+                    rec["phone"],
+                    rec["urgent"],
+                    rec["status"],
+                    rec["items_json"],
+                    rec["files_json"],
+                    rec["comment"],
+                    rec["created_by_uid"],
+                    rec["created_by_name"],
+                    rec["created_by_avatar"],
+                    rec["created_at"],
+                    rec["updated_by_name"],
+                    rec["updated_at"],
+                    rec["updated_ts"],
+                    rec["history_json"],
+                    rec["deleted"],
+                ),
+            )
+            if rec["client"] and not is_individual_client(rec["client"]):
+                conn.execute(
+                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
+                    (rec["client"], rec["client"].lower()),
+                )
+        return rec
+
+    def set_typo_file_local_path(self, order_uid: str, file_uid: str, local_path: str) -> Optional[Dict[str, Any]]:
+        from app.typo_data import parse_json_list
+
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM typo_orders WHERE order_uid = ?", (order_uid,)).fetchone()
+            if row is None:
+                return None
+            rec = dict(row)
+            files = parse_json_list(rec.get("files_json"))
+            changed = False
+            for f in files:
+                if str(f.get("file_uid") or "") == str(file_uid or ""):
+                    f["local_path"] = str(local_path or "")
+                    changed = True
+            if changed:
+                new_json = json.dumps(files, ensure_ascii=False)
+                conn.execute(
+                    "UPDATE typo_orders SET files_json = ? WHERE order_uid = ?",
+                    (new_json, order_uid),
+                )
+                rec["files_json"] = new_json
+            return rec
+
+    def get_typo_order(self, order_uid: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM typo_orders WHERE order_uid = ?", (order_uid,)).fetchone()
+            return dict(row) if row else None
+
+    def get_typo_orders(
+        self,
+        status: str = "",
+        query: str = "",
+        include_deleted: bool = False,
+        limit: int = 300,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if not include_deleted:
+            clauses.append("deleted = 0")
+        if status and status in ("new", "in_progress", "done"):
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # Order: active/urgent orders first, newest order_num first
+        sql = (
+            f"SELECT * FROM typo_orders {where_sql} "
+            "ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END ASC, "
+            "urgent DESC, order_num DESC, id DESC LIMIT ?"
+        )
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        q = (query or "").strip().lower()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if q:
+                hay = " ".join(
+                    [
+                        str(d.get("order_num") or ""),
+                        str(d.get("client") or ""),
+                        str(d.get("phone") or ""),
+                        str(d.get("comment") or ""),
+                        str(d.get("items_json") or ""),
+                        str(d.get("files_json") or ""),
+                        str(d.get("created_by_name") or ""),
+                    ]
+                ).lower()
+                if q not in hay:
+                    continue
+            out.append(d)
+        return out
+
+    def get_typo_status_counts(self) -> Dict[str, int]:
+        counts = {"all": 0, "new": 0, "in_progress": 0, "done": 0}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM typo_orders WHERE deleted = 0 GROUP BY status"
+            ).fetchall()
+        for r in rows:
+            st = str(r["status"] or "new")
+            c = int(r["cnt"] or 0)
+            counts["all"] += c
+            if st in counts:
+                counts[st] = c
+        return counts
+
+    def merge_remote_typo_orders(self, orders: List[Dict[str, Any]]) -> int:
+        merged = 0
+        for o in orders or []:
+            if not str(o.get("order_uid") or "").strip():
+                continue
+            self.upsert_typo_order(o, from_remote=True)
+            merged += 1
+        return merged
+
+    def replace_pending_typo_orders_sync(self, main_file_id: str, main_file_name: str) -> None:
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pending_ops WHERE op_type = 'sync_typo_orders'")
+            conn.execute(
+                """
+                INSERT INTO pending_ops (op_type, file_id, file_name, sheet_name, local_record_id, payload_json, created_at)
+                VALUES ('sync_typo_orders', ?, ?, 'Типография', 0, '{}', ?)
+                """,
+                (main_file_id, main_file_name, now_str),
+            )
+
+    def has_pending_typo_orders_sync(self) -> bool:
+        with self._connect() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_typo_orders'").fetchone()[0]
+            return int(cnt) > 0

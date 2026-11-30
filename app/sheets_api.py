@@ -60,7 +60,11 @@ PRICE_HEADERS = [
     "Наш",
     "Себестоимость_JSON",
 ]
-SERVICE_SHEETS = {"Настройки", "Справочники", "Прайс", "Отчёты", DETAILS_SHEET_NAME, COUNTER_SHEET_NAME}
+SERVICE_SHEETS = {
+    "Настройки", "Справочники", "Прайс", "Отчёты",
+    DETAILS_SHEET_NAME, COUNTER_SHEET_NAME,
+    "_История", "_Профили", "Типография", "Типография_Услуги",
+}
 
 WEAR_TEXT_MAP = {
     3: "Отличное",
@@ -1368,6 +1372,233 @@ class SheetsClient:
             )
         return cache_db.merge_remote_audit_events(parsed)
 
+    # ==================== TYPOGRAPHY SHEETS SYNC (Типография + Типография_Услуги) ====================
+    TYPO_SERVICES_SHEET_NAME = "Типография_Услуги"
+    TYPO_SERVICES_HEADERS = ["Категория", "Услуга", "Ед.", "Цена"]
+
+    TYPO_ORDERS_SHEET_NAME = "Типография"
+    TYPO_ORDERS_HEADERS = [
+        "order_uid",
+        "№",
+        "Клиент",
+        "Телефон",
+        "Срочно",
+        "Статус",
+        "Работы_JSON",
+        "Файлы_JSON",
+        "Комментарий",
+        "Создал_UID",
+        "Создал",
+        "Аватар",
+        "Создан",
+        "Обновил",
+        "Обновлён",
+        "updated_ts",
+        "История_JSON",
+        "Удалён",
+    ]
+
+    def ensure_typo_services_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+        try:
+            return _retry_on_quota(lambda: sh.worksheet(self.TYPO_SERVICES_SHEET_NAME))
+        except gspread.WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.TYPO_SERVICES_SHEET_NAME, rows=200, cols=len(self.TYPO_SERVICES_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:D1",
+                    values=[self.TYPO_SERVICES_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    def push_typo_services_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        if not main_table:
+            return 0
+        items = cache_db.get_typo_services()
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_typo_services_sheet(sh)
+        rows_out: List[List[Any]] = [self.TYPO_SERVICES_HEADERS]
+        for it in items:
+            rows_out.append(
+                [
+                    str(it.get("category") or ""),
+                    str(it.get("name") or ""),
+                    str(it.get("unit") or "шт"),
+                    str(int(it.get("price") or 0)),
+                ]
+            )
+        ws.clear()
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A1:D{len(rows_out)}",
+                values=rows_out,
+                value_input_option="USER_ENTERED",
+            )
+        )
+        return len(items)
+
+    def sync_typo_services_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        if not main_table:
+            return 0
+        if cache_db.has_pending_typo_services_sync():
+            return cache_db.count_typo_services()
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_typo_services_sheet(sh)
+        values = _retry_on_quota(lambda: ws.get("A2:D", value_render_option="FORMATTED_VALUE")) or []
+        if not values or all(not any(str(c).strip() for c in r) for r in values):
+            cache_db.ensure_default_typo_services_seeded()
+            return self.push_typo_services_sheet(main_table, cache_db)
+        parsed = []
+        for idx, row in enumerate(values, start=1):
+            padded = list(row) + [""] * max(0, 4 - len(row))
+            name = padded[1].strip()
+            if not name:
+                continue
+            price_digits = re.sub(r"[^0-9]", "", padded[3])
+            parsed.append(
+                {
+                    "category": padded[0].strip() or "Печать документов",
+                    "name": name,
+                    "unit": padded[2].strip() or "шт",
+                    "price": int(price_digits) if price_digits else 0,
+                    "sort_order": idx * 10,
+                }
+            )
+        if parsed:
+            _ok, cnt = cache_db.replace_all_typo_services_if_clean(parsed)
+            return cnt
+        return cache_db.count_typo_services()
+
+    def ensure_typo_orders_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+        try:
+            return _retry_on_quota(lambda: sh.worksheet(self.TYPO_ORDERS_SHEET_NAME))
+        except gspread.WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.TYPO_ORDERS_SHEET_NAME, rows=500, cols=len(self.TYPO_ORDERS_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:R1",
+                    values=[self.TYPO_ORDERS_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    def push_typo_orders_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        from app.typo_data import TYPO_STATUS_LABELS, parse_json_list
+
+        if not main_table:
+            return 0
+        orders = cache_db.get_typo_orders(include_deleted=True, limit=400)
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_typo_orders_sheet(sh)
+
+        rows_out: List[List[Any]] = [self.TYPO_ORDERS_HEADERS]
+        for o in sorted(orders, key=lambda x: int(x.get("order_num") or 0)):
+            # Strip PC-specific local_path before pushing to Google Sheets
+            files_clean = []
+            for f in parse_json_list(o.get("files_json")):
+                fc = dict(f)
+                fc.pop("local_path", None)
+                files_clean.append(fc)
+
+            st_code = str(o.get("status") or "new")
+            rows_out.append(
+                [
+                    str(o.get("order_uid") or ""),
+                    str(int(o.get("order_num") or 0)),
+                    str(o.get("client") or ""),
+                    str(o.get("phone") or ""),
+                    "Да" if o.get("urgent") else "",
+                    TYPO_STATUS_LABELS.get(st_code, "Новый"),
+                    str(o.get("items_json") or "[]"),
+                    json.dumps(files_clean, ensure_ascii=False),
+                    str(o.get("comment") or ""),
+                    str(o.get("created_by_uid") or ""),
+                    str(o.get("created_by_name") or ""),
+                    str(o.get("created_by_avatar") or "cap_master"),
+                    str(o.get("created_at") or ""),
+                    str(o.get("updated_by_name") or ""),
+                    str(o.get("updated_at") or ""),
+                    str(float(o.get("updated_ts") or 0.0)),
+                    str(o.get("history_json") or "[]"),
+                    "1" if o.get("deleted") else "",
+                ]
+            )
+
+        needed = max(len(rows_out) + 50, 200)
+        if ws.row_count < needed:
+            ws.resize(rows=needed, cols=len(self.TYPO_ORDERS_HEADERS))
+        elif ws.col_count < len(self.TYPO_ORDERS_HEADERS):
+            ws.resize(rows=ws.row_count, cols=len(self.TYPO_ORDERS_HEADERS))
+
+        ws.clear()
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A1:R{len(rows_out)}",
+                values=rows_out,
+                value_input_option="RAW",
+            )
+        )
+        return len(orders)
+
+    def sync_typo_orders_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        from app.typo_data import normalize_typo_status
+
+        if not main_table:
+            return 0
+        if cache_db.has_pending_typo_orders_sync():
+            return len(cache_db.get_typo_orders(include_deleted=False))
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.TYPO_ORDERS_SHEET_NAME))
+        except gspread.WorksheetNotFound:
+            return 0
+        values = _retry_on_quota(lambda: ws.get("A2:R", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            return 0
+        parsed: List[Dict[str, Any]] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 18 - len(row))
+            uid = padded[0].strip()
+            if not uid:
+                continue
+            try:
+                onum = int(re.sub(r"[^0-9]", "", padded[1]) or "0")
+            except ValueError:
+                onum = 0
+            try:
+                uts = float(padded[15].strip() or "0")
+            except ValueError:
+                uts = 0.0
+            parsed.append(
+                {
+                    "order_uid": uid,
+                    "order_num": onum,
+                    "client": padded[2].strip(),
+                    "phone": padded[3].strip(),
+                    "urgent": padded[4].strip().lower() in ("да", "1", "true", "yes", "+"),
+                    "status": normalize_typo_status(padded[5]),
+                    "items_json": padded[6].strip() or "[]",
+                    "files_json": padded[7].strip() or "[]",
+                    "comment": padded[8].strip(),
+                    "created_by_uid": padded[9].strip(),
+                    "created_by_name": padded[10].strip(),
+                    "created_by_avatar": padded[11].strip() or "cap_master",
+                    "created_at": padded[12].strip(),
+                    "updated_by_name": padded[13].strip(),
+                    "updated_at": padded[14].strip(),
+                    "updated_ts": uts,
+                    "history_json": padded[16].strip() or "[]",
+                    "deleted": padded[17].strip().lower() in ("1", "да", "true", "yes"),
+                }
+            )
+        return cache_db.merge_remote_typo_orders(parsed)
+
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         ops = cache_db.get_pending_ops()
         if not ops:
@@ -1444,6 +1675,12 @@ class SheetsClient:
                 elif op_type == "upsert_profile":
                     main_tbl = self.config.get_main_table() or tbl
                     self.upsert_remote_profile(main_tbl, payload)
+                elif op_type == "sync_typo_orders":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.push_typo_orders_sheet(main_tbl, cache_db)
+                elif op_type == "sync_typo_services":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.push_typo_services_sheet(main_tbl, cache_db)
 
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1

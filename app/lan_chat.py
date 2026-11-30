@@ -7,15 +7,15 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, Signal
 
-from app.paths import get_chat_files_dir
+from app.paths import get_chat_files_dir, get_typo_order_dir
 
 DEFAULT_CHAT_PORT = 48732
 MAX_HEADER_BYTES = 65536
-MAX_FILE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
+MAX_FILE_BYTES = 200 * 1024 * 1024  # 200 MB cap for print-ready PDFs/photos
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 
 
@@ -65,6 +65,8 @@ class LanChatService(QObject):
 
     message_received = Signal(dict)
     send_finished = Signal(str, bool, str)  # msg_uid, ok, error_msg
+    typo_event_received = Signal(dict)
+    typo_file_downloaded = Signal(str, str, str, bool, str)  # order_uid, file_uid, local_path, ok, error
 
     def __init__(
         self,
@@ -83,6 +85,7 @@ class LanChatService(QObject):
         self._server_sock: Optional[socket.socket] = None
         self._port: int = 0
         self._thread: Optional[threading.Thread] = None
+        self._typo_file_resolver: Optional[Callable[[str, str], Optional[Path]]] = None
 
     @property
     def port(self) -> int:
@@ -91,6 +94,9 @@ class LanChatService(QObject):
     def update_identity(self, user_name: str, user_avatar: str) -> None:
         self._name = (user_name or "").strip() or "Сотрудник"
         self._avatar = (user_avatar or "").strip() or "cap_master"
+
+    def set_typo_file_resolver(self, resolver: Optional[Callable[[str, str], Optional[Path]]]) -> None:
+        self._typo_file_resolver = resolver
 
     def start(self) -> int:
         if self._running:
@@ -163,7 +169,27 @@ class LanChatService(QObject):
             if not hdr_bytes:
                 return
             hdr = json.loads(hdr_bytes.decode("utf-8", errors="replace"))
-            if not isinstance(hdr, dict) or hdr.get("app") != "xservice_chat":
+            if not isinstance(hdr, dict):
+                return
+            app_tag = hdr.get("app")
+
+            # ---- Variant B: Real-time Typography order event push ----
+            if app_tag == "xservice_typo_event":
+                try:
+                    conn.sendall(b'{"ok":true}')
+                except Exception:
+                    pass
+                ev = dict(hdr)
+                ev["sender_ip"] = str(addr[0]) if addr else ""
+                self.typo_event_received.emit(ev)
+                return
+
+            # ---- Variant B: Direct LAN TCP pull for Typography order files ----
+            if app_tag == "xservice_typo_file_req":
+                self._serve_typo_file(conn, hdr)
+                return
+
+            if app_tag != "xservice_chat":
                 return
 
             file_size = int(hdr.get("file_size") or 0)
@@ -315,3 +341,217 @@ class LanChatService(QObject):
                 sock.close()
             except Exception:
                 pass
+
+
+    # ==================== VARIANT B: TYPOGRAPHY LAN P2P EVENTS & FILE PULL ====================
+    def _serve_typo_file(self, conn: socket.socket, hdr: Dict[str, Any]) -> None:
+        order_uid = str(hdr.get("order_uid") or "").strip()
+        file_uid = str(hdr.get("file_uid") or "").strip()
+        req_name = _sanitize_filename(str(hdr.get("file_name") or ""))
+
+        fpath: Optional[Path] = None
+        if self._typo_file_resolver is not None and order_uid and file_uid:
+            try:
+                cand = self._typo_file_resolver(order_uid, file_uid)
+                if cand is not None and Path(cand).is_file():
+                    fpath = Path(cand)
+            except Exception:
+                fpath = None
+
+        # Fallback: look directly inside our local typo_files/<order_uid>/ directory
+        if fpath is None and order_uid:
+            odir = get_typo_order_dir(order_uid)
+            if req_name and (odir / req_name).is_file():
+                fpath = odir / req_name
+            elif file_uid:
+                for p in odir.glob(f"{file_uid}_*"):
+                    if p.is_file():
+                        fpath = p
+                        break
+
+        if fpath is None or not fpath.is_file():
+            err_hdr = json.dumps(
+                {"ok": False, "error": "Файл не найден на компьютере коллеги"},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                conn.sendall(struct.pack("!I", len(err_hdr)))
+                conn.sendall(err_hdr)
+            except Exception:
+                pass
+            return
+
+        fsize = int(fpath.stat().st_size)
+        if fsize > MAX_FILE_BYTES:
+            err_hdr = json.dumps(
+                {"ok": False, "error": "Файл превышает лимит 200 МБ"},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                conn.sendall(struct.pack("!I", len(err_hdr)))
+                conn.sendall(err_hdr)
+            except Exception:
+                pass
+            return
+
+        resp_hdr = json.dumps(
+            {"ok": True, "file_name": fpath.name, "file_size": fsize},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            conn.settimeout(60.0)
+            conn.sendall(struct.pack("!I", len(resp_hdr)))
+            conn.sendall(resp_hdr)
+            with open(fpath, "rb") as fp:
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk:
+                        break
+                    conn.sendall(chunk)
+        except Exception:
+            pass
+
+    def broadcast_typo_event_async(self, peers: List[Dict[str, Any]], event_payload: Dict[str, Any]) -> None:
+        if not peers:
+            return
+        targets = []
+        for p in peers:
+            ip = str(p.get("ip") or "").strip()
+            port = int(p.get("chat_port") or DEFAULT_CHAT_PORT)
+            if ip and port > 0:
+                targets.append((ip, port))
+        if not targets:
+            return
+
+        packet = dict(event_payload)
+        packet["app"] = "xservice_typo_event"
+        packet["sender_uid"] = self._uid
+        packet["sender_name"] = self._name
+        packet["sender_avatar"] = self._avatar
+        hdr_bytes = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+
+        def _worker() -> None:
+            for ip, port in targets:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(3.5)
+                    sock.connect((ip, port))
+                    sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                    sock.sendall(hdr_bytes)
+                    try:
+                        sock.recv(64)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="LanTypoBroadcast", daemon=True).start()
+
+    def download_typo_file_async(
+        self,
+        candidates: List[Tuple[str, int]],
+        order_uid: str,
+        file_uid: str,
+        file_name: str,
+        dest_dir: Optional[Path] = None,
+    ) -> None:
+        t = threading.Thread(
+            target=self._download_typo_file_worker,
+            args=(list(candidates), order_uid, file_uid, file_name, dest_dir or get_typo_order_dir(order_uid)),
+            name="LanTypoFilePull",
+            daemon=True,
+        )
+        t.start()
+
+    def _download_typo_file_worker(
+        self,
+        candidates: List[Tuple[str, int]],
+        order_uid: str,
+        file_uid: str,
+        file_name: str,
+        dest_dir: Path,
+    ) -> None:
+        if not candidates:
+            self.typo_file_downloaded.emit(
+                order_uid, file_uid, "", False, "Коллега с этим файлом сейчас не в сети"
+            )
+            return
+
+        req_hdr = json.dumps(
+            {
+                "app": "xservice_typo_file_req",
+                "order_uid": order_uid,
+                "file_uid": file_uid,
+                "file_name": file_name,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        last_err = "Не удалось подключиться к компьютеру коллеги"
+        for ip, port in candidates:
+            if not ip or port <= 0:
+                continue
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(8.0)
+                sock.connect((ip, int(port)))
+                sock.sendall(struct.pack("!I", len(req_hdr)))
+                sock.sendall(req_hdr)
+
+                sock.settimeout(15.0)
+                len_raw = _recv_exact(sock, 4)
+                if not len_raw:
+                    last_err = "Коллега разорвал соединение"
+                    continue
+                resp_len = struct.unpack("!I", len_raw)[0]
+                if resp_len <= 0 or resp_len > MAX_HEADER_BYTES:
+                    last_err = "Некорректный ответ от коллеги"
+                    continue
+                resp_bytes = _recv_exact(sock, resp_len)
+                if not resp_bytes:
+                    last_err = "Пустой ответ от коллеги"
+                    continue
+                resp = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+                if not resp.get("ok"):
+                    last_err = str(resp.get("error") or "Файл не найден")
+                    continue
+
+                fsize = int(resp.get("file_size") or 0)
+                if fsize < 0 or fsize > MAX_FILE_BYTES:
+                    last_err = "Недопустимый размер файла"
+                    continue
+
+                clean_name = _sanitize_filename(file_name or str(resp.get("file_name") or "file.bin"))
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                target = _unique_target_path(dest_dir, clean_name)
+
+                sock.settimeout(60.0)
+                remaining = fsize
+                with open(target, "wb") as fp:
+                    while remaining > 0:
+                        chunk = sock.recv(min(65536, remaining))
+                        if not chunk:
+                            try:
+                                target.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            raise IOError("Передача файла прервалась")
+                        fp.write(chunk)
+                        remaining -= len(chunk)
+
+                self.typo_file_downloaded.emit(order_uid, file_uid, str(target), True, "")
+                return
+            except Exception as exc:
+                last_err = f"Ошибка скачивания ({exc})"
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        self.typo_file_downloaded.emit(order_uid, file_uid, "", False, last_err)

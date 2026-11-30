@@ -52,3 +52,16 @@ def get_chat_files_dir() -> Path:
     d = get_app_dir() / "chat_files"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def get_typo_files_dir() -> Path:
+    d = get_app_dir() / "typo_files"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_typo_order_dir(order_uid: str) -> Path:
+    safe = "".join(ch for ch in str(order_uid or "order") if ch.isalnum() or ch in ("_", "-"))[:48] or "order"
+    d = get_typo_files_dir() / safe
+    d.mkdir(parents=True, exist_ok=True)
+    return d

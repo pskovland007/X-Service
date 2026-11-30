@@ -39,6 +39,8 @@ from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
 from app.paths import get_icon_ico, get_icon_png
 from app.price_tab import PriceTab
+from app.typo_data import TYPO_STATUS_LABELS
+from app.typo_tab import TypographyTab
 from app.print_dialog import PrintPreviewDialog
 from app.settings_dialog import SettingsDialog
 from app.sheets_api import SheetsClient
@@ -291,6 +293,11 @@ class SyncWorker(QThread):
                     self.sheets.sync_profiles_sheet(main_tbl, self.cache_db)
                 except Exception:
                     pass
+                try:
+                    self.sheets.sync_typo_services_sheet(main_tbl, self.cache_db)
+                    self.sheets.sync_typo_orders_sheet(main_tbl, self.cache_db)
+                except Exception:
+                    pass
 
                 if len(self.config.get_reserved_numbers()) < 5:
                     self.progress.emit("Бронирование локального запаса номеров...")
@@ -419,6 +426,9 @@ class MainWindow(QMainWindow):
         chat_port = self._lan_chat.start()
         self._lan_chat.message_received.connect(self._on_chat_message_received)
         self._lan_chat.send_finished.connect(self._on_chat_send_finished)
+        self._lan_chat.set_typo_file_resolver(self.typo_tab.resolve_local_file_for_peer)
+        self._lan_chat.typo_event_received.connect(self._on_typo_remote_event)
+        self._lan_chat.typo_file_downloaded.connect(self.typo_tab.on_file_downloaded)
 
         self._lan_presence = LanPresenceService(
             user_id=prof["user_id"],
@@ -644,6 +654,12 @@ class MainWindow(QMainWindow):
         self._active_side: str = "left"
 
         self.search_page = self._build_search_tab()
+        self.typo_tab = TypographyTab(self.config, self.cache_db)
+        self.typo_tab.orders_changed.connect(self._on_typo_orders_changed)
+        self.typo_tab.services_changed.connect(self._on_typo_services_changed)
+        self.typo_tab.download_file_requested.connect(self._on_typo_download_file_requested)
+        self.typo_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 6500))
+
         self.price_tab = PriceTab(self.config, self.cache_db)
         self.price_tab.price_changed.connect(self._on_price_changed)
 
@@ -952,7 +968,11 @@ class MainWindow(QMainWindow):
             self._left_widgets.append(emp_tab)
             self.left_tab_bar.addTab(make_color_dot_icon(pal["dot"], size=11), tbl["name"])
 
-        # Right side: Price List (and future Typography tab right next to it!)
+        # Right side: Typography & Price List
+        self.pages_stack.addWidget(self.typo_tab)
+        self._right_widgets.append(self.typo_tab)
+        self.right_tab_bar.addTab("Типография")
+
         self.pages_stack.addWidget(self.price_tab)
         self._right_widgets.append(self.price_tab)
         self.right_tab_bar.addTab("Прайс")
@@ -985,6 +1005,8 @@ class MainWindow(QMainWindow):
     def _tab_key_for_widget(self, w: Optional[QWidget]) -> str:
         if w is self.search_page:
             return "search"
+        if w is self.typo_tab:
+            return "typo"
         if w is self.price_tab:
             return "price"
         if isinstance(w, EmployeeTab):
@@ -1186,6 +1208,7 @@ class MainWindow(QMainWindow):
                 win.update_peer_info(peers_by_uid[uid], online=True)
             else:
                 win.update_peer_info({"uid": uid}, online=False)
+        self.typo_tab.set_online_peers(self._online_peers)
         self._refresh_online_avatars()
 
     def _play_chat_sound(self) -> None:
@@ -1426,6 +1449,7 @@ class MainWindow(QMainWindow):
         self._refresh_filter_combos()
         self._run_search()
         self.price_tab.refresh_all()
+        self.typo_tab.refresh_all()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
@@ -1482,6 +1506,7 @@ class MainWindow(QMainWindow):
         self._run_search()
         if was_full_sync:
             self.price_tab.refresh_all(preserve_state=True)
+            self.typo_tab.refresh_all()
         for tab in self.employee_tabs.values():
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
@@ -1657,6 +1682,53 @@ class MainWindow(QMainWindow):
     def _on_price_changed(self) -> None:
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_typo_orders_changed(self, event_payload: Dict[str, Any]) -> None:
+        self._lan_chat.broadcast_typo_event_async(self._online_peers, event_payload)
+        self._update_status_indicators()
+        self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_typo_services_changed(self) -> None:
+        self._update_status_indicators()
+        self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_typo_download_file_requested(
+        self,
+        order_uid: str,
+        file_uid: str,
+        file_name: str,
+        owner_uid: str,
+    ) -> None:
+        # Prioritize the peer who owns the file, then try any other online colleague (in case they already downloaded it!)
+        candidates = []
+        others = []
+        for p in self._online_peers:
+            ip = str(p.get("ip") or "").strip()
+            port = int(p.get("chat_port") or DEFAULT_CHAT_PORT)
+            if not ip or port <= 0:
+                continue
+            if str(p.get("uid") or "") == str(owner_uid or ""):
+                candidates.append((ip, port))
+            else:
+                others.append((ip, port))
+        candidates.extend(others)
+        self._lan_chat.download_typo_file_async(candidates, order_uid, file_uid, file_name)
+
+    def _on_typo_remote_event(self, event_data: Dict[str, Any]) -> None:
+        saved, action_txt = self.typo_tab.on_remote_order_event(event_data)
+        if not saved:
+            return
+        num = int(saved.get("order_num") or 0)
+        client = str(saved.get("client") or "")
+        st_lbl = TYPO_STATUS_LABELS.get(str(saved.get("status") or "new"), "Новый")
+        sender = str(event_data.get("sender_name") or "Коллега")
+        if saved.get("deleted"):
+            self.statusBar().showMessage(f"Типография: {sender} удалил заказ №{num}", 6000)
+        else:
+            note = action_txt or f"Статус «{st_lbl}»"
+            self.statusBar().showMessage(f"Типография: Заказ №{num} ({client}) — {note} ({sender})", 7500)
+            if saved.get("status") == "done" or "Создал" in action_txt:
+                self._play_chat_sound()
 
     def _on_update_timer_tick(self) -> None:
         if not self._pending_update_path and not self._update_busy:
