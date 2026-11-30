@@ -30,9 +30,13 @@ from app.price_data import (
     CONSTRUCT_REPAIR_PRESETS,
     CONSTRUCT_TYPES_INKJET,
     CONSTRUCT_TYPES_LASER,
+    CONSTRUCT_TYPES_SERVICE,
     DEFAULT_BRANDS_BY_CATEGORY,
+    DEFAULT_PRICE_ITEMS,
     PRICE_CATEGORIES,
     REPAIR_FIELDS,
+    format_service_price,
+    is_service_category,
     parse_repairs_json,
 )
 from app.price_print_dialog import PricePrintDialog
@@ -63,10 +67,16 @@ class _PriceHeaderModel(QAbstractTableModel):
         super().__init__(parent)
         self._headers = ["Картридж", "Модели аппаратов", "Ресурс", "Заправка"]
 
-    def set_meta_title(self, title: str) -> None:
-        if self._headers[2] != title:
-            self._headers[2] = title
-            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 2, 2)
+    def set_category_headers(self, category_code: str) -> None:
+        if is_service_category(category_code):
+            new_h = ["Услуга", "Техника / описание", "Условия", "Цена"]
+        elif category_code == "inkjet":
+            new_h = ["Картридж", "Модели аппаратов", "Объём", "Заправка"]
+        else:
+            new_h = ["Картридж", "Модели аппаратов", "Ресурс", "Заправка"]
+        if self._headers != new_h:
+            self._headers = new_h
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 3)
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0
@@ -293,8 +303,12 @@ class PriceItemEditDialog(QDialog):
         if item and item.get("construct_type"):
             self.construct_edit.setText(str(item["construct_type"]))
         else:
-            is_ink = init_cat == "inkjet"
-            self.construct_edit.setText(CONSTRUCT_TYPES_INKJET[0] if is_ink else CONSTRUCT_TYPES_LASER[0])
+            if is_service_category(init_cat):
+                self.construct_edit.setText(CONSTRUCT_TYPES_SERVICE[0])
+            elif init_cat == "inkjet":
+                self.construct_edit.setText(CONSTRUCT_TYPES_INKJET[0])
+            else:
+                self.construct_edit.setText(CONSTRUCT_TYPES_LASER[0])
 
         self.adjustSize()
         self.resize(max(640, self.sizeHint().width() + 12), self.sizeHint().height() + 6)
@@ -302,16 +316,33 @@ class PriceItemEditDialog(QDialog):
     def _on_category_changed(self) -> None:
         cat = str(self.cat_combo.currentData() or "laser_mono")
         is_ink = cat == "inkjet"
-        self.repairs_box.setVisible(not is_ink)
+        is_svc = is_service_category(cat)
+        self.repairs_box.setVisible(not is_ink and not is_svc)
         self.inkjet_notice.setVisible(is_ink)
-        self.btn_apply_preset.setVisible(not is_ink)
-        self.vol_lbl.setVisible(is_ink)
-        self.vol_edit.setVisible(is_ink)
+        self.btn_apply_preset.setVisible(not is_ink and not is_svc)
+        self.yield_spin.setVisible(not is_svc)
+        self.vol_lbl.setVisible(is_ink or is_svc)
+        self.vol_lbl.setText("Условие:" if is_svc else "Объём:")
+        self.vol_edit.setVisible(is_ink or is_svc)
+        self.vol_edit.setPlaceholderText("от цены / При отказе" if is_svc else "8–15 мл")
         self.orig_lbl.setVisible(is_ink)
         self.refill_orig_spin.setVisible(is_ink)
 
+        if is_svc:
+            self.cart_edit.setPlaceholderText("Название услуги (например: Чистка ноутбука от пыли)")
+            self.printers_edit.setPlaceholderText("К какой технике относится (А4, А3, плоттер, ноутбук...)")
+            ct_items = CONSTRUCT_TYPES_SERVICE
+        elif is_ink:
+            self.cart_edit.setPlaceholderText("Например: PG-445 / HP 121")
+            self.printers_edit.setPlaceholderText("Совместимые принтеры и МФУ через /")
+            ct_items = CONSTRUCT_TYPES_INKJET
+        else:
+            self.cart_edit.setPlaceholderText("Например: CE285A (85A) или Kyocera TK-1200")
+            self.printers_edit.setPlaceholderText("Совместимые принтеры и МФУ через /")
+            ct_items = CONSTRUCT_TYPES_LASER
+
         cur_ct = self.construct_edit.text().strip()
-        self.construct_edit.set_items(CONSTRUCT_TYPES_INKJET if is_ink else CONSTRUCT_TYPES_LASER, keep_text=True)
+        self.construct_edit.set_items(ct_items, keep_text=True)
         if cur_ct:
             self.construct_edit.setText(cur_ct)
 
@@ -345,8 +376,9 @@ class PriceItemEditDialog(QDialog):
     def build_item(self) -> Dict[str, Any]:
         cat = str(self.cat_combo.currentData() or "laser_mono")
         is_ink = cat == "inkjet"
+        is_svc = is_service_category(cat)
         repairs: Dict[str, Dict[str, Any]] = {}
-        if not is_ink:
+        if not is_ink and not is_svc:
             for rkey, (cb, sp, old_cogs) in self._repair_controls.items():
                 repairs[rkey] = {
                     "enabled": cb.isChecked(),
@@ -361,8 +393,8 @@ class PriceItemEditDialog(QDialog):
             "cartridge": self.cart_edit.text().strip(),
             "printers": self.printers_edit.text().strip(),
             "construct_type": self.construct_edit.text().strip(),
-            "yield_pages": int(self.yield_spin.value()),
-            "volume_ml": self.vol_edit.text().strip() if is_ink else "",
+            "yield_pages": 0 if is_svc else int(self.yield_spin.value()),
+            "volume_ml": self.vol_edit.text().strip() if (is_ink or is_svc) else "",
             "refill_price": int(self.refill_spin.value()),
             "refill_orig_price": int(self.refill_orig_spin.value()) if is_ink else 0,
             "refill_cogs": int((self.orig_item or {}).get("refill_cogs") or 0),
@@ -494,9 +526,13 @@ class PriceAccordionRow(QFrame):
         c2_lay.setContentsMargins(6, 0, 10, 0)
         c2_lay.setSpacing(0)
 
+        cat_code = str(item.get("category") or "laser_mono")
+        is_svc = is_service_category(cat_code)
         yld = int(item.get("yield_pages") or 0)
         vol = str(item.get("volume_ml") or "").strip()
-        if item.get("category") == "inkjet" and vol:
+        if is_svc:
+            meta_txt = vol or "—"
+        elif cat_code == "inkjet" and vol:
             meta_txt = vol
         elif yld > 0:
             meta_txt = f"{yld:,} стр.".replace(",", " ")
@@ -507,7 +543,7 @@ class PriceAccordionRow(QFrame):
         meta_lbl.setStyleSheet("QLabel { color: #566573; font-size: 9.5pt; background: transparent; border: none; }")
         c2_lay.addWidget(meta_lbl)
 
-        # Col 3: Heavier Bold Refill Price + Unified Dropdown Arrow
+        # Col 3: Heavier Bold Price + Unified Dropdown Arrow
         self.col3_wrap = QWidget()
         self.col3_wrap.setObjectName("PriceCol3")
         self.col3_wrap.setStyleSheet("QWidget#PriceCol3 { background: transparent; }")
@@ -515,7 +551,10 @@ class PriceAccordionRow(QFrame):
         c3_lay.setContentsMargins(6, 0, 12, 0)
         c3_lay.setSpacing(8)
 
-        price_str = _fmt_price(int(item.get("refill_price") or 0))
+        if is_svc:
+            price_str = format_service_price(int(item.get("refill_price") or 0), str(item.get("construct_type") or ""))
+        else:
+            price_str = _fmt_price(int(item.get("refill_price") or 0))
         price_lbl = QLabel(f"<b>{price_str}</b>")
         price_lbl.setTextFormat(Qt.TextFormat.RichText)
         price_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -627,8 +666,20 @@ class PriceAccordionRow(QFrame):
         pills_host.setStyleSheet("QWidget#RepairPillsHost { background: transparent; }")
         pills_flow = FlowLayout(pills_host, margin=0, h_spacing=8, v_spacing=6)
 
-        is_ink = self.item.get("category") == "inkjet"
-        if is_ink:
+        cat_code = str(self.item.get("category") or "laser_mono")
+        is_ink = cat_code == "inkjet"
+        is_svc = is_service_category(cat_code)
+        if is_svc:
+            sp_txt = format_service_price(int(self.item.get("refill_price") or 0), str(self.item.get("construct_type") or ""))
+            p_lbl = QLabel(f'Стоимость услуги — <b style="font-weight:800;font-size:10pt;">{escape(sp_txt)}</b>')
+            p_lbl.setTextFormat(Qt.TextFormat.RichText)
+            p_lbl.setFixedHeight(28)
+            p_lbl.setStyleSheet(
+                f"QLabel {{ background-color: {self._pal['accent']}; color: #FFFFFF; "
+                f"border: 1px solid {self._pal['accent']}; border-radius: 8px; padding: 0px 12px; font-size: 9.3pt; }}"
+            )
+            pills_flow.addWidget(p_lbl)
+        elif is_ink:
             pills_flow.addWidget(
                 self._make_pill("Заправка (совместимые)", int(self.item.get("refill_price") or 0), primary=True)
             )
@@ -803,11 +854,18 @@ class PriceTab(QWidget):
         self.search_edit.setFixedHeight(32)
         self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
 
-        self.btn_add_model = QPushButton("+ Добавить модель")
+        self.btn_add_model = QPushButton("+ Добавить")
         self.btn_add_model.setObjectName("PrimaryBtn")
         self.btn_add_model.setFixedHeight(32)
         self.btn_add_model.setVisible(False)
         self.btn_add_model.clicked.connect(self._add_new_item)
+
+        self.btn_reload_tpl = QPushButton("↻ Прайс 13.02.26")
+        self.btn_reload_tpl.setFixedHeight(32)
+        self.btn_reload_tpl.setVisible(False)
+        self.btn_reload_tpl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reload_tpl.setToolTip("Обновить цены и добавить все недостающие модели из прайса от 13.02.26")
+        self.btn_reload_tpl.clicked.connect(self._apply_builtin_price_template)
 
         self.btn_lock = QPushButton("🔒 Редактировать")
         self.btn_lock.setFixedHeight(32)
@@ -823,6 +881,7 @@ class PriceTab(QWidget):
         row1.addWidget(cat_frame)
         row1.addWidget(self.search_edit, 1)
         row1.addWidget(self.btn_add_model)
+        row1.addWidget(self.btn_reload_tpl)
         row1.addWidget(self.btn_lock)
         row1.addWidget(self.btn_print)
         tb_lay.addLayout(row1)
@@ -855,7 +914,7 @@ class PriceTab(QWidget):
         lc_lay.setSpacing(0)
 
         self._header_model = _PriceHeaderModel(self)
-        self._header_model.set_meta_title("Объём" if self._active_category == "inkjet" else "Ресурс")
+        self._header_model.set_category_headers(self._active_category)
 
         self.col_header = QHeaderView(Qt.Orientation.Horizontal)
         self.col_header.setObjectName("PriceColHeader")
@@ -933,7 +992,7 @@ class PriceTab(QWidget):
                 background-color: transparent;
                 border: none;
                 border-radius: 10px;
-                padding: 0px 14px;
+                padding: 0px 10px;
                 font-weight: 600;
                 color: {pal['pill_text']};
             }}
@@ -1027,7 +1086,7 @@ class PriceTab(QWidget):
         self._active_brand = ""
         self.config.set("price_last_category", self._active_category, autosave=False)
         self.config.set("price_last_brand", "", autosave=True)
-        self._header_model.set_meta_title("Объём" if category_code == "inkjet" else "Ресурс")
+        self._header_model.set_category_headers(category_code)
         self._apply_styles()
         self._rebuild_brand_pills()
         self._rebuild_list()
@@ -1129,6 +1188,7 @@ class PriceTab(QWidget):
             self.btn_lock.setText("🔒 Редактировать")
             self.btn_lock.setStyleSheet("")
             self.btn_add_model.setVisible(False)
+            self.btn_reload_tpl.setVisible(False)
             for rw in self._row_widgets:
                 rw.set_edit_mode(False)
             return
@@ -1152,8 +1212,47 @@ class PriceTab(QWidget):
             "QPushButton { background-color: #FEF9E7; color: #7D6608; border: 1.5px solid #F4D03F; font-weight: 700; }"
         )
         self.btn_add_model.setVisible(True)
+        self.btn_reload_tpl.setVisible(True)
         for rw in self._row_widgets:
             rw.set_edit_mode(True)
+
+    def _apply_builtin_price_template(self) -> None:
+        if not self._edit_unlocked:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Обновление прайса (13.02.26)")
+        box.setText(
+            f"В обновлённом шаблоне {len(DEFAULT_PRICE_ITEMS)} позиций: все модели картриджей, "
+            f"актуальные цены, редкие бренды в разделе «Прочие», а также разделы "
+            f"«Ремонт оргтехники» и «Ремонт ПК и ноутбуков».\n\n"
+            f"Как применить обновление?"
+        )
+        btn_replace = box.addButton("Заменить весь прайс (актуальные цены)", QMessageBox.ButtonRole.AcceptRole)
+        btn_merge = box.addButton("Только добавить недостающие", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_replace:
+            cnt = self.cache_db.replace_all_price_items(DEFAULT_PRICE_ITEMS)
+            self._notify_price_changed()
+            self.refresh_all(preserve_state=False)
+            QMessageBox.information(
+                self,
+                "Прайс обновлён",
+                f"Загружено {cnt} актуальных позиций и отправлено на синхронизацию в Google Таблицу.",
+            )
+        elif clicked == btn_merge:
+            added = self.cache_db.merge_missing_price_items(DEFAULT_PRICE_ITEMS)
+            if added > 0:
+                self._notify_price_changed()
+                self.refresh_all(preserve_state=True)
+            QMessageBox.information(
+                self,
+                "Прайс дополнен",
+                f"Добавлено новых позиций: {added}."
+                + (" Изменения отправлены в Google Таблицу." if added > 0 else " Все модели уже есть в прайсе."),
+            )
 
     def _add_new_item(self) -> None:
         if not self._edit_unlocked:
@@ -1172,7 +1271,7 @@ class PriceTab(QWidget):
             self._active_category = new_item["category"]
             self.config.set("price_last_category", self._active_category)
             self._cat_btns[self._active_category].setChecked(True)
-            self._header_model.set_meta_title("Объём" if self._active_category == "inkjet" else "Ресурс")
+            self._header_model.set_category_headers(self._active_category)
             self._notify_price_changed()
             self.refresh_all(preserve_state=True, expand_key=_item_key(new_item))
 
@@ -1189,7 +1288,7 @@ class PriceTab(QWidget):
                 self._active_category = updated["category"]
                 self.config.set("price_last_category", self._active_category)
                 self._cat_btns[self._active_category].setChecked(True)
-                self._header_model.set_meta_title("Объём" if self._active_category == "inkjet" else "Ресурс")
+                self._header_model.set_category_headers(self._active_category)
             self._notify_price_changed()
             self.refresh_all(preserve_state=True, expand_key=_item_key(updated))
 
