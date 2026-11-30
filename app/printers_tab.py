@@ -1,0 +1,1909 @@
+import re
+from datetime import datetime
+from html import escape
+from typing import Any, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QDate,
+    QEvent,
+    QMarginsF,
+    QModelIndex,
+    QPoint,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPageLayout, QTextDocument
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QTableView,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.cache_db import CacheDB, is_individual_client
+from app.config import AppConfig
+from app.date_utils import date_sort_key, normalize_date_str
+from app.employee_tab import resolve_ctrl_shortcut_key
+from app.table_prefs import DENSITY_ROW_HEIGHT
+from app.table_settings_dialog import TableSettingsDialog
+from app.themes import get_theme_palette
+from app.widgets import (
+    FL_DISPLAY,
+    ROLE_CLIENT_GROUP_PARITY,
+    ROLE_COMMENT,
+    ROLE_IS_BILLED,
+    ROLE_IS_END_CLIENT,
+    ROLE_IS_NEW_CLIENT,
+    ROLE_IS_NEW_DAY,
+    ROLE_PENDING,
+    ROLE_WEAR,
+    ArrowTabNavigator,
+    CalendarJumpButton,
+    LiveSearchBox,
+    RepairPopupButton,
+    StyledTableDelegate,
+    TableGearOverlay,
+    UnifiedDatePicker,
+    UnifiedSelectBox,
+    parse_flexible_date,
+    setup_persistent_header,
+)
+
+PRINTER_SEARCH_PALETTE = {
+    "bg": "#EEF4F8",
+    "card": "#F5FAFD",
+    "border": "#BDD4E3",
+    "header": "#1B4F72",
+    "header_sep": "#2874A6",
+    "accent": "#2874A6",
+    "accent_hover": "#1F618D",
+    "selection": "#D6EAF8",
+    "selection_text": "#1B4F72",
+    "dot": "#3498DB",
+}
+
+
+def evaluate_cost_sum(cost_raw: str) -> int:
+    """Safely sums cost expressions like '1200+1500+300' or '800+' -> int rubles."""
+    s = str(cost_raw or "").strip()
+    if not s:
+        return 0
+    total = 0
+    for part in s.replace(",", ".").split("+"):
+        m = re.search(r"\d+(?:\.\d+)?", part)
+        if m:
+            try:
+                total += int(round(float(m.group(0))))
+            except ValueError:
+                pass
+    return total
+
+
+def format_rub_int(val: int) -> str:
+    n = int(val or 0)
+    return f"{n:,} ₽".replace(",", " ")
+
+
+def build_printers_print_html(rows: List[Dict[str, Any]], title: str = "Журнал ремонта техники") -> str:
+    today_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    total_cost = sum(evaluate_cost_sum(str(r.get("cost") or "")) for r in rows)
+    tr_list = []
+    for idx, r in enumerate(rows):
+        bg = "#F7FBFD" if idx % 2 == 1 else "#FFFFFF"
+        td = f"padding:4px 6px;border-bottom:1px solid #D6E4EC;font-size:8.4pt;background:{bg};vertical-align:top;"
+        client = str(r.get("client") or "")
+        if is_individual_client(client):
+            client = FL_DISPLAY
+        cost_raw = str(r.get("cost") or "").strip()
+        tr_list.append(
+            f"<tr>"
+            f"<td style='{td}'><b>{escape(client)}</b></td>"
+            f"<td style='{td}'>{escape(str(r.get('device') or ''))}</td>"
+            f"<td style='{td}font-family:Consolas,monospace;font-size:8pt;'>{escape(str(r.get('serial') or ''))}</td>"
+            f"<td style='{td}text-align:right;'>{escape(str(r.get('counter') or ''))}</td>"
+            f"<td style='{td}'>{escape(str(r.get('work') or ''))}</td>"
+            f"<td style='{td}text-align:center;'>{escape(str(r.get('master') or ''))}</td>"
+            f"<td style='{td}text-align:center;white-space:nowrap;'>{escape(normalize_date_str(str(r.get('date_str') or '')))}</td>"
+            f"<td style='{td}text-align:right;white-space:nowrap;font-weight:bold;color:#1B4F72;'>{escape(cost_raw)}</td>"
+            f"</tr>"
+        )
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>body {{ font-family: "Segoe UI", Arial, sans-serif; color: #1C2833; margin: 0; padding: 6px 8px; }}</style>
+</head><body>
+  <div style="font-size:12.5pt;font-weight:bold;color:#1B4F72;margin-bottom:2px;">{escape(title)}</div>
+  <div style="font-size:8.3pt;color:#566573;margin-bottom:8px;">
+    Записей: <b>{len(rows)}</b> &nbsp;•&nbsp; Сумма стоимостей: <b>{format_rub_int(total_cost)}</b> &nbsp;•&nbsp; Сформировано: {today_str}
+  </div>
+  <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
+    <thead>
+      <tr>
+        <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Клиент</th>
+        <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Техника</th>
+        <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">S/n</th>
+        <th style="text-align:right;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Счётчик</th>
+        <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Вып. работа</th>
+        <th style="text-align:center;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Мастер</th>
+        <th style="text-align:center;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Дата</th>
+        <th style="text-align:right;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Стоимость</th>
+      </tr>
+    </thead>
+    <tbody>{"".join(tr_list)}</tbody>
+  </table>
+</body></html>"""
+
+
+class PrinterPrintPreviewDialog(QDialog):
+    def __init__(self, rows: List[Dict[str, Any]], title: str = "Ремонт техники", parent=None):
+        super().__init__(parent)
+        self._html = build_printers_print_html(rows, title=title)
+        self.setWindowTitle("Печать журнала техники / PDF")
+        self.resize(940, 680)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        browser = QTextBrowser()
+        browser.setHtml(self._html)
+        browser.setStyleSheet("background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 6px;")
+        root.addWidget(browser, 1)
+
+        btns = QHBoxLayout()
+        b_pdf = QPushButton("Сохранить в PDF...")
+        b_pdf.clicked.connect(self._save_pdf)
+        b_print = QPushButton("Печать...")
+        b_print.setObjectName("PrimaryBtn")
+        b_print.clicked.connect(self._print_now)
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(self.reject)
+        btns.addWidget(b_pdf)
+        btns.addWidget(b_print)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        root.addLayout(btns)
+
+    @staticmethod
+    def _configure_printer(printer: QPrinter) -> None:
+        try:
+            printer.setPageOrientation(QPageLayout.Orientation.Landscape)
+            printer.setPageMargins(QMarginsF(8, 8, 8, 8), QPageLayout.Unit.Millimeter)
+        except Exception:
+            pass
+
+    def _print_now(self) -> None:
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        self._configure_printer(printer)
+        dlg = QPrintDialog(printer, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            doc = QTextDocument()
+            doc.setHtml(self._html)
+            doc.print_(printer)
+            self.accept()
+
+    def _save_pdf(self) -> None:
+        default_name = f"Принтеры_{datetime.now().strftime('%Y-%m-%d')}.pdf"
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить журнал техники в PDF", default_name, "PDF (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+        printer.setOutputFileName(path)
+        self._configure_printer(printer)
+        doc = QTextDocument()
+        doc.setHtml(self._html)
+        doc.print_(printer)
+        QMessageBox.information(self, "PDF сохранён", f"Файл сохранён:\n{path}")
+
+
+class PrinterInfoDialog(QDialog):
+    """View / Edit / Delete dialog for a single equipment repair record."""
+
+    show_serial_history_requested = Signal(str)
+    record_edited = Signal(dict)
+    delete_requested = Signal(dict)
+
+    def __init__(
+        self,
+        record: Dict[str, Any],
+        config: AppConfig,
+        cache_db: CacheDB,
+        can_edit: bool = True,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.record = dict(record)
+        self.config = config
+        self.cache_db = cache_db
+        self.can_edit = bool(can_edit) and not bool(record.get("is_archive"))
+
+        sn_title = f"S/n {record.get('serial')}" if record.get("serial") else "без S/n"
+        self.setWindowTitle(f"Техника — {record.get('device') or 'Запись'} ({sn_title})")
+        self.resize(620, 460)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_view_page())
+        self.stack.addWidget(self._build_edit_page())
+        root.addWidget(self.stack, 1)
+
+    @staticmethod
+    def _val_lbl(html: str, wrap: bool = False) -> QLabel:
+        lbl = QLabel(html)
+        lbl.setWordWrap(wrap)
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        return lbl
+
+    def _build_view_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        loc = QLabel(
+            f"<b>{escape(str(self.record.get('file_name') or 'Принтеры'))}</b> / лист "
+            f"<b>{escape(str(self.record.get('sheet_name') or ''))}</b> "
+            f"(строка {self.record.get('row_num') or '?'})"
+        )
+        loc.setStyleSheet("color: #566573;")
+        top.addWidget(loc, 1)
+
+        if self.record.get("is_archive"):
+            ro = QLabel("🔒 Только чтение (архив)")
+            ro.setStyleSheet(
+                "background: #EAECEE; color: #566573; font-weight: 600; padding: 2px 8px; border-radius: 4px;"
+            )
+            top.addWidget(ro)
+        if self.record.get("pending"):
+            pend = QLabel("Ожидает отправки")
+            pend.setStyleSheet(
+                "background: #FEF5E7; color: #B9770E; border: 1px solid #F5B041; "
+                "font-weight: 600; padding: 2px 8px; border-radius: 4px;"
+            )
+            top.addWidget(pend)
+        lay.addLayout(top)
+
+        card = QFrame()
+        card.setObjectName("FormCard")
+        form = QFormLayout(card)
+        form.setSpacing(8)
+        form.setContentsMargins(14, 12, 14, 12)
+
+        client = str(self.record.get("client") or "—")
+        if is_individual_client(client):
+            client = FL_DISPLAY
+        cost_raw = str(self.record.get("cost") or "").strip()
+        cost_sum = evaluate_cost_sum(cost_raw)
+        if cost_raw and "+" in cost_raw and cost_sum > 0:
+            cost_disp = f"<b>{escape(cost_raw)}</b>  =  <b>{format_rub_int(cost_sum)}</b>"
+        elif cost_raw:
+            cost_disp = f"<b>{escape(cost_raw)}</b>"
+        else:
+            cost_disp = "—"
+
+        form.addRow("Клиент:", self._val_lbl(f"<b>{escape(client)}</b>"))
+        form.addRow("Принтер / Техника:", self._val_lbl(f"<b>{escape(str(self.record.get('device') or '—'))}</b>"))
+        form.addRow(
+            "S/n и Счётчик:",
+            self._val_lbl(
+                f"S/n: <b>{escape(str(self.record.get('serial') or '—'))}</b>  •  "
+                f"Счётчик: <b>{escape(str(self.record.get('counter') or '—'))}</b>"
+            ),
+        )
+        form.addRow("Вып. работа:", self._val_lbl(escape(str(self.record.get("work") or "—")), wrap=True))
+        form.addRow(
+            "Мастер и дата:",
+            self._val_lbl(
+                f"<b>{escape(str(self.record.get('master') or '—'))}</b>  •  "
+                f"{escape(normalize_date_str(str(self.record.get('date_str') or '—')))}"
+            ),
+        )
+        form.addRow("Время (ч):", self._val_lbl(escape(str(self.record.get("work_time") or "—"))))
+        form.addRow("Стоимость:", self._val_lbl(cost_disp))
+        lay.addWidget(card)
+        lay.addStretch(1)
+
+        btns = QHBoxLayout()
+        sn = str(self.record.get("serial") or "").strip()
+        if sn:
+            b_hist = QPushButton(f"Вся история S/n {sn}")
+            b_hist.clicked.connect(self._jump_serial_history)
+            btns.addWidget(b_hist)
+
+        if self.can_edit:
+            b_ed = QPushButton("Редактировать")
+            b_ed.clicked.connect(lambda: self.stack.setCurrentIndex(1))
+            btns.addWidget(b_ed)
+
+            b_del = QPushButton("Удалить запись")
+            b_del.setStyleSheet(
+                "QPushButton { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; font-weight: 600; }"
+                "QPushButton:hover { background: #FADBD8; }"
+            )
+            b_del.clicked.connect(self._request_delete)
+            btns.addWidget(b_del)
+
+        btns.addStretch(1)
+        b_close = QPushButton("Закрыть")
+        b_close.setObjectName("PrimaryBtn")
+        b_close.clicked.connect(self.accept)
+        btns.addWidget(b_close)
+        lay.addLayout(btns)
+        return page
+
+    def _build_edit_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        card = QFrame()
+        card.setObjectName("FormCard")
+        form = QFormLayout(card)
+        form.setSpacing(8)
+        form.setContentsMargins(12, 10, 12, 10)
+
+        self.ed_client = LiveSearchBox(
+            placeholder="Организация, квитанция а00... или Физ. лицо...",
+            pinned_items=[FL_DISPLAY],
+            select_all_on_focus=True,
+            open_on_empty_click=True,
+        )
+        self.ed_client.set_items(self.cache_db.get_all_orgs(by_frequency=True), keep_text=False)
+        cl = str(self.record.get("client") or "")
+        self.ed_client.setText(FL_DISPLAY if is_individual_client(cl) else cl)
+
+        self.ed_device = LiveSearchBox(placeholder="Модель принтера / МФУ / ПК...", select_all_on_focus=True)
+        self.ed_device.set_items(self.cache_db.get_all_devices(by_frequency=True), keep_text=False)
+        self.ed_device.setText(str(self.record.get("device") or ""))
+
+        self.ed_serial = QLineEdit(str(self.record.get("serial") or ""))
+        self.ed_serial.setFixedHeight(28)
+        self.ed_counter = QLineEdit(str(self.record.get("counter") or ""))
+        self.ed_counter.setFixedHeight(28)
+        self.ed_work = QLineEdit(str(self.record.get("work") or ""))
+        self.ed_work.setFixedHeight(28)
+        self.ed_master = QLineEdit(str(self.record.get("master") or ""))
+        self.ed_master.setFixedHeight(28)
+        self.ed_master.setPlaceholderText("Один мастер или двое через запятую")
+        self.ed_date = QLineEdit(normalize_date_str(str(self.record.get("date_str") or "")))
+        self.ed_date.setFixedHeight(28)
+        self.ed_date.setMaximumWidth(120)
+        self.ed_time = QLineEdit(str(self.record.get("work_time") or ""))
+        self.ed_time.setFixedHeight(28)
+        self.ed_time.setMaximumWidth(100)
+        self.ed_cost = QLineEdit(str(self.record.get("cost") or ""))
+        self.ed_cost.setFixedHeight(28)
+        self.ed_cost.setPlaceholderText("Например: 1200 или 1200+1500")
+
+        form.addRow("Клиент:", self.ed_client)
+        form.addRow("Техника:", self.ed_device)
+        form.addRow("S/n:", self.ed_serial)
+        form.addRow("Счётчик:", self.ed_counter)
+        form.addRow("Вып. работа:", self.ed_work)
+        form.addRow("Мастер:", self.ed_master)
+        form.addRow("Дата:", self.ed_date)
+        form.addRow("Время (ч):", self.ed_time)
+        form.addRow("Стоимость:", self.ed_cost)
+        lay.addWidget(card)
+        lay.addStretch(1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_back = QPushButton("Отмена")
+        b_back.clicked.connect(lambda: self.stack.setCurrentIndex(0))
+        b_save = QPushButton("Сохранить изменения")
+        b_save.setObjectName("PrimaryBtn")
+        b_save.clicked.connect(self._save_edits)
+        btns.addWidget(b_back)
+        btns.addWidget(b_save)
+        lay.addLayout(btns)
+        return page
+
+    def _jump_serial_history(self) -> None:
+        sn = str(self.record.get("serial") or "").strip()
+        if sn:
+            self.show_serial_history_requested.emit(sn)
+            self.accept()
+
+    def _request_delete(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Удаление записи",
+            "Удалить эту запись по технике? (Отменить можно по Ctrl+Z)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.delete_requested.emit(dict(self.record))
+            self.accept()
+
+    def _save_edits(self) -> None:
+        client = self.ed_client.text().strip()
+        device = self.ed_device.text().strip()
+        work = self.ed_work.text().strip()
+        if not client or not work:
+            QMessageBox.warning(self, "Проверка", "Укажите Клиента и выполненную работу.")
+            return
+        updated = dict(self.record)
+        updated["client"] = FL_DISPLAY if is_individual_client(client) else client
+        updated["device"] = device
+        updated["serial"] = self.ed_serial.text().strip()
+        updated["counter"] = self.ed_counter.text().strip()
+        updated["work"] = work
+        updated["master"] = self.ed_master.text().strip()
+        updated["date_str"] = normalize_date_str(self.ed_date.text().strip())
+        updated["work_time"] = self.ed_time.text().strip()
+        updated["cost"] = self.ed_cost.text().strip()
+        self.record_edited.emit(updated)
+        self.accept()
+
+
+class PrintersTableModel(QAbstractTableModel):
+    BASE_HEADERS = ["Клиент", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Дата", "Время", "Стоимость"]
+    SEARCH_HEADERS = ["Лист"] + BASE_HEADERS
+
+    def __init__(self, prefs: Dict[str, Any], show_sheet_col: bool = False, parent=None):
+        super().__init__(parent)
+        self._show_sheet_col = bool(show_sheet_col)
+        self.HEADERS = self.SEARCH_HEADERS if self._show_sheet_col else self.BASE_HEADERS
+        self._rows: List[Dict[str, Any]] = []
+        self._meta: List[Dict[str, Any]] = []
+        self._prefs: Dict[str, Any] = prefs
+
+    def set_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._prefs = prefs
+        if self._rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, len(self.HEADERS) - 1))
+
+    def set_rows(self, rows: List[Dict[str, Any]]) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        self._recompute_meta()
+        self.endResetModel()
+
+    def _recompute_meta(self) -> None:
+        meta: List[Dict[str, Any]] = []
+        parity = 0
+        prev_day = ""
+        prev_sheet = ""
+        for i, rec in enumerate(self._rows):
+            sh = str(rec.get("sheet_name") or "")
+            d_key = date_sort_key(str(rec.get("date_str") or ""))
+            is_new_day = (i > 0) and (
+                (self._show_sheet_col and sh != prev_sheet) or (bool(d_key and prev_day and d_key != prev_day))
+            )
+            if is_new_day:
+                parity = 0
+            elif i > 0:
+                parity = 1 - parity
+            meta.append(
+                {
+                    "is_new_day": is_new_day,
+                    "is_new_client": True,
+                    "is_end_client": True,
+                    "parity": parity,
+                }
+            )
+            prev_day = d_key
+            prev_sheet = sh
+        self._meta = meta
+
+    def is_new_day_row(self, row: int) -> bool:
+        if 0 <= row < len(self._meta):
+            return bool(self._meta[row]["is_new_day"])
+        return False
+
+    def all_rows(self) -> List[Dict[str, Any]]:
+        return list(self._rows)
+
+    def row_at(self, row: int) -> Optional[Dict[str, Any]]:
+        if 0 <= row < len(self._rows):
+            return self._rows[row]
+        return None
+
+    def find_first_row_for_qdate(self, target: QDate) -> int:
+        if not target or not target.isValid() or not self._rows:
+            return -1
+        for i, rec in enumerate(self._rows):
+            qd = parse_flexible_date(str(rec.get("date_str") or ""))
+            if qd and qd == target:
+                return i
+        best_idx = -1
+        best_diff = 10**9
+        for i, rec in enumerate(self._rows):
+            qd = parse_flexible_date(str(rec.get("date_str") or ""))
+            if qd:
+                diff = abs(qd.daysTo(target))
+                if diff < best_diff:
+                    best_diff = diff
+                    best_idx = i
+        return best_idx
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return len(self.HEADERS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        r_idx = index.row()
+        rec = self._rows[r_idx]
+        m = self._meta[r_idx] if r_idx < len(self._meta) else {}
+        col = index.column()
+        c_off = 1 if self._show_sheet_col else 0
+
+        if role == Qt.ItemDataRole.DisplayRole:
+            if self._show_sheet_col and col == 0:
+                return rec.get("sheet_name", "")
+            bcol = col - c_off
+            if bcol == 0:
+                cl = str(rec.get("client") or "").strip()
+                return FL_DISPLAY if is_individual_client(cl) else cl
+            if bcol == 1:
+                return rec.get("device", "")
+            if bcol == 2:
+                return rec.get("serial", "")
+            if bcol == 3:
+                return rec.get("counter", "")
+            if bcol == 4:
+                return rec.get("work", "")
+            if bcol == 5:
+                return rec.get("master", "")
+            if bcol == 6:
+                return normalize_date_str(str(rec.get("date_str") or ""))
+            if bcol == 7:
+                return rec.get("work_time", "")
+            if bcol == 8:
+                return rec.get("cost", "")
+            return ""
+
+        if role == Qt.ItemDataRole.FontRole:
+            scale = max(0.85, min(1.4, float(self._prefs.get("scale_pct", 100)) / 100.0))
+            pt = max(8.0, round(10.0 * scale, 1))
+            bcol = col - c_off
+            family = (
+                "Consolas"
+                if (bcol == 2 and self._prefs.get("mono_number", False))
+                else str(self._prefs.get("font_family", "Segoe UI"))
+            )
+            f = QFont(family)
+            f.setPointSizeF(pt)
+            if bcol == 8:
+                f.setBold(True)
+            return f
+
+        if role == ROLE_IS_NEW_DAY:
+            return bool(m.get("is_new_day", False))
+        if role == ROLE_IS_NEW_CLIENT:
+            return bool(m.get("is_new_client", True))
+        if role == ROLE_IS_END_CLIENT:
+            return bool(m.get("is_end_client", True))
+        if role == ROLE_CLIENT_GROUP_PARITY:
+            return int(m.get("parity", 0))
+        if role == ROLE_IS_BILLED:
+            return False
+        if role == ROLE_COMMENT:
+            return ""
+        if role == ROLE_WEAR:
+            return 0
+        if role == ROLE_PENDING:
+            return bool(rec.get("pending"))
+
+        if role == Qt.ItemDataRole.ForegroundRole:
+            bcol = col - c_off
+            if rec.get("pending"):
+                return QBrush(QColor("#7D6608"))
+            if bcol == 8:
+                return QBrush(QColor("#1B4F72"))
+
+        if role == Qt.ItemDataRole.ToolTipRole:
+            bcol = col - c_off
+            if bcol == 8:
+                c_raw = str(rec.get("cost") or "").strip()
+                if "+" in c_raw:
+                    s_val = evaluate_cost_sum(c_raw)
+                    if s_val > 0:
+                        return f"{c_raw} = {format_rub_int(s_val)}"
+            if bcol == 4:
+                return str(rec.get("work") or "") or None
+        return None
+
+
+class PrintersTab(QWidget):
+    """
+    Equipment / Printers Repair Journal Tab («Принтеры»):
+    - Built in the exact X-Service visual style (3-row entry form, sheet switcher, read-only archive badge)
+    - Historical sheet ('Принтеры', 2009-2026) is strictly Read-Only archive
+    - New entries write to the active year sheet (2027) and sync to Google Sheets
+    """
+
+    request_flush_queue = Signal()
+    request_sync_printers = Signal()
+    request_push_lists = Signal()
+    request_serial_history = Signal(str)
+    status_message = Signal(str)
+    data_changed = Signal()
+
+    ARCHIVE_VIEW_LIMIT = 2500
+
+    def __init__(
+        self,
+        table_cfg: Dict[str, Any],
+        config: AppConfig,
+        cache_db: CacheDB,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.table_cfg = table_cfg
+        self.config = config
+        self.cache_db = cache_db
+        self.active_year = str(config.get("active_year", "2027"))
+        self.palette_cfg = get_theme_palette(
+            table_cfg.get("theme", "sky"),
+            table_cfg.get("custom_color", ""),
+        )
+        self._col_widths_key = "printers_table_v1"
+        self._table_prefs: Dict[str, Any] = config.get_table_prefs("printers", is_search=False)
+        self._undo_stack: List[Dict[str, Any]] = []
+        self._clipboard_records: List[Dict[str, Any]] = []
+
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(180)
+        self._filter_timer.timeout.connect(lambda: self.reload_table(scroll_to_bottom=False))
+
+        self._build_ui()
+        self._apply_pastel_theme()
+        self._setup_keyboard_navigation()
+        self.reload_autocomplete()
+        self.refresh_sheet_combo()
+        self.apply_table_prefs(self._table_prefs)
+        self.reload_table(scroll_to_bottom=True)
+
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
+            self.destroyed.connect(lambda _obj=None, a=app_inst: a.removeEventFilter(self))
+
+    def _is_active_sheet_selected(self) -> bool:
+        return (self.sheet_combo.currentText() or self.active_year) == self.active_year
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(7)
+        root.setContentsMargins(10, 8, 10, 8)
+
+        # ==================== 3-ROW ENTRY CARD ====================
+        self.form_card = QFrame()
+        self.form_card.setObjectName("PrintersFormCard")
+        card_lay = QVBoxLayout(self.form_card)
+        card_lay.setSpacing(7)
+        card_lay.setContentsMargins(12, 9, 12, 9)
+
+        # Row 1: Клиент | Принтер / Техника | S/n | Счётчик
+        r1 = QHBoxLayout()
+        r1.setSpacing(7)
+
+        lbl_cl = QLabel("Клиент:")
+        lbl_cl.setFixedWidth(64)
+        lbl_cl.setStyleSheet("font-weight: 600;")
+        self.client_box = LiveSearchBox(
+            placeholder="Организация, квитанция а00... или Физ. лицо...",
+            pinned_items=[FL_DISPLAY],
+            select_all_on_focus=True,
+            open_on_empty_click=True,
+        )
+
+        lbl_dev = QLabel("Техника:")
+        lbl_dev.setStyleSheet("font-weight: 600;")
+        self.device_box = LiveSearchBox(
+            placeholder="Модель (Kyocera M2040dn, Epson L805, Системный блок...)",
+            select_all_on_focus=True,
+        )
+        self.device_box.setMinimumWidth(210)
+
+        lbl_sn = QLabel("S/n:")
+        lbl_sn.setStyleSheet("font-weight: 600;")
+        self.serial_edit = QLineEdit()
+        self.serial_edit.setFixedHeight(28)
+        self.serial_edit.setFixedWidth(145)
+        self.serial_edit.setPlaceholderText("Серийный №")
+        self.serial_edit.editingFinished.connect(self._lookup_serial)
+        self.serial_edit.returnPressed.connect(self._lookup_serial)
+
+        lbl_cnt = QLabel("Счётчик:")
+        lbl_cnt.setStyleSheet("font-weight: 600;")
+        self.counter_edit = QLineEdit()
+        self.counter_edit.setFixedHeight(28)
+        self.counter_edit.setFixedWidth(96)
+        self.counter_edit.setPlaceholderText("Пробег")
+
+        r1.addWidget(lbl_cl)
+        r1.addWidget(self.client_box, 2)
+        r1.addWidget(lbl_dev)
+        r1.addWidget(self.device_box, 2)
+        r1.addWidget(lbl_sn)
+        r1.addWidget(self.serial_edit)
+        r1.addWidget(lbl_cnt)
+        r1.addWidget(self.counter_edit)
+        card_lay.addLayout(r1)
+
+        # Row 2: Типовые работы ▼ | Описание выполненной работы (дополнительно / вручную)
+        r2 = QHBoxLayout()
+        r2.setSpacing(7)
+
+        lbl_w = QLabel("Работа:")
+        lbl_w.setFixedWidth(64)
+        lbl_w.setStyleSheet("font-weight: 600;")
+
+        self.works_btn = RepairPopupButton("Типовые работы", accent_hex=self.palette_cfg["accent"])
+        self.works_btn.add_part_requested.connect(self._add_printer_work_inline)
+        self._rebuild_printer_works()
+
+        self.work_extra_edit = QLineEdit()
+        self.work_extra_edit.setFixedHeight(28)
+        self.work_extra_edit.setPlaceholderText("Доп. описание работы (например: ремонт термоузла (сет), замена кулера...)")
+
+        r2.addWidget(lbl_w)
+        r2.addWidget(self.works_btn)
+        r2.addWidget(self.work_extra_edit, 1)
+        card_lay.addLayout(r2)
+
+        # Row 3: Мастер + 2-й мастер | Время | Стоимость | Дата | Добавить
+        r3 = QHBoxLayout()
+        r3.setSpacing(7)
+
+        lbl_m = QLabel("Мастер:")
+        lbl_m.setFixedWidth(64)
+        lbl_m.setStyleSheet("font-weight: 600;")
+
+        self.master1_box = UnifiedSelectBox(min_width=106, fixed_width=112, accent_hex=self.palette_cfg["accent"])
+        lbl_m2 = QLabel("+ 2-й:")
+        lbl_m2.setStyleSheet("color: #566573; font-weight: 600;")
+        self.master2_box = UnifiedSelectBox(min_width=98, fixed_width=104, accent_hex=self.palette_cfg["accent"])
+        self._populate_master_combos()
+
+        lbl_tm = QLabel("Время (ч):")
+        lbl_tm.setStyleSheet("color: #566573; font-weight: 600;")
+        self.time_edit = QLineEdit()
+        self.time_edit.setFixedHeight(28)
+        self.time_edit.setFixedWidth(62)
+        self.time_edit.setPlaceholderText("0.5 / 1")
+
+        lbl_cost = QLabel("Стоимость:")
+        lbl_cost.setStyleSheet("font-weight: 600;")
+        self.cost_edit = QLineEdit()
+        self.cost_edit.setFixedHeight(28)
+        self.cost_edit.setFixedWidth(135)
+        self.cost_edit.setPlaceholderText("1200 или 1200+1500")
+        self.cost_edit.textChanged.connect(self._update_cost_hint)
+
+        self.cost_sum_lbl = QLabel("")
+        self.cost_sum_lbl.setStyleSheet("color: #1B4F72; font-weight: 700; font-size: 8.8pt;")
+        self.cost_sum_lbl.setVisible(False)
+
+        lbl_date = QLabel("Дата:")
+        lbl_date.setStyleSheet("font-weight: 600;")
+        self.date_edit = UnifiedDatePicker(
+            QDate.currentDate(),
+            header_hex=self.palette_cfg["header"],
+            accent_hex=self.palette_cfg["accent"],
+            sel_hex=self.palette_cfg["selection"],
+        )
+
+        self.btn_submit = QPushButton("Добавить")
+        self.btn_submit.setObjectName("TabPrimaryBtn")
+        self.btn_submit.setFixedHeight(28)
+        self.btn_submit.setMinimumWidth(114)
+        self.btn_submit.clicked.connect(self._submit_record)
+
+        r3.addWidget(lbl_m)
+        r3.addWidget(self.master1_box)
+        r3.addWidget(lbl_m2)
+        r3.addWidget(self.master2_box)
+        r3.addSpacing(4)
+        r3.addWidget(lbl_tm)
+        r3.addWidget(self.time_edit)
+        r3.addSpacing(4)
+        r3.addWidget(lbl_cost)
+        r3.addWidget(self.cost_edit)
+        r3.addWidget(self.cost_sum_lbl)
+        r3.addStretch(1)
+        r3.addWidget(lbl_date)
+        r3.addWidget(self.date_edit)
+        r3.addWidget(self.btn_submit)
+        card_lay.addLayout(r3)
+
+        root.addWidget(self.form_card)
+
+        # ==================== TOOLBAR ====================
+        tb = QHBoxLayout()
+        tb.setSpacing(6)
+
+        tb.addWidget(QLabel("Лист:"))
+        self.sheet_combo = UnifiedSelectBox(min_width=102, accent_hex=self.palette_cfg["accent"])
+        self.sheet_combo.currentTextChanged.connect(self._on_sheet_changed)
+        tb.addWidget(self.sheet_combo)
+
+        self.readonly_badge = QLabel("🔒 Только чтение (архив)")
+        self.readonly_badge.setStyleSheet(
+            "background: #EAECEE; color: #566573; border: 1px solid #BDC3C7; "
+            "font-weight: 600; padding: 2px 8px; border-radius: 4px;"
+        )
+        self.readonly_badge.setVisible(False)
+        tb.addWidget(self.readonly_badge)
+
+        self.cal_jump_btn = CalendarJumpButton(
+            header_hex=self.palette_cfg["header"],
+            accent_hex=self.palette_cfg["accent"],
+            sel_hex=self.palette_cfg["selection"],
+        )
+        self.cal_jump_btn.date_selected.connect(self._on_calendar_date_selected)
+        tb.addWidget(self.cal_jump_btn)
+
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setFixedHeight(28)
+        self.filter_edit.setPlaceholderText("Фильтр по листу (S/n, клиент, квитанция, техника, работа, мастер)...")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(lambda _: self._filter_timer.start())
+        tb.addWidget(self.filter_edit, 1)
+
+        self.btn_info = QPushButton("ℹ Инфо")
+        self.btn_info.setFixedHeight(28)
+        self.btn_info.clicked.connect(self._open_selected_info)
+
+        self.btn_print = QPushButton("Печать / PDF")
+        self.btn_print.setFixedHeight(28)
+        self.btn_print.clicked.connect(self._open_print_dialog)
+
+        self.btn_sync = QPushButton("Обновить")
+        self.btn_sync.setFixedHeight(28)
+        self.btn_sync.clicked.connect(self.request_sync_printers.emit)
+
+        self.count_label = QLabel("0")
+        self.count_label.setStyleSheet("color: #566573; font-weight: 600; padding: 0 3px;")
+
+        tb.addWidget(self.btn_info)
+        tb.addWidget(self.btn_print)
+        tb.addWidget(self.btn_sync)
+        tb.addWidget(self.count_label)
+        root.addLayout(tb)
+
+        # ==================== TABLE ====================
+        self.table_model = PrintersTableModel(self._table_prefs, show_sheet_col=False, parent=self)
+        self.table_view = QTableView()
+        self.table_view.setObjectName("PrintersTable")
+        self.table_view.setModel(self.table_model)
+        self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table_view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
+        self.table_view.setShowGrid(False)
+        self.table_view.setAlternatingRowColors(False)
+        self.table_view.verticalHeader().setVisible(False)
+
+        self.table_delegate = StyledTableDelegate(
+            client_col=0,
+            cart_col=-1,
+            wear_col=-1,
+            palette_cfg=self.palette_cfg,
+            prefs=self._table_prefs,
+            parent=self.table_view,
+        )
+        self.table_view.setItemDelegate(self.table_delegate)
+        self.table_view.doubleClicked.connect(self._on_row_double_click)
+        self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._show_context_menu)
+
+        setup_persistent_header(
+            self.table_view.horizontalHeader(),
+            self.config,
+            table_key=self._col_widths_key,
+            default_widths=[180, 175, 118, 72, 290, 96, 88, 56, 110],
+        )
+
+        self.gear_overlay = TableGearOverlay(self.table_view, header_hex=self.palette_cfg["header"])
+        self.gear_overlay.clicked.connect(self._open_table_settings)
+
+        root.addWidget(self.table_view, 1)
+
+    def _apply_pastel_theme(self) -> None:
+        p = self.palette_cfg
+        self.setStyleSheet(
+            f"""
+            PrintersTab {{
+                background-color: {p['bg']};
+            }}
+            QFrame#PrintersFormCard {{
+                background-color: {p['card']};
+                border: 1.5px solid {p['border']};
+                border-radius: 8px;
+            }}
+            QPushButton#TabPrimaryBtn {{
+                background-color: {p['accent']};
+                color: #FFFFFF;
+                border: 1px solid {p['header']};
+                font-weight: 600;
+            }}
+            QPushButton#TabPrimaryBtn:hover {{
+                background-color: {p['accent_hover']};
+            }}
+            QTableView#PrintersTable {{
+                background-color: {p['bg']};
+                border: none;
+                selection-background-color: {p['selection']};
+                selection-color: {p['selection_text']};
+            }}
+            QTableView#PrintersTable QHeaderView {{
+                background-color: transparent;
+                border: none;
+            }}
+            QTableView#PrintersTable QHeaderView::section {{
+                background-color: {p['header']};
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 6px 8px;
+                border: none;
+                border-right: 1px solid {p['header_sep']};
+            }}
+            QTableView#PrintersTable QHeaderView::section:first {{
+                border-top-left-radius: 5px;
+            }}
+            """
+        )
+
+    def _setup_keyboard_navigation(self) -> None:
+        nav_order = [
+            self.client_box,
+            self.device_box,
+            self.serial_edit,
+            self.counter_edit,
+            self.works_btn,
+            self.work_extra_edit,
+            self.master1_box,
+            self.master2_box,
+            self.time_edit,
+            self.cost_edit,
+            self.date_edit,
+            self.btn_submit,
+        ]
+        for a, b in zip(nav_order, nav_order[1:]):
+            self.setTabOrder(ArrowTabNavigator._inner_target(a), ArrowTabNavigator._inner_target(b))
+        self._arrow_nav = ArrowTabNavigator(nav_order, parent=self)
+
+    def _update_cost_hint(self, text: str) -> None:
+        s = (text or "").strip()
+        if "+" in s:
+            val = evaluate_cost_sum(s)
+            if val > 0:
+                self.cost_sum_lbl.setText(f"= {format_rub_int(val)}")
+                self.cost_sum_lbl.setVisible(True)
+                return
+        self.cost_sum_lbl.setVisible(False)
+
+    def _populate_master_combos(self) -> None:
+        masters = list(self.config.get("masters") or ["Костя", "Дэн"])
+        cur_m1 = self.master1_box.currentText() or str(self.config.get("current_master", "Костя"))
+        cur_m2 = self.master2_box.currentText() or "—"
+
+        self.master1_box.blockSignals(True)
+        self.master1_box.clear()
+        self.master1_box.addItems(masters)
+        idx1 = self.master1_box.findText(cur_m1)
+        self.master1_box.setCurrentIndex(idx1 if idx1 >= 0 else 0)
+        self.master1_box.blockSignals(False)
+
+        self.master2_box.blockSignals(True)
+        self.master2_box.clear()
+        self.master2_box.addItem("—", "")
+        for m in masters:
+            self.master2_box.addItem(m, m)
+        idx2 = self.master2_box.findText(cur_m2)
+        self.master2_box.setCurrentIndex(idx2 if idx2 >= 0 else 0)
+        self.master2_box.blockSignals(False)
+
+    def _rebuild_printer_works(self) -> None:
+        works = list(self.config.get("printer_works") or ["ТО", "Диагностика", "Ремонт термоузла", "Прошивка"])
+        self.works_btn.set_parts(works, keep_checked=True)
+
+    def _add_printer_work_inline(self) -> None:
+        name, ok = QInputDialog.getText(self, "Новая типовая работа", "Название работы по технике:")
+        if ok and name.strip():
+            clean = name.strip()
+            self.config.add_unique_list_item("printer_works", clean)
+            self._rebuild_printer_works()
+            self.works_btn.check_by_name(clean)
+            self.request_push_lists.emit()
+
+    def reload_autocomplete(self) -> None:
+        self.client_box.set_items(self.cache_db.get_all_orgs(by_frequency=True), keep_text=True)
+        self.device_box.set_items(self.cache_db.get_all_devices(by_frequency=True), keep_text=True)
+        self._populate_master_combos()
+        self._rebuild_printer_works()
+
+    def refresh_sheet_combo(self) -> None:
+        cur = self.sheet_combo.currentText() or self.active_year
+        sheets = self.cache_db.get_printer_distinct_sheets(self.table_cfg["spreadsheet_id"])
+        if self.active_year not in sheets:
+            sheets = [self.active_year] + sheets
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.addItems(sheets)
+        idx = self.sheet_combo.findText(cur)
+        self.sheet_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.sheet_combo.blockSignals(False)
+        self._update_editable_state()
+
+    def _on_sheet_changed(self, _sheet: str) -> None:
+        self.cal_jump_btn.reset_label()
+        self._update_editable_state()
+        self.reload_table(scroll_to_bottom=True)
+
+    def _update_editable_state(self) -> None:
+        is_active = self._is_active_sheet_selected()
+        self.form_card.setVisible(is_active)
+        self.readonly_badge.setVisible(not is_active)
+
+    def _lookup_serial(self) -> None:
+        sn = self.serial_edit.text().strip()
+        if not sn:
+            return
+        hist = self.cache_db.find_printer_history_by_serial(sn, limit=15)
+        if not hist:
+            return
+        last = hist[0]
+        if last.get("client") and not self.client_box.text().strip():
+            cl = str(last["client"])
+            self.client_box.setText(FL_DISPLAY if is_individual_client(cl) else cl)
+        if last.get("device") and not self.device_box.text().strip():
+            self.device_box.setText(str(last["device"]))
+        cnt_part = f" | Сч.: {last.get('counter')}" if last.get("counter") else ""
+        self.status_message.emit(
+            f"S/n {sn}: обращений {len(hist)}, посл. {last.get('date_str') or '—'} — "
+            f"{last.get('device') or ''} — {last.get('work') or '—'}{cnt_part}"
+        )
+
+    def _submit_record(self) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        raw_client = self.client_box.text().strip()
+        client = FL_DISPLAY if is_individual_client(raw_client) else raw_client
+        device = self.device_box.text().strip()
+        serial = self.serial_edit.text().strip()
+        counter = self.counter_edit.text().strip()
+
+        parts = self.works_btn.selected_parts()
+        extra = self.work_extra_edit.text().strip()
+        if extra:
+            parts.append(extra)
+        work_text = ", ".join(parts)
+
+        m1 = self.master1_box.currentText().strip() or str(self.config.get("current_master", "Костя"))
+        m2 = str(self.master2_box.currentData() or "").strip()
+        master_text = f"{m1}, {m2}" if (m2 and m2.lower() != m1.lower()) else m1
+
+        date_str = self.date_edit.date().toString("dd.MM.yyyy")
+        work_time = self.time_edit.text().strip()
+        cost = self.cost_edit.text().strip()
+
+        if not client:
+            QMessageBox.warning(self, "Проверка", "Укажите клиента (организацию, код а00... или «Физ. лицо»).")
+            self.client_box.setFocus()
+            return
+        if not work_text:
+            QMessageBox.warning(self, "Проверка", "Выберите типовую работу или опишите выполненную работу.")
+            self.work_extra_edit.setFocus()
+            return
+
+        rec = {
+            "file_id": self.table_cfg["spreadsheet_id"],
+            "file_name": self.table_cfg["name"],
+            "sheet_name": self.active_year,
+            "client": client,
+            "device": device,
+            "serial": serial,
+            "counter": counter,
+            "work": work_text,
+            "date_str": date_str,
+            "master": master_text,
+            "work_time": work_time,
+            "cost": cost,
+            "comment": "",
+        }
+        local_id = self.cache_db.insert_local_printer_record(rec, pending=True)
+        self.cache_db.enqueue_op(
+            op_type="add_printer_record",
+            file_id=self.table_cfg["spreadsheet_id"],
+            file_name=self.table_cfg["name"],
+            sheet_name=self.active_year,
+            local_record_id=local_id,
+            payload=rec,
+        )
+        self._push_undo({"action": "add", "record_id": local_id, "snapshot": dict(rec)})
+        self._reset_after_add()
+        self.reload_autocomplete()
+        self.reload_table(scroll_to_bottom=True)
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
+
+    def _reset_after_add(self) -> None:
+        self.device_box.clear()
+        self.serial_edit.clear()
+        self.counter_edit.clear()
+        self.works_btn.clear_selection()
+        self.work_extra_edit.clear()
+        self.master2_box.setCurrentIndex(0)
+        self.time_edit.clear()
+        self.cost_edit.clear()
+        self.device_box.setFocus()
+
+    def reload_table(self, scroll_to_bottom: bool = False) -> None:
+        sheet = self.sheet_combo.currentText() or self.active_year
+        q = self.filter_edit.text().strip()
+        is_active = (sheet == self.active_year)
+        limit = 0 if (is_active or q) else self.ARCHIVE_VIEW_LIMIT
+
+        rows = self.cache_db.get_printer_sheet_records(
+            self.table_cfg["spreadsheet_id"],
+            sheet,
+            query=q,
+            chronological=True,
+            limit=limit,
+        )
+        total_in_sheet = self.cache_db.count_printer_sheet_records(self.table_cfg["spreadsheet_id"], sheet)
+        self.table_model.set_rows(rows)
+        self._apply_row_heights()
+        self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
+
+        if limit and total_in_sheet > len(rows):
+            self.count_label.setText(f"Посл. {len(rows):,} из {total_in_sheet:,}".replace(",", " "))
+        else:
+            self.count_label.setText(f"Строк: {len(rows):,}".replace(",", " "))
+
+        if scroll_to_bottom and rows:
+            QTimer.singleShot(25, self.table_view.scrollToBottom)
+
+    def _on_calendar_date_selected(self, qdate: QDate) -> None:
+        row_idx = self.table_model.find_first_row_for_qdate(qdate)
+        if row_idx >= 0:
+            model_idx = self.table_model.index(row_idx, 0)
+            self.table_view.scrollTo(model_idx, QTableView.ScrollHint.PositionAtTop)
+            self.table_view.selectRow(row_idx)
+            self.table_view.setFocus()
+
+    def _selected_records(self) -> List[Dict[str, Any]]:
+        sel = self.table_view.selectionModel()
+        if not sel:
+            return []
+        idxs = sorted({i.row() for i in sel.selectedRows()})
+        return [r for r in (self.table_model.row_at(i) for i in idxs) if r]
+
+    def _on_row_double_click(self, index: QModelIndex) -> None:
+        rec = self.table_model.row_at(index.row())
+        if rec:
+            self._open_info_for(rec)
+
+    def _open_selected_info(self) -> None:
+        recs = self._selected_records()
+        if not recs:
+            QMessageBox.information(self, "Инфо", "Выберите строку в таблице.")
+            return
+        self._open_info_for(recs[0])
+
+    def _open_info_for(self, rec: Dict[str, Any]) -> None:
+        fresh = self.cache_db.resolve_printer_record(
+            record_id=int(rec.get("id") or 0),
+            file_id=str(rec.get("file_id") or self.table_cfg["spreadsheet_id"]),
+            sheet_name=str(rec.get("sheet_name") or self.sheet_combo.currentText() or self.active_year),
+            row_num=int(rec.get("row_num") or 0),
+        )
+        target = fresh or dict(rec)
+        can_edit = self._is_active_sheet_selected() and not bool(target.get("is_archive"))
+        dlg = PrinterInfoDialog(target, self.config, self.cache_db, can_edit=can_edit, parent=self)
+        dlg.show_serial_history_requested.connect(self.request_serial_history.emit)
+        dlg.record_edited.connect(lambda upd, orig=dict(target): self._apply_record_edit(orig, upd))
+        dlg.delete_requested.connect(lambda t: self._delete_records([t]))
+        dlg.exec()
+
+    def _apply_record_edit(self, original: Dict[str, Any], updated: Dict[str, Any], push_undo: bool = True) -> None:
+        rec_id = int(updated.get("id") or original.get("id") or 0)
+        file_id = str(updated.get("file_id") or original.get("file_id") or self.table_cfg["spreadsheet_id"])
+        sheet_name = str(updated.get("sheet_name") or original.get("sheet_name") or self.active_year)
+        row_num = int(updated.get("row_num") or original.get("row_num") or 0)
+        if rec_id <= 0 and row_num < 2:
+            return
+        updated["file_id"] = file_id
+        updated["sheet_name"] = sheet_name
+        updated["row_num"] = row_num
+        was_pending = bool(original.get("pending"))
+        updated["pending"] = True
+        actual_id = self.cache_db.update_printer_record_local(rec_id, updated)
+        if actual_id > 0:
+            updated["id"] = actual_id
+            rec_id = actual_id
+
+        if not (was_pending and self.cache_db.update_pending_add_printer_payload(rec_id, updated)):
+            self.cache_db.enqueue_op(
+                op_type="edit_printer_record",
+                file_id=file_id,
+                file_name=self.table_cfg["name"],
+                sheet_name=sheet_name,
+                local_record_id=rec_id,
+                payload=updated,
+            )
+
+        if push_undo:
+            self._push_undo({"action": "edit", "record_id": rec_id, "previous": original})
+            self.reload_table(scroll_to_bottom=False)
+            self.data_changed.emit()
+            self.request_flush_queue.emit()
+
+    def _delete_records(self, recs: List[Dict[str, Any]]) -> None:
+        if not self._is_active_sheet_selected() or not recs:
+            return
+        snaps = []
+        for rec in sorted(recs, key=lambda r: int(r.get("row_num") or 0), reverse=True):
+            rid = int(rec.get("id") or 0)
+            if rid <= 0:
+                continue
+            snap = self.cache_db.delete_local_printer_record(rid)
+            if snap:
+                snaps.append(snap)
+                if snap.get("pending"):
+                    self.cache_db.remove_pending_ops_for_record(rid)
+                elif int(snap.get("row_num") or 0) >= 2:
+                    self.cache_db.enqueue_op(
+                        op_type="delete_printer_record",
+                        file_id=self.table_cfg["spreadsheet_id"],
+                        file_name=self.table_cfg["name"],
+                        sheet_name=str(snap.get("sheet_name") or self.active_year),
+                        local_record_id=rid,
+                        payload={"row_num": int(snap["row_num"])},
+                    )
+        if snaps:
+            self._push_undo({"action": "delete", "snapshots": list(reversed(snaps))})
+            self.reload_table(scroll_to_bottom=False)
+            self.data_changed.emit()
+            self.request_flush_queue.emit()
+            self.status_message.emit("Запись удалена (отмена — Ctrl+Z)")
+
+    def _push_undo(self, entry: Dict[str, Any]) -> None:
+        self._undo_stack.append(entry)
+        if len(self._undo_stack) > 25:
+            self._undo_stack.pop(0)
+
+    def _undo_last_action(self) -> None:
+        if not self._is_active_sheet_selected() or not self._undo_stack:
+            return
+        entry = self._undo_stack.pop()
+        act = entry.get("action")
+        if act == "add":
+            rid = int(entry.get("record_id") or 0)
+            cur = self.cache_db.delete_local_printer_record(rid)
+            if cur:
+                if cur.get("pending"):
+                    self.cache_db.remove_pending_ops_for_record(rid)
+                elif int(cur.get("row_num") or 0) >= 2:
+                    self.cache_db.enqueue_op(
+                        op_type="delete_printer_record",
+                        file_id=self.table_cfg["spreadsheet_id"],
+                        file_name=self.table_cfg["name"],
+                        sheet_name=self.active_year,
+                        local_record_id=rid,
+                        payload={"row_num": int(cur["row_num"])},
+                    )
+        elif act == "delete":
+            for snap in entry.get("snapshots") or []:
+                restored = dict(snap)
+                restored["row_num"] = 0
+                nid = self.cache_db.insert_local_printer_record(restored, pending=True)
+                self.cache_db.enqueue_op(
+                    op_type="add_printer_record",
+                    file_id=self.table_cfg["spreadsheet_id"],
+                    file_name=self.table_cfg["name"],
+                    sheet_name=self.active_year,
+                    local_record_id=nid,
+                    payload=restored,
+                )
+        elif act == "edit":
+            rid = int(entry.get("record_id") or 0)
+            prev = dict(entry.get("previous") or {})
+            if rid > 0 and prev:
+                prev["pending"] = True
+                self.cache_db.update_printer_record_local(rid, prev)
+                self.cache_db.enqueue_op(
+                    op_type="edit_printer_record",
+                    file_id=self.table_cfg["spreadsheet_id"],
+                    file_name=self.table_cfg["name"],
+                    sheet_name=str(prev.get("sheet_name") or self.active_year),
+                    local_record_id=rid,
+                    payload=prev,
+                )
+        self.reload_table(scroll_to_bottom=False)
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
+        self.status_message.emit("Последнее действие отменено (Ctrl+Z)")
+
+    def _copy_selected_rows(self) -> None:
+        recs = self._selected_records()
+        if not recs:
+            return
+        self._clipboard_records = [dict(r) for r in recs]
+        lines = [
+            "\t".join(
+                [
+                    str(r.get("client") or ""),
+                    str(r.get("device") or ""),
+                    str(r.get("serial") or ""),
+                    str(r.get("counter") or ""),
+                    str(r.get("work") or ""),
+                    str(r.get("master") or ""),
+                    str(r.get("date_str") or ""),
+                    str(r.get("cost") or ""),
+                ]
+            )
+            for r in recs
+        ]
+        QApplication.clipboard().setText("\n".join(lines))
+        self.status_message.emit(f"Скопировано строк: {len(recs)}")
+
+    def _insert_cloned_records(self, source_records: List[Dict[str, Any]], hint: str) -> None:
+        if not self._is_active_sheet_selected() or not source_records:
+            return
+        today = self.date_edit.date().toString("dd.MM.yyyy")
+        master = self.master1_box.currentText().strip() or str(self.config.get("current_master", "Костя"))
+        for src in source_records:
+            rec = {
+                "file_id": self.table_cfg["spreadsheet_id"],
+                "file_name": self.table_cfg["name"],
+                "sheet_name": self.active_year,
+                "client": src.get("client", ""),
+                "device": src.get("device", ""),
+                "serial": "",
+                "counter": "",
+                "work": src.get("work", ""),
+                "date_str": today,
+                "master": src.get("master") or master,
+                "work_time": src.get("work_time", ""),
+                "cost": src.get("cost", ""),
+                "comment": "",
+            }
+            nid = self.cache_db.insert_local_printer_record(rec, pending=True)
+            self.cache_db.enqueue_op(
+                op_type="add_printer_record",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=self.active_year,
+                local_record_id=nid,
+                payload=rec,
+            )
+            self._push_undo({"action": "add", "record_id": nid, "snapshot": rec})
+        self.reload_table(scroll_to_bottom=True)
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
+        self.status_message.emit(hint)
+
+    def _ctrl_d_duplicate(self) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        recs = self._selected_records()
+        if not recs:
+            last = self.table_model.row_at(self.table_model.rowCount() - 1)
+            if not last:
+                return
+            recs = [last]
+        self._insert_cloned_records(recs[:1], "Запись продублирована вниз (Ctrl+D) с пустым S/n")
+
+    def _duplicate_to_form(self) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        recs = self._selected_records()
+        if not recs:
+            return
+        r = recs[-1]
+        cl = str(r.get("client") or "")
+        self.client_box.setText(FL_DISPLAY if is_individual_client(cl) else cl)
+        self.device_box.setText(str(r.get("device") or ""))
+        self.serial_edit.clear()
+        self.counter_edit.clear()
+        self.works_btn.clear_selection()
+        self.work_extra_edit.setText(str(r.get("work") or ""))
+        self.time_edit.setText(str(r.get("work_time") or ""))
+        self.cost_edit.setText(str(r.get("cost") or ""))
+        self.serial_edit.setFocus()
+        self.status_message.emit("Подставлено в форму (Ctrl+P): введите S/n и счётчик")
+
+    def _show_context_menu(self, pos: QPoint) -> None:
+        index = self.table_view.indexAt(pos)
+        if index.isValid():
+            sm = self.table_view.selectionModel()
+            sel_rows = {i.row() for i in sm.selectedRows()} if sm else set()
+            if index.row() not in sel_rows:
+                self.table_view.selectRow(index.row())
+        recs = self._selected_records()
+        is_active = self._is_active_sheet_selected()
+
+        menu = QMenu(self)
+        if is_active:
+            a_dup = QAction("Дублировать вниз (Ctrl+D)", menu)
+            a_dup.setEnabled(bool(recs) or self.table_model.rowCount() > 0)
+            a_dup.triggered.connect(self._ctrl_d_duplicate)
+            menu.addAction(a_dup)
+
+            a_pf = QAction("Подставить в форму (Ctrl+P)", menu)
+            a_pf.setEnabled(bool(recs))
+            a_pf.triggered.connect(self._duplicate_to_form)
+            menu.addAction(a_pf)
+            menu.addSeparator()
+
+            a_copy = QAction("Копировать (Ctrl+C)", menu)
+            a_copy.setEnabled(bool(recs))
+            a_copy.triggered.connect(self._copy_selected_rows)
+            menu.addAction(a_copy)
+
+            a_paste = QAction("Вставить (Ctrl+V)", menu)
+            a_paste.setEnabled(bool(self._clipboard_records))
+            a_paste.triggered.connect(lambda: self._insert_cloned_records(self._clipboard_records, "Вставлено (Ctrl+V)"))
+            menu.addAction(a_paste)
+            menu.addSeparator()
+
+            a_info = QAction("ℹ Инфо / Редактировать", menu)
+            a_info.setEnabled(bool(recs))
+            a_info.triggered.connect(self._open_selected_info)
+            menu.addAction(a_info)
+
+            a_del = QAction("Удалить выделенные", menu)
+            a_del.setEnabled(bool(recs))
+            a_del.triggered.connect(self._confirm_delete_selected)
+            menu.addAction(a_del)
+        else:
+            a_copy = QAction("Копировать (Ctrl+C)", menu)
+            a_copy.setEnabled(bool(recs))
+            a_copy.triggered.connect(self._copy_selected_rows)
+            menu.addAction(a_copy)
+
+            a_info = QAction("ℹ Инфо (только просмотр)", menu)
+            a_info.setEnabled(bool(recs))
+            a_info.triggered.connect(self._open_selected_info)
+            menu.addAction(a_info)
+
+        menu.exec(self.table_view.viewport().mapToGlobal(pos))
+
+    def _confirm_delete_selected(self) -> None:
+        recs = self._selected_records()
+        if not recs:
+            return
+        msg = (
+            f"Удалить выбранную запись ({recs[0].get('device') or recs[0].get('client')})?"
+            if len(recs) == 1
+            else f"Удалить выделенные записи ({len(recs)} шт.)?"
+        )
+        if QMessageBox.question(
+            self, "Удаление", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ) == QMessageBox.StandardButton.Yes:
+            self._delete_records(recs)
+
+    def _should_handle_ctrl_action(self, action_code: str, focus_w: QWidget) -> bool:
+        if not action_code:
+            return False
+        in_text = isinstance(focus_w, (QLineEdit, QAbstractSpinBox))
+        if action_code in ("c", "v"):
+            return not in_text
+        if action_code == "z":
+            if isinstance(focus_w, QLineEdit) and focus_w.isUndoAvailable() and focus_w.text():
+                return False
+            return True
+        return True
+
+    def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if etype in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            if not self.isVisible() or not isinstance(obj, QWidget):
+                return super().eventFilter(obj, event)
+            if obj is not QApplication.focusWidget():
+                return super().eventFilter(obj, event)
+            if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+                return super().eventFilter(obj, event)
+            win = self.window()
+            if win is None or not win.isActiveWindow() or (obj is not self and not self.isAncestorOf(obj)):
+                return super().eventFilter(obj, event)
+            mods = event.modifiers()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and not (mods & Qt.KeyboardModifier.AltModifier):
+                code = resolve_ctrl_shortcut_key(
+                    event.nativeVirtualKey(), event.nativeScanCode(), event.key(), event.text()
+                )
+                if self._should_handle_ctrl_action(code, obj):
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    if code == "d":
+                        self._ctrl_d_duplicate()
+                    elif code == "p":
+                        self._duplicate_to_form()
+                    elif code == "c":
+                        self._copy_selected_rows()
+                    elif code == "v":
+                        self._insert_cloned_records(self._clipboard_records, "Вставлено (Ctrl+V)")
+                    elif code == "z":
+                        self._undo_last_action()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _open_table_settings(self) -> None:
+        dlg = TableSettingsDialog(
+            headers=self.table_model.HEADERS,
+            current_prefs=self._table_prefs,
+            is_search=False,
+            parent=self,
+        )
+        dlg.prefs_changed.connect(self._on_prefs_live)
+        dlg.exec()
+
+    def _on_prefs_live(self, prefs: Dict[str, Any]) -> None:
+        self.config.set_table_prefs("printers", prefs)
+        self.apply_table_prefs(prefs)
+
+    def apply_table_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._table_prefs = dict(prefs)
+        col_count = len(self.table_model.HEADERS)
+        self.table_model.set_prefs(self._table_prefs)
+        self.table_delegate.set_prefs(self._table_prefs, total_cols=col_count)
+        self.table_view.setWordWrap(bool(prefs.get("word_wrap", False)))
+
+        hdr = self.table_view.horizontalHeader()
+        hdr.setProperty("_restoring_widths", True)
+        try:
+            stretch_on = bool(prefs.get("stretch_to_window", False))
+            for c in range(col_count):
+                if stretch_on and c == 4:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+                else:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+            if not stretch_on:
+                saved = self.config.get_column_widths(self._col_widths_key)
+                if len(saved) == col_count:
+                    for c, w in enumerate(saved):
+                        hdr.resizeSection(c, max(30, int(w)))
+            hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+            for c in range(col_count):
+                self.table_view.setColumnHidden(c, c in hidden)
+        finally:
+            hdr.setProperty("_restoring_widths", False)
+
+        self._apply_row_heights()
+        self.table_view.viewport().update()
+        QTimer.singleShot(0, self.gear_overlay.reposition)
+
+    def _apply_row_heights(self) -> None:
+        base = DENSITY_ROW_HEIGHT.get(str(self._table_prefs.get("density", "normal")), 29)
+        scale = max(0.85, min(1.4, float(self._table_prefs.get("scale_pct", 100)) / 100.0))
+        row_h = max(22, int(round(base * scale)))
+        if self._table_prefs.get("word_wrap", False):
+            row_h = max(row_h, int(round(row_h * 1.25)))
+
+        vh = self.table_view.verticalHeader()
+        vh.setDefaultSectionSize(row_h)
+
+        day_gap_enabled = bool(self._table_prefs.get("day_gap", True))
+        gap_px = StyledTableDelegate.DAY_GAP_PX if day_gap_enabled else 0
+        # Only set custom row height on day-boundary rows (much faster for 2500+ rows!)
+        for r in range(self.table_model.rowCount()):
+            if gap_px and self.table_model.is_new_day_row(r):
+                self.table_view.setRowHeight(r, row_h + gap_px)
+            else:
+                self.table_view.setRowHeight(r, row_h)
+
+    def flush_ui_state(self) -> None:
+        hdr = self.table_view.horizontalHeader()
+        fn = getattr(hdr, "_flush_column_widths", None)
+        if callable(fn):
+            fn()
+
+    def _open_print_dialog(self) -> None:
+        rows = self._selected_records()
+        if not rows:
+            rows = self.table_model.all_rows()
+        if not rows:
+            QMessageBox.information(self, "Печать", "Нет строк для печати.")
+            return
+        sheet = self.sheet_combo.currentText() or self.active_year
+        dlg = PrinterPrintPreviewDialog(rows, title=f"Журнал техники — лист {sheet}", parent=self)
+        dlg.exec()
+
+
+class PrintersSearchTab(QWidget):
+    """Independent Search Tab strictly for Equipment / Printers («Поиск: Принтеры»)."""
+
+    record_edited = Signal(dict)
+    record_deleted = Signal(dict)
+    status_message = Signal(str)
+
+    def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.cache_db = cache_db
+        self._prefs: Dict[str, Any] = config.get_table_prefs("search_printers", is_search=True)
+
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(180)
+        self._debounce.timeout.connect(self.run_search)
+
+        self._build_ui()
+        self.apply_prefs(self._prefs)
+        self.refresh_filters()
+        self.run_search()
+
+    def _build_ui(self) -> None:
+        self.setObjectName("PrintersSearchPage")
+        self.setStyleSheet(
+            f"""
+            QWidget#PrintersSearchPage {{ background-color: {PRINTER_SEARCH_PALETTE['bg']}; }}
+            QTableView#PrintersSearchTable {{
+                background-color: {PRINTER_SEARCH_PALETTE['bg']};
+                border: none;
+                selection-background-color: {PRINTER_SEARCH_PALETTE['selection']};
+                selection-color: {PRINTER_SEARCH_PALETTE['selection_text']};
+            }}
+            QTableView#PrintersSearchTable QHeaderView {{
+                background-color: transparent;
+                border: none;
+            }}
+            QTableView#PrintersSearchTable QHeaderView::section {{
+                background-color: {PRINTER_SEARCH_PALETTE['header']};
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 6px 8px;
+                border: none;
+                border-right: 1px solid {PRINTER_SEARCH_PALETTE['header_sep']};
+            }}
+            QTableView#PrintersSearchTable QHeaderView::section:first {{
+                border-top-left-radius: 5px;
+            }}
+            """
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(8)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setFixedHeight(28)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setPlaceholderText(
+            "Поиск по базе принтеров и техники: S/n, клиент, квитанция а00..., модель, работа или дата..."
+        )
+        self.search_edit.textChanged.connect(lambda _: self._debounce.start())
+
+        self.sheet_combo = UnifiedSelectBox(min_width=105, accent_hex="#2874A6")
+        self.sheet_combo.currentIndexChanged.connect(self.run_search)
+
+        self.master_combo = UnifiedSelectBox(min_width=110, accent_hex="#2874A6")
+        self.master_combo.currentIndexChanged.connect(self.run_search)
+
+        btn_info = QPushButton("ℹ Инфо")
+        btn_info.setFixedHeight(28)
+        btn_info.clicked.connect(self._open_selected_info)
+
+        btn_print = QPushButton("Печать / PDF")
+        btn_print.setFixedHeight(28)
+        btn_print.clicked.connect(self._print_results)
+
+        row.addWidget(self.search_edit, 1)
+        row.addWidget(QLabel("Лист:"))
+        row.addWidget(self.sheet_combo)
+        row.addWidget(QLabel("Мастер:"))
+        row.addWidget(self.master_combo)
+        row.addWidget(btn_info)
+        row.addWidget(btn_print)
+        lay.addLayout(row)
+
+        self.model = PrintersTableModel(self._prefs, show_sheet_col=True, parent=self)
+        self.table = QTableView()
+        self.table.setObjectName("PrintersSearchTable")
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(False)
+        self.table.verticalHeader().setVisible(False)
+
+        self.delegate = StyledTableDelegate(
+            client_col=1,
+            cart_col=-1,
+            wear_col=-1,
+            palette_cfg=PRINTER_SEARCH_PALETTE,
+            prefs=self._prefs,
+            parent=self.table,
+        )
+        self.table.setItemDelegate(self.delegate)
+        self.table.doubleClicked.connect(self._on_double_click)
+
+        setup_persistent_header(
+            self.table.horizontalHeader(),
+            self.config,
+            table_key="search_printers_table_v1",
+            default_widths=[78, 170, 165, 115, 70, 275, 92, 86, 54, 104],
+        )
+
+        self.gear = TableGearOverlay(self.table, header_hex=PRINTER_SEARCH_PALETTE["header"])
+        self.gear.clicked.connect(self._open_settings)
+
+        lay.addWidget(self.table, 1)
+
+    def refresh_filters(self) -> None:
+        cur_sh = self.sheet_combo.currentData()
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.addItem("Все листы", "")
+        for s in self.cache_db.get_printer_distinct_sheets():
+            self.sheet_combo.addItem(s, s)
+        idx = self.sheet_combo.findData(cur_sh)
+        self.sheet_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.sheet_combo.blockSignals(False)
+
+        cur_m = self.master_combo.currentData()
+        self.master_combo.blockSignals(True)
+        self.master_combo.clear()
+        self.master_combo.addItem("Все мастера", "")
+        for m in list(self.config.get("masters") or []):
+            self.master_combo.addItem(m, m)
+        idx_m = self.master_combo.findData(cur_m)
+        self.master_combo.setCurrentIndex(idx_m if idx_m >= 0 else 0)
+        self.master_combo.blockSignals(False)
+
+    def search_serial(self, serial: str) -> None:
+        self.sheet_combo.setCurrentIndex(0)
+        self.master_combo.setCurrentIndex(0)
+        self.search_edit.setText(serial)
+        self.run_search()
+
+    def run_search(self) -> None:
+        rows, total = self.cache_db.search_printer_records(
+            query=self.search_edit.text(),
+            sheet_name=str(self.sheet_combo.currentData() or ""),
+            master_filter=str(self.master_combo.currentData() or ""),
+            limit=1500,
+        )
+        self.model.set_rows(rows)
+        self._apply_row_heights()
+        if rows:
+            QTimer.singleShot(25, self.table.scrollToBottom)
+        if total > len(rows):
+            self.status_message.emit(
+                f"Принтеры: показано последних {len(rows)} из {total:,} найденных".replace(",", " ")
+            )
+        else:
+            self.status_message.emit(f"Принтеры: найдено записей {total:,}".replace(",", " "))
+
+    def _selected_records(self) -> List[Dict[str, Any]]:
+        sel = self.table.selectionModel()
+        if not sel:
+            return []
+        idxs = sorted({i.row() for i in sel.selectedRows()})
+        return [r for r in (self.model.row_at(i) for i in idxs) if r]
+
+    def _on_double_click(self, index: QModelIndex) -> None:
+        rec = self.model.row_at(index.row())
+        if rec:
+            self._open_info_for(rec)
+
+    def _open_selected_info(self) -> None:
+        recs = self._selected_records()
+        if not recs:
+            QMessageBox.information(self, "Инфо", "Выберите строку в таблице поиска техники.")
+            return
+        self._open_info_for(recs[0])
+
+    def _open_info_for(self, rec: Dict[str, Any]) -> None:
+        can_edit = not bool(rec.get("is_archive"))
+        dlg = PrinterInfoDialog(rec, self.config, self.cache_db, can_edit=can_edit, parent=self)
+        dlg.show_serial_history_requested.connect(self.search_serial)
+        dlg.record_edited.connect(self.record_edited.emit)
+        dlg.delete_requested.connect(self.record_deleted.emit)
+        dlg.exec()
+
+    def _print_results(self) -> None:
+        rows = self._selected_records()
+        if not rows:
+            rows = self.model.all_rows()
+        if not rows:
+            QMessageBox.information(self, "Печать", "Нет строк для печати.")
+            return
+        dlg = PrinterPrintPreviewDialog(rows, title="Поиск по технике и принтерам", parent=self)
+        dlg.exec()
+
+    def _open_settings(self) -> None:
+        dlg = TableSettingsDialog(
+            headers=self.model.HEADERS,
+            current_prefs=self._prefs,
+            is_search=True,
+            parent=self,
+        )
+        dlg.prefs_changed.connect(self._on_prefs_live)
+        dlg.exec()
+
+    def _on_prefs_live(self, prefs: Dict[str, Any]) -> None:
+        self.config.set_table_prefs("search_printers", prefs)
+        self.apply_prefs(prefs)
+
+    def apply_prefs(self, prefs: Dict[str, Any]) -> None:
+        self._prefs = dict(prefs)
+        col_count = len(self.model.HEADERS)
+        self.model.set_prefs(self._prefs)
+        self.delegate.set_prefs(self._prefs, total_cols=col_count)
+        self.table.setWordWrap(bool(prefs.get("word_wrap", False)))
+
+        hdr = self.table.horizontalHeader()
+        hdr.setProperty("_restoring_widths", True)
+        try:
+            stretch_on = bool(prefs.get("stretch_to_window", False))
+            for c in range(col_count):
+                if stretch_on and c == 5:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+                else:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+            if not stretch_on:
+                saved = self.config.get_column_widths("search_printers_table_v1")
+                if len(saved) == col_count:
+                    for c, w in enumerate(saved):
+                        hdr.resizeSection(c, max(30, int(w)))
+            hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+            for c in range(col_count):
+                self.table.setColumnHidden(c, c in hidden)
+        finally:
+            hdr.setProperty("_restoring_widths", False)
+
+        self._apply_row_heights()
+        self.table.viewport().update()
+        QTimer.singleShot(0, self.gear.reposition)
+
+    def _apply_row_heights(self) -> None:
+        base = DENSITY_ROW_HEIGHT.get(str(self._prefs.get("density", "normal")), 29)
+        scale = max(0.85, min(1.4, float(self._prefs.get("scale_pct", 100)) / 100.0))
+        row_h = max(22, int(round(base * scale)))
+        if self._prefs.get("word_wrap", False):
+            row_h = max(row_h, int(round(row_h * 1.25)))
+        self.table.verticalHeader().setDefaultSectionSize(row_h)
+        gap_px = StyledTableDelegate.DAY_GAP_PX if self._prefs.get("day_gap", True) else 0
+        for r in range(self.model.rowCount()):
+            if gap_px and self.model.is_new_day_row(r):
+                self.table.setRowHeight(r, row_h + gap_px)
+            else:
+                self.table.setRowHeight(r, row_h)
+
+    def flush_ui_state(self) -> None:
+        fn = getattr(self.table.horizontalHeader(), "_flush_column_widths", None)
+        if callable(fn):
+            fn()

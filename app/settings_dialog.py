@@ -1,4 +1,4 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor
@@ -37,7 +37,7 @@ from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
 from app.updater import UpdateCheckerThread
 from app.version import APP_VERSION
-from app.widgets import make_color_dot_icon
+from app.widgets import FlowLayout, make_color_dot_icon
 
 
 class ArchiveLoadWorker(QThread):
@@ -52,6 +52,7 @@ class ArchiveLoadWorker(QThread):
         cache_db: CacheDB,
         active_year: str,
         force: bool = False,
+        printers_table: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
         self.sheets = sheets
@@ -59,6 +60,7 @@ class ArchiveLoadWorker(QThread):
         self.cache_db = cache_db
         self.active_year = active_year
         self.force = force
+        self.printers_table = printers_table
 
     def run(self) -> None:
         try:
@@ -75,6 +77,18 @@ class ArchiveLoadWorker(QThread):
                 )
                 grand_total += loaded
                 all_lines.extend(lines)
+            if self.printers_table and self.printers_table.get("spreadsheet_id"):
+                ptbl = self.printers_table
+                self.progress.emit(f"Подключение к таблице техники «{ptbl['name']}»...")
+                p_loaded, p_lines = self.sheets.sync_printer_archives(
+                    ptbl,
+                    self.cache_db,
+                    active_year=self.active_year,
+                    force=self.force,
+                    progress_cb=self.progress.emit,
+                )
+                grand_total += p_loaded
+                all_lines.extend(p_lines)
             self.finished_ok.emit(grand_total, all_lines)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -88,6 +102,7 @@ class TableEditDialog(QDialog):
         is_main: bool = False,
         theme: str = "mint",
         custom_color: str = "",
+        show_main_checkbox: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -126,11 +141,13 @@ class TableEditDialog(QDialog):
 
         self.main_chk = QCheckBox("Главная таблица (хранит единый счётчик № и общие списки)")
         self.main_chk.setChecked(is_main)
+        self.main_chk.setVisible(show_main_checkbox)
 
         form.addRow("Название вкладки:", self.name_edit)
         form.addRow("Ссылка / ID:", self.url_edit)
         form.addRow("Цветовая схема:", theme_row)
-        form.addRow("", self.main_chk)
+        if show_main_checkbox:
+            form.addRow("", self.main_chk)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -185,13 +202,16 @@ class SettingsDialog(QDialog):
         self.cache_db = cache_db
         self.sheets = sheets_client
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
+        self.printers_draft: Optional[Dict[str, Any]] = config.get_printers_table()
+        self._hidden_tabs_draft: set = set(config.get_hidden_tabs())
+        self._tab_vis_checks: Dict[str, QCheckBox] = {}
         self._archive_worker = None
         self._update_worker = None
         self._downloaded_update_path = ""
         self.catalog_was_modified = False
 
         self.setWindowTitle("Настройки X-Сервис")
-        self.resize(880, 620)
+        self.resize(900, 680)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -252,6 +272,22 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(btn_test)
         tbl_lay.addLayout(btn_row)
         t1_layout.addWidget(tbl_box, 1)
+
+        prn_box = QGroupBox("Таблица ремонта техники (Принтеры — архив «только чтение» + лист 2027)")
+        prn_lay = QHBoxLayout(prn_box)
+        self.prn_status_lbl = QLabel("")
+        self.prn_status_lbl.setWordWrap(True)
+        btn_prn_cfg = QPushButton("Подключить / Изменить")
+        btn_prn_cfg.clicked.connect(self._edit_printers_table)
+        btn_prn_clear = QPushButton("Отключить")
+        btn_prn_clear.clicked.connect(self._clear_printers_table)
+        btn_prn_test = QPushButton("Проверить связь")
+        btn_prn_test.clicked.connect(self._test_printers_connection)
+        prn_lay.addWidget(self.prn_status_lbl, 1)
+        prn_lay.addWidget(btn_prn_cfg)
+        prn_lay.addWidget(btn_prn_clear)
+        prn_lay.addWidget(btn_prn_test)
+        t1_layout.addWidget(prn_box)
 
         arch_box = QGroupBox("Архивы прошлых лет (только чтение + зелёные счета + подсказки)")
         arch_lay = QVBoxLayout(arch_box)
@@ -362,6 +398,19 @@ class SettingsDialog(QDialog):
         t3_layout.addLayout(form)
         t3_layout.addSpacing(10)
 
+        # ---- Per-PC Visible Tabs Selector (ALL tabs toggleable!) ----
+        vis_box = QGroupBox("Видимые вкладки на этом ПК (можно отключить любые ненужные)")
+        vis_lay = QVBoxLayout(vis_box)
+        vis_lay.setSpacing(4)
+        self.vis_tabs_host = QWidget()
+        self.vis_tabs_flow = FlowLayout(self.vis_tabs_host, margin=2, h_spacing=14, v_spacing=6)
+        vis_lay.addWidget(self.vis_tabs_host)
+        vis_hint = QLabel("Настройка действует только на этом компьютере. Минимум одна вкладка должна быть включена.")
+        vis_hint.setStyleSheet("color: #566573; font-size: 8.5pt;")
+        vis_lay.addWidget(vis_hint)
+        t3_layout.addWidget(vis_box)
+        t3_layout.addSpacing(6)
+
         # ---- Manual Update Check Box ----
         upd_box = QGroupBox("Обновления программы (GitHub Releases)")
         u_lay = QVBoxLayout(upd_box)
@@ -408,6 +457,8 @@ class SettingsDialog(QDialog):
 
         self._refresh_email_label()
         self._refresh_table_list()
+        self._refresh_printers_label()
+        self._rebuild_visible_tabs_checks()
 
     def _on_catalog_modified(self) -> None:
         self.catalog_was_modified = True
@@ -415,9 +466,11 @@ class SettingsDialog(QDialog):
 
     def _update_arch_stats_label(self) -> None:
         st = self.cache_db.get_stats()
+        pst = self.cache_db.get_printer_stats()
         self.arch_status_lbl.setText(
-            f"Сейчас в локальном кэше: архивных строк — <b>{st['archive']:,}</b>, "
-            f"клиентов в подсказках — <b>{st['orgs']:,}</b>, моделей картриджей — <b>{st['models']:,}</b>.".replace(
+            f"В локальном кэше: картриджи (архив) — <b>{st['archive']:,}</b>, "
+            f"принтеры (архив) — <b>{pst['archive']:,}</b>, "
+            f"клиентов — <b>{st['orgs']:,}</b>, картриджей — <b>{st['models']:,}</b>, моделей техники — <b>{pst['devices']:,}</b>.".replace(
                 ",", " "
             )
         )
@@ -425,8 +478,8 @@ class SettingsDialog(QDialog):
     def _start_archive_load(self) -> None:
         self._apply_draft_to_config(save=True)
         self.sheets.reset_client()
-        if not self.tables_draft:
-            QMessageBox.warning(self, "Нет таблиц", "Сначала добавьте хотя бы одну Google Таблицу.")
+        if not self.tables_draft and not self.printers_draft:
+            QMessageBox.warning(self, "Нет таблиц", "Сначала добавьте Google Таблицу картриджей или принтеров.")
             return
 
         self.btn_load_arch.setEnabled(False)
@@ -440,6 +493,7 @@ class SettingsDialog(QDialog):
             self.cache_db,
             active_year=active_year,
             force=self.chk_force_arch.isChecked(),
+            printers_table=self.printers_draft,
         )
         self._archive_worker.progress.connect(self.arch_status_lbl.setText)
         self._archive_worker.finished_ok.connect(self._on_archive_done)
@@ -570,6 +624,8 @@ class SettingsDialog(QDialog):
             self.tbl_widget.setItem(i, 1, theme_item)
             self.tbl_widget.setItem(i, 2, QTableWidgetItem(item["spreadsheet_id"]))
             self.tbl_widget.setItem(i, 3, QTableWidgetItem("★ Да" if item.get("is_main") else ""))
+        if hasattr(self, 'vis_tabs_flow'):
+            self._rebuild_visible_tabs_checks()
 
     def _set_single_main(self, main_index: int) -> None:
         for i, item in enumerate(self.tables_draft):
@@ -655,10 +711,105 @@ class SettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка", str(exc))
 
+    def _refresh_printers_label(self) -> None:
+        if self.printers_draft and self.printers_draft.get("spreadsheet_id"):
+            pal = get_theme_palette(
+                self.printers_draft.get("theme", "sky"),
+                self.printers_draft.get("custom_color", ""),
+            )
+            self.prn_status_lbl.setText(
+                f"Подключена вкладка <b>«{self.printers_draft['name']}»</b> "
+                f"(схема: {pal['name']}, ID: <code>{self.printers_draft['spreadsheet_id'][:22]}...</code>)"
+            )
+            self.prn_status_lbl.setStyleSheet("color: #145A32;")
+        else:
+            self.prn_status_lbl.setText(
+                "Не подключена. Нажмите «Подключить / Изменить», чтобы вставить ссылку на Google Таблицу «Принтеры»."
+            )
+            self.prn_status_lbl.setStyleSheet("color: #566573;")
+
+    def _edit_printers_table(self) -> None:
+        cur = self.printers_draft or {"name": "Принтеры", "url": "", "theme": "sky", "custom_color": ""}
+        dlg = TableEditDialog(
+            name=cur.get("name", "Принтеры"),
+            url=cur.get("url", ""),
+            is_main=False,
+            theme=cur.get("theme", "sky"),
+            custom_color=cur.get("custom_color", ""),
+            show_main_checkbox=False,
+            parent=self,
+        )
+        dlg.setWindowTitle("Подключение Google Таблицы «Принтеры»")
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            res = dlg.get_result()
+            res.pop("is_main", None)
+            self.printers_draft = res
+            self._refresh_printers_label()
+            self._rebuild_visible_tabs_checks()
+
+    def _clear_printers_table(self) -> None:
+        if not self.printers_draft:
+            return
+        self.printers_draft = None
+        self._refresh_printers_label()
+        self._rebuild_visible_tabs_checks()
+
+    def _test_printers_connection(self) -> None:
+        if not self.printers_draft or not self.printers_draft.get("spreadsheet_id"):
+            QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Принтеры».")
+            return
+        self._apply_draft_to_config(save=False)
+        self.sheets.reset_client()
+        ok, msg = self.sheets.test_connection(self.printers_draft)
+        prefix = "✅" if ok else "❌"
+        QMessageBox.information(self, "Проверка связи (Принтеры)", f"{prefix} {self.printers_draft['name']}: {msg}")
+
+    def _sync_hidden_draft_from_checks(self) -> None:
+        for key, cb in self._tab_vis_checks.items():
+            if cb.isChecked():
+                self._hidden_tabs_draft.discard(key)
+            else:
+                self._hidden_tabs_draft.add(key)
+
+    def _rebuild_visible_tabs_checks(self) -> None:
+        self._sync_hidden_draft_from_checks()
+        while self.vis_tabs_flow.count():
+            it = self.vis_tabs_flow.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        self._tab_vis_checks.clear()
+
+        entries = [
+            ("search_cartridges", "Поиск: Картриджи"),
+            ("search_printers", "Поиск: Принтеры"),
+        ]
+        for t in self.tables_draft:
+            sid = str(t.get("spreadsheet_id") or "")
+            if sid:
+                entries.append((sid, f"Картриджи: {t.get('name', 'Таблица')}"))
+        prn_label = f"Техника: {self.printers_draft['name']}" if self.printers_draft else "Принтеры (техника)"
+        entries.append(("printers", prn_label))
+        entries.extend(
+            [
+                ("typo", "Типография"),
+                ("price", "Прайс"),
+                ("reports", "Отчёты"),
+            ]
+        )
+
+        for key, label in entries:
+            cb = QCheckBox(label)
+            cb.setChecked(key not in self._hidden_tabs_draft)
+            self._tab_vis_checks[key] = cb
+            self.vis_tabs_flow.addWidget(cb)
+
     def _apply_draft_to_config(self, save: bool = True) -> None:
         masters = [self.master_combo.itemText(i) for i in range(self.master_combo.count())]
         self.config.set("credentials_path", self.cred_edit.text().strip() or "credentials.json", autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
+        self.config.set_printers_table(self.printers_draft, autosave=False)
+        self._sync_hidden_draft_from_checks()
+        self.config.set_hidden_tabs(sorted(self._hidden_tabs_draft), autosave=False)
         self.config.set("masters", masters, autosave=False)
         self.config.set("current_master", self.master_combo.currentText().strip(), autosave=False)
         self.config.set("active_year", self.year_edit.text().strip() or "2027", autosave=False)
@@ -669,6 +820,14 @@ class SettingsDialog(QDialog):
             self.config.save()
 
     def _save_and_close(self) -> None:
+        self._sync_hidden_draft_from_checks()
+        if self._tab_vis_checks and not any(cb.isChecked() for cb in self._tab_vis_checks.values()):
+            QMessageBox.warning(
+                self,
+                "Видимые вкладки",
+                "Нельзя отключить все вкладки сразу — оставьте включённой хотя бы одну.",
+            )
+            return
         self._apply_draft_to_config(save=True)
         self.sheets.reset_client()
         self.accept()

@@ -39,6 +39,7 @@ from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
 from app.paths import get_icon_ico, get_icon_png
 from app.price_tab import PriceTab
+from app.printers_tab import PrintersSearchTab, PrintersTab
 from app.reports_tab import ReportsTab
 from app.typo_data import TYPO_STATUS_LABELS
 from app.typo_tab import TypographyTab
@@ -266,7 +267,8 @@ class SyncWorker(QThread):
     def run(self) -> None:
         try:
             tables = self.config.get_tables()
-            if not tables:
+            prn_tbl = self.config.get_printers_table()
+            if not tables and not prn_tbl:
                 self.finished_ok.emit("Подключите Google Таблицу в Настройках", True)
                 return
 
@@ -314,10 +316,16 @@ class SyncWorker(QThread):
                 self.progress.emit(f"Синхронизация «{tbl['name']}» → {active_year}...")
                 active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year)
 
+            prn_total = 0
+            if prn_tbl and (not self.target_file_id or self.target_file_id == prn_tbl["spreadsheet_id"]):
+                self.progress.emit(f"Синхронизация техники «{prn_tbl['name']}» → {active_year}...")
+                prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, active_year)
+
+            prn_note = f", техника: {prn_total}" if prn_tbl else ""
             if flushed > 0:
-                msg = f"Отправлено из очереди: {flushed}, синхронизировано ({active_year}): {active_total}"
+                msg = f"Отправлено из очереди: {flushed}, синхронизировано ({active_year}): {active_total}{prn_note}"
             else:
-                msg = f"Синхронизировано ({active_year}): {active_total} записей"
+                msg = f"Синхронизировано ({active_year}): {active_total} картриджей{prn_note}"
             self.finished_ok.emit(msg, True)
         except Exception as exc:
             self.failed.emit(str(exc), True)
@@ -366,6 +374,7 @@ class MainWindow(QMainWindow):
         self.cache_db = cache_db
         self.sheets = sheets
         self.employee_tabs: Dict[str, EmployeeTab] = {}
+        self.printers_tab: Optional[PrintersTab] = None
         self._workers: List[QThread] = []
         self._sync_busy: bool = False
         self._resync_flush_needed: bool = False
@@ -449,7 +458,7 @@ class MainWindow(QMainWindow):
             # Brief delay so initial LAN beacons & Google profile sync can populate taken names/avatars
             QTimer.singleShot(650, self._prompt_first_run_profile)
 
-        if self.config.get_tables() and self.config.resolve_credentials_path().exists():
+        if (self.config.get_tables() or self.config.get_printers_table()) and self.config.resolve_credentials_path().exists():
             QTimer.singleShot(450, lambda: self._start_sync())
 
     def _restore_window_geometry(self) -> None:
@@ -655,6 +664,11 @@ class MainWindow(QMainWindow):
         self._active_side: str = "left"
 
         self.search_page = self._build_search_tab()
+        self.printers_search_tab = PrintersSearchTab(self.config, self.cache_db)
+        self.printers_search_tab.record_edited.connect(self._on_printer_search_record_edited)
+        self.printers_search_tab.record_deleted.connect(self._on_printer_search_record_deleted)
+        self.printers_search_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 6500))
+
         self.typo_tab = TypographyTab(self.config, self.cache_db)
         self.typo_tab.orders_changed.connect(self._on_typo_orders_changed)
         self.typo_tab.services_changed.connect(self._on_typo_services_changed)
@@ -712,7 +726,7 @@ class MainWindow(QMainWindow):
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(
-            "Сквозной поиск по всем файлам и годам: № картриджа, клиент, модель, работа или дата..."
+            "Поиск по базе картриджей (все файлы и годы): № картриджа, клиент, модель, работа или дата..."
         )
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setFixedHeight(28)
@@ -948,50 +962,88 @@ class MainWindow(QMainWindow):
             old_tab.deleteLater()
         self.employee_tabs.clear()
 
+        if self.printers_tab is not None:
+            self.printers_tab.deleteLater()
+            self.printers_tab = None
+
         tables = self.config.get_tables()
+        prn_tbl = self.config.get_printers_table()
         self.setup_banner.setVisible(
-            (len(tables) == 0) or (not self.config.resolve_credentials_path().exists())
+            (len(tables) == 0 and prn_tbl is None) or (not self.config.resolve_credentials_path().exists())
         )
 
-        # Left side: Global Search + Employee sheets
-        self.pages_stack.addWidget(self.search_page)
-        self._left_widgets.append(self.search_page)
-        self.left_tab_bar.addTab("Поиск по всей базе")
+        # Always keep EmployeeTab / PrintersTab instances ready if visible
+        def _add_left(widget: QWidget, label: str, icon=None) -> None:
+            self.pages_stack.addWidget(widget)
+            self._left_widgets.append(widget)
+            if icon is not None:
+                self.left_tab_bar.addTab(icon, label)
+            else:
+                self.left_tab_bar.addTab(label)
+
+        def _add_right(widget: QWidget, label: str) -> None:
+            self.pages_stack.addWidget(widget)
+            self._right_widgets.append(widget)
+            self.right_tab_bar.addTab(label)
+
+        # Left side: Search Cartridges, Search Printers, Employee Cartridge Sheets, Printers Journal
+        if self.config.is_tab_visible("search_cartridges"):
+            _add_left(self.search_page, "Поиск: Картриджи")
+
+        if self.config.is_tab_visible("search_printers"):
+            _add_left(self.printers_search_tab, "Поиск: Принтеры")
 
         for tbl in tables:
+            sid = tbl["spreadsheet_id"]
+            if not self.config.is_tab_visible(sid):
+                continue
             pal = get_theme_palette(tbl.get("theme", "mint"), tbl.get("custom_color", ""))
             emp_tab = EmployeeTab(tbl, self.config, self.cache_db)
             emp_tab.request_flush_queue.connect(lambda: self._start_sync(only_flush_queue=True))
-            emp_tab.request_sync_table.connect(lambda sid: self._start_sync(target_file_id=sid))
+            emp_tab.request_sync_table.connect(lambda s: self._start_sync(target_file_id=s))
             emp_tab.request_reserve_numbers.connect(self._reserve_numbers_async)
             emp_tab.request_push_lists.connect(self._push_lists_async)
             emp_tab.request_global_history.connect(self._jump_to_global_history)
             emp_tab.table_prefs_changed.connect(self._sync_employee_table_prefs)
             emp_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             emp_tab.data_changed.connect(self._on_any_data_changed)
-            self.employee_tabs[tbl["spreadsheet_id"]] = emp_tab
-            self.pages_stack.addWidget(emp_tab)
-            self._left_widgets.append(emp_tab)
-            self.left_tab_bar.addTab(make_color_dot_icon(pal["dot"], size=11), tbl["name"])
+            self.employee_tabs[sid] = emp_tab
+            _add_left(emp_tab, tbl["name"], icon=make_color_dot_icon(pal["dot"], size=11))
 
-        # Right side: Typography & Price List
-        self.pages_stack.addWidget(self.typo_tab)
-        self._right_widgets.append(self.typo_tab)
-        self.right_tab_bar.addTab("Типография")
+        if prn_tbl and self.config.is_tab_visible("printers"):
+            p_pal = get_theme_palette(prn_tbl.get("theme", "sky"), prn_tbl.get("custom_color", ""))
+            self.printers_tab = PrintersTab(prn_tbl, self.config, self.cache_db)
+            self.printers_tab.request_flush_queue.connect(lambda: self._start_sync(only_flush_queue=True))
+            self.printers_tab.request_sync_printers.connect(
+                lambda sid=prn_tbl["spreadsheet_id"]: self._start_sync(target_file_id=sid)
+            )
+            self.printers_tab.request_push_lists.connect(self._push_lists_async)
+            self.printers_tab.request_serial_history.connect(self._jump_to_printer_serial_history)
+            self.printers_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
+            self.printers_tab.data_changed.connect(self._on_printers_data_changed)
+            _add_left(self.printers_tab, prn_tbl["name"], icon=make_color_dot_icon(p_pal["dot"], size=11))
 
-        self.pages_stack.addWidget(self.price_tab)
-        self._right_widgets.append(self.price_tab)
-        self.right_tab_bar.addTab("Прайс")
+        # Right side: Typography, Price List, Reports (all toggleable!)
+        if self.config.is_tab_visible("typo"):
+            _add_right(self.typo_tab, "Типография")
 
-        self.pages_stack.addWidget(self.reports_tab)
-        self._right_widgets.append(self.reports_tab)
-        self.right_tab_bar.addTab("Отчёты")
+        if self.config.is_tab_visible("price"):
+            _add_right(self.price_tab, "Прайс")
+
+        if self.config.is_tab_visible("reports"):
+            _add_right(self.reports_tab, "Отчёты")
+
+        # Safety guard: never leave the window with 0 visible tabs
+        if not self._left_widgets and not self._right_widgets:
+            _add_left(self.search_page, "Поиск: Картриджи")
 
         self.left_tab_bar.blockSignals(False)
         self.right_tab_bar.blockSignals(False)
         self._handling_tab_move = False
 
         target_key = prev_tab_key or str(self.config.get("last_active_tab", "") or "")
+        if target_key == "search":
+            target_key = "search_cartridges"
         all_widgets = list(self._left_widgets) + list(self._right_widgets)
         restored = False
         if target_key:
@@ -1001,10 +1053,12 @@ class MainWindow(QMainWindow):
                     restored = True
                     break
         if not restored:
-            if len(self._left_widgets) > 1:
-                self._activate_tab_widget(self._left_widgets[1], persist=False)
-            elif self._left_widgets:
-                self._activate_tab_widget(self._left_widgets[0], persist=False)
+            # Prefer first working journal tab if present, else first available tab
+            work_tabs = [w for w in self._left_widgets if isinstance(w, (EmployeeTab, PrintersTab))]
+            if work_tabs:
+                self._activate_tab_widget(work_tabs[0], persist=False)
+            elif all_widgets:
+                self._activate_tab_widget(all_widgets[0], persist=False)
 
     def _sync_employee_table_prefs(self, prefs: Dict[str, Any]) -> None:
         sender = self.sender()
@@ -1014,7 +1068,11 @@ class MainWindow(QMainWindow):
 
     def _tab_key_for_widget(self, w: Optional[QWidget]) -> str:
         if w is self.search_page:
-            return "search"
+            return "search_cartridges"
+        if w is self.printers_search_tab:
+            return "search_printers"
+        if self.printers_tab is not None and w is self.printers_tab:
+            return "printers"
         if w is self.typo_tab:
             return "typo"
         if w is self.price_tab:
@@ -1034,12 +1092,15 @@ class MainWindow(QMainWindow):
                 moved_w = self._left_widgets.pop(from_idx)
                 self._left_widgets.insert(to_idx, moved_w)
 
-            if self.search_page in self._left_widgets:
-                search_idx = self._left_widgets.index(self.search_page)
-                if search_idx > 0:
-                    self.left_tab_bar.moveTab(search_idx, 0)
-                    self._left_widgets.pop(search_idx)
-                    self._left_widgets.insert(0, self.search_page)
+            pin_pos = 0
+            for pinned_w in (self.search_page, self.printers_search_tab):
+                if pinned_w in self._left_widgets:
+                    cur_idx = self._left_widgets.index(pinned_w)
+                    if cur_idx != pin_pos:
+                        self.left_tab_bar.moveTab(cur_idx, pin_pos)
+                        self._left_widgets.pop(cur_idx)
+                        self._left_widgets.insert(pin_pos, pinned_w)
+                    pin_pos += 1
 
             ordered_ids = [
                 w.table_cfg["spreadsheet_id"]
@@ -1131,8 +1192,10 @@ class MainWindow(QMainWindow):
                 "QPushButton:hover { background: #D4EFDF; }"
             )
 
+        pst = self.cache_db.get_printer_stats()
+        prn_stat = f"  |  Принтеры: {pst['total']:,}" if pst["total"] > 0 else ""
         self.status_stats_label.setText(
-            f"В базе: {st['total']:,} (акт.: {st['active']:,}, архив: {st['archive']:,})  |  "
+            f"Картриджи: {st['total']:,} (акт.: {st['active']:,}, архив: {st['archive']:,}){prn_stat}  |  "
             f"Запас №: {reserve}  |  Синхр.: {st['last_sync']}".replace(",", " ")
         )
         for tab in self.employee_tabs.values():
@@ -1449,8 +1512,10 @@ class MainWindow(QMainWindow):
             self._rebuild_tabs()
             self._refresh_filter_combos()
             self._run_search()
+            self.printers_search_tab.refresh_filters()
+            self.printers_search_tab.run_search()
             self._update_status_indicators()
-            if res and self.config.get_tables() and self.config.resolve_credentials_path().exists():
+            if res and (self.config.get_tables() or self.config.get_printers_table()) and self.config.resolve_credentials_path().exists():
                 self._start_sync()
 
     def _on_toners_updated_from_settings(self) -> None:
@@ -1468,10 +1533,16 @@ class MainWindow(QMainWindow):
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
             tab.reload_table(scroll_to_bottom=False)
+        if self.printers_tab is not None:
+            self.printers_tab.reload_autocomplete()
+            self.printers_tab.refresh_sheet_combo()
+            self.printers_tab.reload_table(scroll_to_bottom=False)
+        self.printers_search_tab.refresh_filters()
+        self.printers_search_tab.run_search()
         self._update_status_indicators()
 
     def _on_background_tick(self) -> None:
-        if not self.config.get_tables() or not self.config.resolve_credentials_path().exists():
+        if (not self.config.get_tables() and not self.config.get_printers_table()) or not self.config.resolve_credentials_path().exists():
             return
         self._start_sync(silent=True)
 
@@ -1526,6 +1597,12 @@ class MainWindow(QMainWindow):
             tab.reload_autocomplete()
             tab.refresh_sheet_combo()
             tab.reload_table(scroll_to_bottom=False)
+        if self.printers_tab is not None:
+            self.printers_tab.reload_autocomplete()
+            self.printers_tab.refresh_sheet_combo()
+            self.printers_tab.reload_table(scroll_to_bottom=False)
+        self.printers_search_tab.refresh_filters()
+        self.printers_search_tab.run_search()
         self._update_status_indicators()
         self.statusBar().showMessage(msg)
 
@@ -1575,6 +1652,13 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _jump_to_global_history(self, number: str) -> None:
+        if self.search_page not in self._left_widgets:
+            QMessageBox.information(
+                self,
+                "Поиск скрыт",
+                "Вкладка «Поиск: Картриджи» отключена в Настройках → Рабочее место.",
+            )
+            return
         self._activate_tab_widget(self.search_page, persist=True)
         self.file_filter_combo.setCurrentIndex(0)
         self.sheet_filter_combo.setCurrentIndex(0)
@@ -1582,6 +1666,74 @@ class MainWindow(QMainWindow):
         self.chk_only_unbilled.setChecked(False)
         self.search_edit.setText(number)
         self._run_search()
+
+    def _jump_to_printer_serial_history(self, serial: str) -> None:
+        if self.printers_search_tab not in self._left_widgets:
+            QMessageBox.information(
+                self,
+                "Поиск скрыт",
+                "Вкладка «Поиск: Принтеры» отключена в Настройках → Рабочее место.",
+            )
+            return
+        self._activate_tab_widget(self.printers_search_tab, persist=True)
+        self.printers_search_tab.search_serial(serial)
+
+    def _on_printers_data_changed(self) -> None:
+        self.printers_search_tab.refresh_filters()
+        self.printers_search_tab.run_search()
+        self._update_status_indicators()
+
+    def _on_printer_search_record_edited(self, updated: Dict[str, Any]) -> None:
+        if self.printers_tab is not None:
+            orig = self.cache_db.resolve_printer_record(
+                record_id=int(updated.get("id") or 0),
+                file_id=str(updated.get("file_id") or ""),
+                sheet_name=str(updated.get("sheet_name") or ""),
+                row_num=int(updated.get("row_num") or 0),
+            ) or dict(updated)
+            self.printers_tab._apply_record_edit(orig, updated)
+            return
+        rec_id = int(updated.get("id") or 0)
+        if rec_id <= 0:
+            return
+        updated["pending"] = True
+        actual_id = self.cache_db.update_printer_record_local(rec_id, updated)
+        if actual_id > 0:
+            rec_id = actual_id
+            updated["id"] = actual_id
+        self.cache_db.enqueue_op(
+            op_type="edit_printer_record",
+            file_id=str(updated.get("file_id") or ""),
+            file_name=str(updated.get("file_name") or "Принтеры"),
+            sheet_name=str(updated.get("sheet_name") or self.config.get("active_year", "2027")),
+            local_record_id=rec_id,
+            payload=updated,
+        )
+        self._on_printers_data_changed()
+        self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_printer_search_record_deleted(self, rec: Dict[str, Any]) -> None:
+        if self.printers_tab is not None:
+            self.printers_tab._delete_records([rec])
+            return
+        rec_id = int(rec.get("id") or 0)
+        if rec_id <= 0:
+            return
+        snap = self.cache_db.delete_local_printer_record(rec_id)
+        if snap:
+            if snap.get("pending"):
+                self.cache_db.remove_pending_ops_for_record(rec_id)
+            elif int(snap.get("row_num") or 0) >= 2:
+                self.cache_db.enqueue_op(
+                    op_type="delete_printer_record",
+                    file_id=str(snap.get("file_id") or ""),
+                    file_name=str(snap.get("file_name") or "Принтеры"),
+                    sheet_name=str(snap.get("sheet_name") or self.config.get("active_year", "2027")),
+                    local_record_id=rec_id,
+                    payload={"row_num": int(snap["row_num"])},
+                )
+        self._on_printers_data_changed()
+        self._start_sync(only_flush_queue=True, silent=True)
 
     def _selected_search_records(self) -> List[Dict[str, Any]]:
         sel = self.search_table.selectionModel()
@@ -1808,6 +1960,9 @@ class MainWindow(QMainWindow):
             search_flush()
         for tab in self.employee_tabs.values():
             tab.flush_ui_state()
+        if self.printers_tab is not None:
+            self.printers_tab.flush_ui_state()
+        self.printers_search_tab.flush_ui_state()
         self.price_tab.flush_ui_state()
 
         # Save normal window rectangle + maximized flag + active tab

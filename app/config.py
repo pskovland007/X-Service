@@ -26,6 +26,26 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "Флажок",
     ],
     "inkjet_parts": ["Промывка", "Прокачка", "Чип"],
+    "printer_works": [
+        "ТО",
+        "Диагностика",
+        "Ремонт термоузла",
+        "Термоплёнка (сет)",
+        "Бушинги",
+        "Комплект роликов забора бумаги",
+        "Ролик захвата бумаги",
+        "Ремонт узла подачи бумаги",
+        "Чистка блока проявки",
+        "Ремонт драм-юнита",
+        "Сброс и замена абсорбера",
+        "Прокачка ПГ и СНПЧ",
+        "Прочистка ПГ",
+        "Прошивка",
+        "Настройка ПО",
+        "Выезд инженера",
+        "Ремонт блока питания",
+        "Заправка",
+    ],
     "price_password": "1234",
     "reports_password": "",
     "counter_start": 38082,
@@ -34,6 +54,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "sync_interval_sec": 40,
     "active_year": "2027",
     "tables": [],
+    "printers_table": {},
+    "hidden_tabs": [],
     "column_widths": {},
     "table_prefs": {},
     "window_geometry": {},
@@ -327,3 +349,60 @@ class AppConfig:
         self.data["user_avatar"] = (avatar_id or "").strip() or "cap_master"
         self.data["profile_configured"] = True
         self.save()
+
+    def get_printers_table(self) -> Optional[Dict[str, Any]]:
+        raw = self.data.get("printers_table")
+        if not isinstance(raw, dict):
+            return None
+        sid = str(raw.get("spreadsheet_id") or extract_spreadsheet_id(str(raw.get("url") or ""))).strip()
+        if not sid:
+            return None
+        return {
+            "name": str(raw.get("name") or "Принтеры").strip() or "Принтеры",
+            "url": str(raw.get("url") or sid).strip(),
+            "spreadsheet_id": sid,
+            "theme": str(raw.get("theme") or "sky").strip() or "sky",
+            "custom_color": str(raw.get("custom_color") or "").strip(),
+        }
+
+    def set_printers_table(self, tbl: Optional[Dict[str, Any]], autosave: bool = True) -> None:
+        if not tbl or not str(tbl.get("spreadsheet_id") or "").strip():
+            self.data["printers_table"] = {}
+        else:
+            self.data["printers_table"] = {
+                "name": str(tbl.get("name") or "Принтеры").strip() or "Принтеры",
+                "url": str(tbl.get("url") or tbl["spreadsheet_id"]).strip(),
+                "spreadsheet_id": str(tbl["spreadsheet_id"]).strip(),
+                "theme": str(tbl.get("theme") or "sky").strip() or "sky",
+                "custom_color": str(tbl.get("custom_color") or "").strip(),
+            }
+        if autosave:
+            self.save()
+
+    def get_hidden_tabs(self) -> List[str]:
+        raw = self.data.get("hidden_tabs") or []
+        out = []
+        seen = set()
+        for k in raw:
+            ks = str(k or "").strip()
+            if ks == "search":
+                ks = "search_cartridges"
+            if ks and ks not in seen:
+                seen.add(ks)
+                out.append(ks)
+        return out
+
+    def set_hidden_tabs(self, hidden: List[str], autosave: bool = True) -> None:
+        cleaned = []
+        seen = set()
+        for k in hidden or []:
+            ks = str(k or "").strip()
+            if ks and ks not in seen:
+                seen.add(ks)
+                cleaned.append(ks)
+        self.data["hidden_tabs"] = cleaned
+        if autosave:
+            self.save()
+
+    def is_tab_visible(self, tab_key: str) -> bool:
+        return str(tab_key or "").strip() not in set(self.get_hidden_tabs())

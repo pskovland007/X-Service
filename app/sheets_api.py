@@ -23,6 +23,18 @@ ACTIVE_HEADERS = [
     "Дата",
 ]
 
+PRINTER_ACTIVE_HEADERS = [
+    "Клиент",
+    "Принтер-Копир",
+    "S/n",
+    "Счётчик",
+    "Вып.работа",
+    "Дата",
+    "Мастер",
+    "Время",
+    "Стоимость",
+]
+
 DETAILS_SHEET_NAME = "Детали"
 DETAILS_HEADERS = [
     "Лист",
@@ -787,7 +799,7 @@ class SheetsClient:
         ws = self._ensure_settings_sheet(sh)
         smap = self._read_settings_map(ws)
 
-        for key in ("toners", "repair_parts", "inkjet_parts", "masters"):
+        for key in ("toners", "repair_parts", "inkjet_parts", "printer_works", "masters"):
             local_list: List[str] = list(self.config.get(key) or [])
             remote_list: List[str] = []
             if key in smap:
@@ -1075,7 +1087,7 @@ class SheetsClient:
             repairs = parse_repairs_json(it.get("repairs_json") or it.get("repairs"))
 
             def _rep_cell(rkey: str) -> Any:
-                if cat_code == "inkjet":
+                if cat_code in ("inkjet", "repair_office", "repair_pc"):
                     return ""
                 entry = repairs.get(rkey) or {}
                 if entry.get("enabled") and int(entry.get("price") or 0) > 0:
@@ -1153,7 +1165,7 @@ class SheetsClient:
                 continue
             cat_raw = padded[0].strip().lower()
             cat_code = CATEGORY_BY_LABEL.get(cat_raw, "laser_mono")
-            if cat_raw in ("laser_mono", "laser_color", "inkjet"):
+            if cat_raw in ("laser_mono", "laser_color", "inkjet", "repair_office", "repair_pc"):
                 cat_code = cat_raw
 
             cogs_raw = padded[18].strip()
@@ -1166,7 +1178,7 @@ class SheetsClient:
             repairs_cogs = cogs_data.get("repairs_cogs") or {}
 
             repairs: Dict[str, Dict[str, Any]] = {}
-            if cat_code != "inkjet":
+            if cat_code not in ("inkjet", "repair_office", "repair_pc"):
                 for offset, rkey in enumerate(repair_keys_order):
                     pv = _parse_int(padded[9 + offset])
                     repairs[rkey] = {
@@ -1181,7 +1193,7 @@ class SheetsClient:
                     "brand": padded[1].strip() or "Прочие",
                     "cartridge": cart,
                     "printers": padded[3].strip(),
-                    "construct_type": padded[4].strip() or ("Струйный" if cat_code == "inkjet" else "Всё-в-одном"),
+                    "construct_type": padded[4].strip() or ("Фиксированная" if cat_code in ("repair_office", "repair_pc") else ("Струйный" if cat_code == "inkjet" else "Всё-в-одном")),
                     "yield_pages": _parse_int(padded[5]),
                     "volume_ml": padded[6].strip(),
                     "refill_price": _parse_int(padded[7]),
@@ -1599,14 +1611,308 @@ class SheetsClient:
             )
         return cache_db.merge_remote_typo_orders(parsed)
 
+    # ==================== PRINTERS / EQUIPMENT SHEETS SYNC ====================
+    @staticmethod
+    def _is_printer_header_or_title_row(row: List[str]) -> bool:
+        joined = " ".join(str(c or "").strip().lower() for c in row[:9])
+        if not joined:
+            return True
+        if ("клиент" in joined and ("принтер" in joined or "работ" in joined)) or "принтеры-учёт" in joined:
+            return True
+        if "записывать технику очень просто" in joined:
+            return True
+        return False
+
+    def ensure_printer_active_sheet(self, sh: gspread.Spreadsheet, active_year: str = "2027") -> gspread.Worksheet:
+        try:
+            ws = sh.worksheet(active_year)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=active_year, rows=1000, cols=len(PRINTER_ACTIVE_HEADERS))
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:I1",
+                    values=[PRINTER_ACTIVE_HEADERS],
+                    value_input_option="USER_ENTERED",
+                )
+            )
+            return ws
+
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
+        if not first_row or all(not c.strip() for c in first_row):
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:I1",
+                    values=[PRINTER_ACTIVE_HEADERS],
+                    value_input_option="USER_ENTERED",
+                )
+            )
+        return ws
+
+    def sync_printer_active_sheet(
+        self,
+        table_cfg: Dict[str, Any],
+        cache_db: CacheDB,
+        active_year: str = "2027",
+    ) -> int:
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self.ensure_printer_active_sheet(sh, active_year)
+        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+
+        records: List[Dict[str, Any]] = []
+        for idx, row in enumerate(values, start=2):
+            padded = list(row) + [""] * max(0, 10 - len(row))
+            if idx <= 5 and self._is_printer_header_or_title_row(padded):
+                continue
+            client = padded[0].strip()
+            device = padded[1].strip()
+            serial = _clean_num_str(padded[2])
+            counter = _clean_num_str(padded[3])
+            work = padded[4].strip()
+            date_str = normalize_date_str(padded[5])
+            master = padded[6].strip()
+            work_time = padded[7].strip()
+            cost = _clean_num_str(padded[8])
+            comment = padded[9].strip()
+            if not (client or device or serial or work):
+                continue
+            records.append(
+                {
+                    "row_num": idx,
+                    "client": client,
+                    "device": device,
+                    "serial": serial,
+                    "counter": counter,
+                    "work": work,
+                    "date_str": date_str,
+                    "master": master,
+                    "work_time": work_time,
+                    "cost": cost,
+                    "comment": comment,
+                }
+            )
+
+        return cache_db.replace_printer_sheet_records(
+            file_id=table_cfg["spreadsheet_id"],
+            file_name=table_cfg["name"],
+            sheet_name=active_year,
+            is_archive=False,
+            records=records,
+        )
+
+    def sync_printer_archives(
+        self,
+        table_cfg: Dict[str, Any],
+        cache_db: CacheDB,
+        active_year: str = "2027",
+        force: bool = False,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[int, List[str]]:
+        """
+        Loads all non-active sheets of the Printers spreadsheet (e.g. historical 'Принтеры' 2009-2026)
+        as strictly read-only archive rows in 25,000-row quota-safe chunks.
+        """
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        total_loaded = 0
+        summary_lines: List[str] = []
+        chunk_size = 25000
+
+        for ws in sh.worksheets():
+            title = ws.title.strip()
+            if title == active_year or title in SERVICE_SHEETS:
+                continue
+            # Skip empty scratch sheets like Лист3 / Лист4
+            if not force and cache_db.is_archive_synced(table_cfg["spreadsheet_id"], title):
+                msg = f"{table_cfg['name']} / {title}: уже в кэше (пропуск)"
+                summary_lines.append(msg)
+                if progress_cb:
+                    progress_cb(msg)
+                continue
+
+            max_rows = max(ws.row_count, 1)
+            all_records: List[Dict[str, Any]] = []
+            start_row = 1
+            empty_chunks = 0
+
+            while start_row <= max_rows:
+                end_row = min(start_row + chunk_size - 1, max_rows)
+                if progress_cb:
+                    progress_cb(
+                        f"Загрузка архива техники «{table_cfg['name']}» → лист «{title}» (строки {start_row:,}–{end_row:,})...".replace(
+                            ",", " "
+                        )
+                    )
+                rng = f"A{start_row}:I{end_row}"
+                chunk = (
+                    _retry_on_quota(
+                        lambda r=rng: ws.get(r, value_render_option="FORMATTED_VALUE"),
+                        progress_cb=progress_cb,
+                    )
+                    or []
+                )
+                if not chunk:
+                    empty_chunks += 1
+                    if empty_chunks >= 2:
+                        break
+                    start_row = end_row + 1
+                    continue
+
+                empty_chunks = 0
+                for offset, row in enumerate(chunk):
+                    row_num = start_row + offset
+                    padded = list(row) + [""] * max(0, 9 - len(row))
+                    if row_num <= 6 and self._is_printer_header_or_title_row(padded):
+                        continue
+                    client = padded[0].strip()
+                    device = padded[1].strip()
+                    serial = _clean_num_str(padded[2])
+                    counter = _clean_num_str(padded[3])
+                    work = padded[4].strip()
+                    date_str = normalize_date_str(padded[5])
+                    master = padded[6].strip()
+                    work_time = padded[7].strip()
+                    cost = _clean_num_str(padded[8])
+                    if not (client or device or serial or work):
+                        continue
+                    # Legacy mini-sheets (e.g. Лист1) sometimes had only 6 columns without S/n & Counter
+                    if not date_str and padded[3].strip() and re.match(r"^\d{2,4}[-./]\d{1,2}[-./]\d{2,4}", padded[3].strip()):
+                        date_str = normalize_date_str(padded[3])
+                        work = padded[2].strip()
+                        cost = _clean_num_str(padded[4])
+                        master = padded[5].strip()
+                        serial = ""
+                        counter = ""
+
+                    all_records.append(
+                        {
+                            "row_num": row_num,
+                            "client": client,
+                            "device": device,
+                            "serial": serial,
+                            "counter": counter,
+                            "work": work,
+                            "date_str": date_str,
+                            "master": master,
+                            "work_time": work_time,
+                            "cost": cost,
+                            "comment": "",
+                        }
+                    )
+
+                if end_row >= max_rows:
+                    break
+                start_row = end_row + 1
+                time.sleep(0.35)
+
+            if not all_records:
+                continue
+
+            loaded = cache_db.replace_printer_sheet_records(
+                file_id=table_cfg["spreadsheet_id"],
+                file_name=table_cfg["name"],
+                sheet_name=title,
+                is_archive=True,
+                records=all_records,
+            )
+            total_loaded += loaded
+            line = f"{table_cfg['name']} / {title}: загружено {loaded:,} строк техники (только чтение)".replace(",", " ")
+            summary_lines.append(line)
+            if progress_cb:
+                progress_cb(line)
+
+        return total_loaded, summary_lines
+
+    def append_printer_record(
+        self,
+        table_cfg: Dict[str, Any],
+        record: Dict[str, Any],
+        active_year: str = "2027",
+    ) -> int:
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self.ensure_printer_active_sheet(sh, active_year)
+        row_values = [
+            str(record.get("client") or "").strip(),
+            str(record.get("device") or "").strip(),
+            str(record.get("serial") or "").strip(),
+            str(record.get("counter") or "").strip(),
+            str(record.get("work") or "").strip(),
+            normalize_date_str(str(record.get("date_str") or "")),
+            str(record.get("master") or "").strip(),
+            str(record.get("work_time") or "").strip(),
+            str(record.get("cost") or "").strip(),
+        ]
+        # Prevent Google Sheets from treating '1200+1500' or '=...' unexpectedly while keeping numbers numeric
+        if row_values[8].startswith("="):
+            row_values[8] = "'" + row_values[8]
+        resp = _retry_on_quota(
+            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:I1")
+        )
+        row_num = 0
+        try:
+            updated_range = resp.get("updates", {}).get("updatedRange", "")
+            m = re.search(r"![A-Z]+(\d+)", updated_range)
+            if m:
+                row_num = int(m.group(1))
+        except Exception:
+            row_num = 0
+        return row_num
+
+    def update_printer_record(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_num: int,
+        record: Dict[str, Any],
+    ) -> None:
+        if row_num < 2:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+        cost_val = str(record.get("cost") or "").strip()
+        if cost_val.startswith("="):
+            cost_val = "'" + cost_val
+        row_values = [
+            str(record.get("client") or "").strip(),
+            str(record.get("device") or "").strip(),
+            str(record.get("serial") or "").strip(),
+            str(record.get("counter") or "").strip(),
+            str(record.get("work") or "").strip(),
+            normalize_date_str(str(record.get("date_str") or "")),
+            str(record.get("master") or "").strip(),
+            str(record.get("work_time") or "").strip(),
+            cost_val,
+        ]
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A{row_num}:I{row_num}",
+                values=[row_values],
+                value_input_option="USER_ENTERED",
+            )
+        )
+
+    def delete_printer_record(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_num: int,
+    ) -> None:
+        if row_num < 2:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+        _retry_on_quota(lambda: ws.delete_rows(row_num))
+
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         ops = cache_db.get_pending_ops()
         if not ops:
             return 0, 0, ""
 
         tables_by_id = {t["spreadsheet_id"]: t for t in self.config.get_tables()}
+        prn_tbl = self.config.get_printers_table()
+        if prn_tbl:
+            tables_by_id.setdefault(prn_tbl["spreadsheet_id"], prn_tbl)
         flushed = 0
         deleted_sheets = set()
+        deleted_printer_sheets = set()
 
         for op in ops:
             tbl = tables_by_id.get(op["file_id"])
@@ -1681,6 +1987,31 @@ class SheetsClient:
                 elif op_type == "sync_typo_services":
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_typo_services_sheet(main_tbl, cache_db)
+                elif op_type == "add_printer_record":
+                    row_num = self.append_printer_record(tbl, payload, active_year=sheet_name)
+                    if local_id > 0:
+                        cache_db.mark_printer_record_synced(
+                            local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
+                elif op_type == "edit_printer_record":
+                    rec = cache_db.resolve_printer_record(
+                        record_id=local_id,
+                        file_id=tbl["spreadsheet_id"],
+                        sheet_name=sheet_name,
+                        row_num=int(payload.get("row_num") or 0),
+                    )
+                    target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
+                    actual_id = int((rec or {}).get("id") or local_id or 0)
+                    if target_row >= 2:
+                        self.update_printer_record(tbl, sheet_name, target_row, payload)
+                        cache_db.mark_printer_record_synced(
+                            actual_id, target_row, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
+                elif op_type == "delete_printer_record":
+                    target_row = int(payload.get("row_num") or 0)
+                    if target_row >= 2:
+                        self.delete_printer_record(tbl, sheet_name, target_row)
+                        deleted_printer_sheets.add((tbl["spreadsheet_id"], sheet_name))
 
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1
@@ -1693,6 +2024,14 @@ class SheetsClient:
             if tbl:
                 try:
                     self.sync_active_sheet(tbl, cache_db, active_year=sname)
+                except Exception:
+                    pass
+
+        for sid, sname in deleted_printer_sheets:
+            tbl = tables_by_id.get(sid)
+            if tbl:
+                try:
+                    self.sync_printer_active_sheet(tbl, cache_db, active_year=sname)
                 except Exception:
                     pass
 
