@@ -27,6 +27,17 @@ PYINSTALLER_ENV_VARS = (
 )
 
 
+def _target_exe_asset_name() -> str:
+    """Returns X-Service-Win7.exe on Windows 7/8 (major < 10), otherwise X-Service.exe."""
+    if os.name == "nt":
+        try:
+            if sys.getwindowsversion().major < 10:
+                return "X-Service-Win7.exe"
+        except Exception:
+            pass
+    return EXE_ASSET_NAME
+
+
 def parse_version(version_str: str) -> Tuple[int, ...]:
     cleaned = (version_str or "").strip().lstrip("vV")
     parts = []
@@ -123,20 +134,21 @@ class UpdateCheckerThread(QThread):
                 self.up_to_date.emit(APP_VERSION)
                 return
 
+            asset_name = _target_exe_asset_name()
             download_url = ""
             expected_size = 0
             sha_url = ""
             for asset in data.get("assets") or []:
                 aname = str(asset.get("name", "")).lower()
-                if aname == EXE_ASSET_NAME.lower():
+                if aname == asset_name.lower():
                     download_url = str(asset.get("browser_download_url") or "")
                     expected_size = int(asset.get("size") or 0)
-                elif aname == f"{EXE_ASSET_NAME.lower()}.sha256":
+                elif aname == f"{asset_name.lower()}.sha256":
                     sha_url = str(asset.get("browser_download_url") or "")
 
             if not download_url:
                 self.check_failed.emit(
-                    f"Найден релиз v{clean_new}, но файл {EXE_ASSET_NAME} ещё собирается или не прикреплён."
+                    f"Найден релиз v{clean_new}, но файл {asset_name} ещё собирается или не прикреплён."
                 )
                 return
 
