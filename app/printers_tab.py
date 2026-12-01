@@ -1171,6 +1171,23 @@ class PrintersTab(QWidget):
         is_active = (sheet == self.active_year)
         limit = 0 if (is_active or q) else self.ARCHIVE_VIEW_LIMIT
 
+        prev_scroll = self.table_view.verticalScrollBar().value()
+        prev_sel_ids = set()
+        prev_cur_id = None
+        prev_cur_col = 0
+        sel_model = self.table_view.selectionModel()
+        if not scroll_to_bottom and sel_model is not None:
+            for idx in sel_model.selectedRows():
+                rec = self.table_model.row_at(idx.row())
+                if rec and rec.get("id") is not None:
+                    prev_sel_ids.add(rec.get("id"))
+            cur_idx = sel_model.currentIndex()
+            if cur_idx.isValid():
+                cur_rec = self.table_model.row_at(cur_idx.row())
+                if cur_rec and cur_rec.get("id") is not None:
+                    prev_cur_id = cur_rec.get("id")
+                    prev_cur_col = cur_idx.column()
+
         rows = self.cache_db.get_printer_sheet_records(
             self.table_cfg["spreadsheet_id"],
             sheet,
@@ -1190,6 +1207,25 @@ class PrintersTab(QWidget):
 
         if scroll_to_bottom and rows:
             QTimer.singleShot(25, self.table_view.scrollToBottom)
+        elif rows and (prev_sel_ids or prev_cur_id is not None):
+            from PySide6.QtCore import QItemSelectionModel
+            sm = self.table_view.selectionModel()
+            if sm is not None:
+                for r_i, r_obj in enumerate(rows):
+                    rid = r_obj.get("id")
+                    if rid in prev_sel_ids:
+                        sm.select(
+                            self.table_model.index(r_i, 0),
+                            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                        )
+                    if prev_cur_id is not None and rid == prev_cur_id:
+                        sm.setCurrentIndex(
+                            self.table_model.index(r_i, min(prev_cur_col, self.table_model.columnCount() - 1)),
+                            QItemSelectionModel.SelectionFlag.NoUpdate,
+                        )
+            self.table_view.verticalScrollBar().setValue(prev_scroll)
+        elif not scroll_to_bottom:
+            self.table_view.verticalScrollBar().setValue(prev_scroll)
 
     def _on_calendar_date_selected(self, qdate: QDate) -> None:
         row_idx = self.table_model.find_first_row_for_qdate(qdate)

@@ -275,9 +275,10 @@ def compute_cartridge_report(
         master = str(rec.get("master") or "").strip() or "Не указан"
         m_ent = masters_map.get(master)
         if m_ent is None:
-            m_ent = {"total": 0, "refills": 0, "repairs": 0}
+            m_ent = {"total": 0, "refills": 0, "repairs": 0, "days": set()}
             masters_map[master] = m_ent
         m_ent["total"] += 1
+        m_ent["days"].add((ry, rm, rd))
         if cls["is_refill"]:
             m_ent["refills"] += 1
         if cls["is_repair"]:
@@ -304,12 +305,15 @@ def compute_cartridge_report(
     by_master = []
     for m_name, vals in masters_map.items():
         share = round((vals["total"] / total_done) * 100.0, 1) if total_done > 0 else 0.0
+        m_days = len(vals["days"])
+        m_avg = round(vals["total"] / m_days, 1) if m_days > 0 else 0.0
         by_master.append(
             {
                 "master": m_name,
                 "total": vals["total"],
                 "refills": vals["refills"],
                 "repairs": vals["repairs"],
+                "avg_per_day": m_avg,
                 "share_pct": share,
             }
         )
@@ -671,9 +675,10 @@ def compute_printer_report(
         for m_name in normalize_printer_masters(rec.get("master")):
             m_ent = masters_map.get(m_name)
             if m_ent is None:
-                m_ent = {"total": 0, "to_count": 0, "repairs": 0}
+                m_ent = {"total": 0, "to_count": 0, "repairs": 0, "days": set()}
                 masters_map[m_name] = m_ent
             m_ent["total"] += 1
+            m_ent["days"].add((ry, rm, rd))
             master_credit_total += 1
             if cls["is_to"]:
                 m_ent["to_count"] += 1
@@ -693,12 +698,15 @@ def compute_printer_report(
     denom = master_credit_total if master_credit_total > 0 else total_done
     for m_name, vals in masters_map.items():
         share = round((vals["total"] / denom) * 100.0, 1) if denom > 0 else 0.0
+        m_days = len(vals["days"])
+        m_avg = round(vals["total"] / m_days, 1) if m_days > 0 else 0.0
         by_master.append(
             {
                 "master": m_name,
                 "total": vals["total"],
                 "to_count": vals["to_count"],
                 "repairs": vals["repairs"],
+                "avg_per_day": m_avg,
                 "share_pct": share,
             }
         )

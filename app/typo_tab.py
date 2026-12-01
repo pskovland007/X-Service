@@ -49,6 +49,7 @@ from app.typo_data import (
     format_file_size,
     format_order_works_summary,
     format_rub,
+    inspect_typo_file,
     normalize_typo_status,
     parse_json_list,
     sanitize_typo_filename,
@@ -486,7 +487,7 @@ class _DropFilesFrame(QFrame):
 
 
 class _TypoOrderCard(QFrame):
-    """Compact clickable card in the left Typography orders queue."""
+    """Compact clickable card in the left Typography orders queue with clean rounded border."""
 
     clicked = Signal(str)
 
@@ -507,34 +508,42 @@ class _TypoOrderCard(QFrame):
 
         if selected:
             self.setStyleSheet(
-                f"""
-                QFrame#TypoOrderCard {{
+                """
+                QFrame#TypoOrderCard {
                     background-color: #E6F7EC;
                     border: 1.5px solid #198744;
-                    border-left: 5px solid #145A32;
                     border-radius: 8px;
-                }}
+                }
                 """
             )
+            accent_color = "#145A32"
         else:
             self.setStyleSheet(
-                f"""
-                QFrame#TypoOrderCard {{
+                """
+                QFrame#TypoOrderCard {
                     background-color: #FFFFFF;
                     border: 1px solid #D5E2DA;
-                    border-left: 4px solid {st_cfg['dot']};
                     border-radius: 8px;
-                }}
-                QFrame#TypoOrderCard:hover {{
+                }
+                QFrame#TypoOrderCard:hover {
                     background-color: #F4FBF6;
                     border-color: #A9DFBF;
-                    border-left: 4px solid {st_cfg['dot']};
-                }}
+                }
                 """
             )
+            accent_color = st_cfg["dot"]
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 8, 10, 8)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(6, 7, 10, 7)
+        outer.setSpacing(8)
+
+        accent_bar = QFrame()
+        accent_bar.setFixedWidth(4)
+        accent_bar.setStyleSheet(f"QFrame {{ background-color: {accent_color}; border: none; border-radius: 2px; }}")
+        outer.addWidget(accent_bar)
+
+        lay = QVBoxLayout()
+        lay.setContentsMargins(0, 1, 0, 1)
         lay.setSpacing(4)
 
         # Row 1: № + Client + Urgent + Status badge
@@ -568,30 +577,34 @@ class _TypoOrderCard(QFrame):
         sum_lbl.setStyleSheet("font-size: 8.6pt; color: #4D5656; background: transparent; border: none;")
         lay.addWidget(sum_lbl)
 
-        # Row 3: Files + Checklist progress + Total + Time
+        # Row 3: Clear readable metadata + Total + Time
         r3 = QHBoxLayout()
         r3.setContentsMargins(0, 1, 0, 0)
         r3.setSpacing(8)
 
         meta_parts = []
         if files:
-            meta_parts.append(f"📎 {len(files)}")
-        if items:
-            meta_parts.append(f"☑ {done_cnt}/{len(items)}")
+            fcnt = len(files)
+            f_word = "файл" if fcnt == 1 else ("файла" if 2 <= fcnt <= 4 else "файлов")
+            meta_parts.append(f"{fcnt} {f_word}")
+        if items and st != "done":
+            meta_parts.append(f"вып. {done_cnt}/{len(items)}")
         if total > 0:
             meta_parts.append(f"<b>{format_rub(total)}</b>")
         meta_lbl = QLabel("  •  ".join(meta_parts) if meta_parts else "—")
         meta_lbl.setTextFormat(Qt.TextFormat.RichText)
-        meta_lbl.setStyleSheet("font-size: 8.2pt; color: #566573; background: transparent; border: none;")
+        meta_lbl.setStyleSheet("font-size: 8.4pt; color: #566573; background: transparent; border: none;")
 
         created_at = str(order.get("created_at") or "")
         short_time = created_at[-5:] if len(created_at) >= 5 else created_at
         tm_lbl = QLabel(short_time)
-        tm_lbl.setStyleSheet("font-size: 8pt; color: #7F8C8D; background: transparent; border: none;")
+        tm_lbl.setStyleSheet("font-size: 8.2pt; color: #7F8C8D; background: transparent; border: none;")
 
         r3.addWidget(meta_lbl, 1)
         r3.addWidget(tm_lbl)
         lay.addLayout(r3)
+
+        outer.addLayout(lay, 1)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1132,6 +1145,20 @@ class TypographyTab(QWidget):
                 border-color: #198744;
                 color: #FFFFFF;
             }
+            QPushButton#PrimaryBtn {
+                background-color: #198744;
+                border: 1px solid #145A32;
+                border-radius: 6px;
+                color: #FFFFFF;
+                font-weight: 700;
+                padding: 0px 14px;
+            }
+            QPushButton#PrimaryBtn:hover {
+                background-color: #145A32;
+            }
+            QPushButton#PrimaryBtn:pressed {
+                background-color: #0E4325;
+            }
             """
         )
 
@@ -1285,9 +1312,17 @@ class TypographyTab(QWidget):
                 rf_lay.setContentsMargins(9, 6, 9, 6)
                 rf_lay.setSpacing(8)
 
+                mbadge = str(f.get("meta_badge") or "").strip()
+                if not mbadge and has_local:
+                    mbadge = str(inspect_typo_file(lpath).get("meta_badge") or "")
+                badge_html = ""
+                if mbadge:
+                    b_col = "#B9770E" if mbadge.startswith("?") else "#145A32"
+                    b_bg = "#FEF5E7" if mbadge.startswith("?") else "#E6F7EC"
+                    badge_html = f"  <span style='background:{b_bg};color:{b_col};font-size:8.2pt;font-weight:700;'>&nbsp;{escape(mbadge)}&nbsp;</span>"
                 name_lbl = QLabel(
                     f"{_file_emoji(fname)} <b>{escape(fname)}</b> "
-                    f"<span style='color:#7F8C8D;font-size:8.4pt;'>({format_file_size(fsize)})</span>"
+                    f"<span style='color:#7F8C8D;font-size:8.4pt;'>({format_file_size(fsize)})</span>{badge_html}"
                 )
                 name_lbl.setTextFormat(Qt.TextFormat.RichText)
                 name_lbl.setStyleSheet("font-size: 9.2pt; color: #1C2833; background: transparent; border: none;")
@@ -1408,7 +1443,7 @@ class TypographyTab(QWidget):
                 rw_lay.setContentsMargins(10, 6, 8, 6)
                 rw_lay.setSpacing(8)
 
-                cb = QCheckBox(f"{nm}  —  {qty} {unit}")
+                cb = QCheckBox(nm)
                 cb.setChecked(is_done)
                 cb.setCursor(Qt.CursorShape.PointingHandCursor)
                 if is_done:
@@ -1419,7 +1454,18 @@ class TypographyTab(QWidget):
                     cb.setStyleSheet("QCheckBox { font-size: 9.5pt; font-weight: 600; color: #1C2833; background: transparent; }")
                 cb.toggled.connect(lambda checked, i=idx: self._toggle_work_item_done(i, checked))
 
+                qty_sp = QSpinBox()
+                qty_sp.setRange(1, 99999)
+                qty_sp.setValue(max(1, qty))
+                qty_sp.setSuffix(f" {unit}")
+                qty_sp.setFixedHeight(24)
+                qty_sp.setMinimumWidth(86)
+                qty_sp.setToolTip("Изменить фактическое количество страниц / фото (сумма пересчитается автоматически)")
+                qty_sp.editingFinished.connect(lambda i=idx, sp=qty_sp: self._update_work_item_qty(i, sp.value()))
+
                 p_lbl = QLabel(format_rub(sub) if sub > 0 else "—")
+                p_lbl.setMinimumWidth(68)
+                p_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 p_lbl.setStyleSheet(
                     f"font-size: 9.4pt; font-weight: 700; color: {'#5D7366' if is_done else '#145A32'}; background: transparent; border: none;"
                 )
@@ -1436,6 +1482,7 @@ class TypographyTab(QWidget):
                 b_rm_w.clicked.connect(lambda _=False, i=idx: self._remove_work_from_current_order(i))
 
                 rw_lay.addWidget(cb, 1)
+                rw_lay.addWidget(qty_sp)
                 rw_lay.addWidget(p_lbl)
                 rw_lay.addWidget(b_rm_w)
                 self.det_works_list_lay.addWidget(row_w)
@@ -1502,6 +1549,11 @@ class TypographyTab(QWidget):
         if not order or order.get("status") == new_st:
             return
         order["status"] = new_st
+        if new_st == "done":
+            its = parse_json_list(order.get("items_json"))
+            for x in its:
+                x["done"] = True
+            order["items_json"] = json.dumps(its, ensure_ascii=False)
         self._commit_order_update(order, f"Статус «{TYPO_STATUS_LABELS.get(new_st, new_st)}»")
 
     def _on_quick_status_clicked(self) -> None:
@@ -1518,6 +1570,11 @@ class TypographyTab(QWidget):
         else:
             nxt = "in_progress"
         order["status"] = nxt
+        if nxt == "done":
+            its = parse_json_list(order.get("items_json"))
+            for x in its:
+                x["done"] = True
+            order["items_json"] = json.dumps(its, ensure_ascii=False)
         self._commit_order_update(order, f"Статус «{TYPO_STATUS_LABELS.get(nxt, nxt)}»")
 
     def _toggle_work_item_done(self, item_idx: int, checked: bool) -> None:
@@ -1583,6 +1640,7 @@ class TypographyTab(QWidget):
             copied = _copy_file_into_order_dir(p, self._selected_order_uid)
             if copied is not None:
                 dest_path, clean_name, fsize = copied
+                info = inspect_typo_file(str(dest_path))
                 files.append(
                     {
                         "file_uid": uuid.uuid4().hex[:10],
@@ -1591,6 +1649,9 @@ class TypographyTab(QWidget):
                         "owner_uid": prof["user_id"],
                         "owner_name": prof["user_name"],
                         "local_path": str(dest_path),
+                        "meta_badge": info.get("meta_badge", ""),
+                        "detected_qty": int(info.get("detected_qty") or 0),
+                        "unknown_qty": bool(info.get("unknown_qty")),
                     }
                 )
                 added += 1
@@ -1797,6 +1858,7 @@ class TypographyTab(QWidget):
             copied = _copy_file_into_order_dir(p, self._draft_order_uid)
             if copied is not None:
                 dest_path, clean_name, fsize = copied
+                info = inspect_typo_file(str(dest_path))
                 self._draft_files.append(
                     {
                         "file_uid": uuid.uuid4().hex[:10],
@@ -1805,9 +1867,13 @@ class TypographyTab(QWidget):
                         "owner_uid": prof["user_id"],
                         "owner_name": prof["user_name"],
                         "local_path": str(dest_path),
+                        "meta_badge": info.get("meta_badge", ""),
+                        "detected_qty": int(info.get("detected_qty") or 0),
+                        "unknown_qty": bool(info.get("unknown_qty")),
                     }
                 )
         self._rebuild_draft_files_ui()
+        self._apply_detected_qty_to_form()
 
     def _rebuild_draft_files_ui(self) -> None:
         while self.form_files_lay.count():
@@ -1829,7 +1895,13 @@ class TypographyTab(QWidget):
             rl.setSpacing(6)
             nm = str(f.get("name") or "")
             sz = format_file_size(int(f.get("size") or 0))
-            t = QLabel(f"{_file_emoji(nm)} <b>{escape(nm)}</b> ({sz})")
+            mbadge = str(f.get("meta_badge") or "").strip()
+            b_html = ""
+            if mbadge:
+                b_col = "#B9770E" if mbadge.startswith("?") else "#145A32"
+                b_bg = "#FEF5E7" if mbadge.startswith("?") else "#E6F7EC"
+                b_html = f"  <span style='background:{b_bg};color:{b_col};font-weight:700;'>&nbsp;{escape(mbadge)}&nbsp;</span>"
+            t = QLabel(f"{_file_emoji(nm)} <b>{escape(nm)}</b> ({sz}){b_html}")
             t.setTextFormat(Qt.TextFormat.RichText)
             t.setStyleSheet("font-size: 8.8pt; color: #1C2833; border: none; background: transparent;")
             b_rm = QToolButton()
@@ -1853,8 +1925,38 @@ class TypographyTab(QWidget):
             if it.widget():
                 it.widget().deleteLater()
 
+    def _update_work_item_qty(self, item_idx: int, new_qty: int) -> None:
+        if not self._selected_order_uid:
+            return
+        order = self.cache_db.get_typo_order(self._selected_order_uid)
+        if not order:
+            return
+        items = parse_json_list(order.get("items_json"))
+        if not (0 <= item_idx < len(items)):
+            return
+        new_qty = max(1, int(new_qty))
+        if int(items[item_idx].get("qty") or 1) == new_qty:
+            return
+        items[item_idx]["qty"] = new_qty
+        order["items_json"] = json.dumps(items, ensure_ascii=False)
+        self._commit_order_update(order, f"Кол-во: {items[item_idx].get('name', '')} → {new_qty}")
+
+    def _detected_total_qty_from_draft_files(self) -> int:
+        return sum(max(0, int(f.get("detected_qty") or 0)) for f in self._draft_files)
+
+    def _apply_detected_qty_to_form(self) -> None:
+        det_qty = self._detected_total_qty_from_draft_files()
+        if det_qty <= 1:
+            return
+        for r in self._form_service_rows:
+            if int(r["sp_qty"].value()) == 1:
+                r["sp_qty"].setValue(det_qty)
+
     def _pick_services_for_form(self) -> None:
         dlg = TypoServicePickerDialog(self.cache_db, parent=self)
+        det_qty = self._detected_total_qty_from_draft_files()
+        if det_qty > 1:
+            dlg.qty_spin.setValue(det_qty)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             for item in dlg.selected_items():
                 self._append_form_service_row(item)

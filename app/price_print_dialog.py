@@ -265,9 +265,8 @@ class PriceDocumentRenderer:
             yield_txt = str(item.get("volume_ml") or "").strip()
             price_txt = format_service_price(int(item.get("refill_price") or 0), ctype)
         elif cat_code == "inkjet":
-            vol = str(item.get("volume_ml") or "").strip()
             yld = int(item.get("yield_pages") or 0)
-            yield_txt = vol if vol else (f"{yld:,}".replace(",", " ") if yld > 0 else "—")
+            yield_txt = f"{yld:,} стр.".replace(",", " ") if yld > 0 else "—"
             price_txt = _fmt_rub(int(item.get("refill_price") or 0))
         else:
             yld = int(item.get("yield_pages") or 0)
@@ -338,7 +337,7 @@ class PriceDocumentRenderer:
                 col_titles = ("Услуга", "Техника / описание", "Условия", "Цена")
             elif cat_code == "inkjet":
                 banner_title = f"{brand} — Струйные"
-                col_titles = ("Картридж", "Принтеры и МФУ", "Объём / рес.", "Заправка")
+                col_titles = ("Картридж", "Принтеры и МФУ", "Ресурс", "Заправка")
             elif all_tubes:
                 banner_title = f"{brand} (тубы) — {cat_label}"
                 col_titles = ("Картридж", "Принтеры и МФУ", "Ресурс", "Заправка")

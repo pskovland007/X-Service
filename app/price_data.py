@@ -1,3 +1,5 @@
+PRICE_DATA_VERSION = "2026-02-13-v2"
+
 import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -844,7 +846,7 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
     "construct_type": "Всё-в-одном",
     "yield_pages": 3000,
     "volume_ml": "",
-    "refill_price": 550,
+    "refill_price": 500,
     "refill_orig_price": 0,
     "refill_cogs": 0,
     "repairs": {
@@ -11299,7 +11301,7 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
     "construct_type": "Всё-в-одном",
     "yield_pages": 1350,
     "volume_ml": "",
-    "refill_price": 800,
+    "refill_price": 1100,
     "refill_orig_price": 0,
     "refill_cogs": 0,
     "repairs": {
@@ -11605,7 +11607,7 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
     "construct_type": "Всё-в-одном",
     "yield_pages": 6000,
     "volume_ml": "",
-    "refill_price": 1700,
+    "refill_price": 1800,
     "refill_orig_price": 0,
     "refill_cogs": 0,
     "repairs": {

@@ -77,7 +77,7 @@ class ArchiveLoadWorker(QThread):
                 )
                 grand_total += loaded
                 all_lines.extend(lines)
-            if self.printers_table and self.printers_table.get("spreadsheet_id"):
+            if self.printers_table and self.printers_table.get("spreadsheet_id") and self.printers_table.get("spreadsheet_id") != "LOCAL_PRINTERS_TEST":
                 ptbl = self.printers_table
                 self.progress.emit(f"Подключение к таблице техники «{ptbl['name']}»...")
                 p_loaded, p_lines = self.sheets.sync_printer_archives(
@@ -277,14 +277,18 @@ class SettingsDialog(QDialog):
         prn_lay = QHBoxLayout(prn_box)
         self.prn_status_lbl = QLabel("")
         self.prn_status_lbl.setWordWrap(True)
-        btn_prn_cfg = QPushButton("Подключить / Изменить")
+        btn_prn_cfg = QPushButton("Google Таблица...")
         btn_prn_cfg.clicked.connect(self._edit_printers_table)
+        btn_prn_xlsx = QPushButton("Тест: загрузить Excel")
+        btn_prn_xlsx.setToolTip("Загрузить локальный файл Принтеры.xlsx в тестовый режим без привязки к Google Диску")
+        btn_prn_xlsx.clicked.connect(self._import_local_printers_excel)
         btn_prn_clear = QPushButton("Отключить")
         btn_prn_clear.clicked.connect(self._clear_printers_table)
         btn_prn_test = QPushButton("Проверить связь")
         btn_prn_test.clicked.connect(self._test_printers_connection)
         prn_lay.addWidget(self.prn_status_lbl, 1)
         prn_lay.addWidget(btn_prn_cfg)
+        prn_lay.addWidget(btn_prn_xlsx)
         prn_lay.addWidget(btn_prn_clear)
         prn_lay.addWidget(btn_prn_test)
         t1_layout.addWidget(prn_box)
@@ -713,20 +717,122 @@ class SettingsDialog(QDialog):
 
     def _refresh_printers_label(self) -> None:
         if self.printers_draft and self.printers_draft.get("spreadsheet_id"):
+            sid = str(self.printers_draft.get("spreadsheet_id") or "")
             pal = get_theme_palette(
                 self.printers_draft.get("theme", "sky"),
                 self.printers_draft.get("custom_color", ""),
             )
-            self.prn_status_lbl.setText(
-                f"Подключена вкладка <b>«{self.printers_draft['name']}»</b> "
-                f"(схема: {pal['name']}, ID: <code>{self.printers_draft['spreadsheet_id'][:22]}...</code>)"
-            )
+            if sid == "LOCAL_PRINTERS_TEST":
+                self.prn_status_lbl.setText(
+                    f"<b>Локальный тест: «{self.printers_draft['name']}»</b> "
+                    f"(данные из Excel на этом ПК; можно переключить на Google Таблицу в любой момент)"
+                )
+            else:
+                self.prn_status_lbl.setText(
+                    f"Подключена вкладка <b>«{self.printers_draft['name']}»</b> "
+                    f"(схема: {pal['name']}, ID: <code>{sid[:22]}...</code>)"
+                )
             self.prn_status_lbl.setStyleSheet("color: #145A32;")
         else:
             self.prn_status_lbl.setText(
-                "Не подключена. Нажмите «Подключить / Изменить», чтобы вставить ссылку на Google Таблицу «Принтеры»."
+                "Не подключена. Нажмите «Google Таблица...» или «Тест: загрузить Excel» для локальной проверки."
             )
             self.prn_status_lbl.setStyleSheet("color: #566573;")
+
+    def _import_local_printers_excel(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выберите файл Excel с ремонтами техники (Принтеры.xlsx)",
+            "",
+            "Excel (*.xlsx);;Все файлы (*.*)",
+        )
+        if not path:
+            return
+        try:
+            import openpyxl
+            from datetime import datetime as _dt
+
+            wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+            active_year = str(self.config.get("active_year", "2027"))
+            total_loaded = 0
+            sheets_loaded = 0
+
+            def _cell_str(v) -> str:
+                if v is None:
+                    return ""
+                if isinstance(v, _dt):
+                    return v.strftime("%d.%m.%Y")
+                return str(v).strip()
+
+            for sname in wb.sheetnames:
+                ws = wb[sname]
+                rows_iter = ws.iter_rows(values_only=True)
+                recs = []
+                row_idx = 0
+                for raw_row in rows_iter:
+                    row_idx += 1
+                    vals = [_cell_str(x) for x in (raw_row or ())]
+                    if not any(vals):
+                        continue
+                    joined_low = " ".join(vals[:6]).lower()
+                    if row_idx <= 2 and any(k in joined_low for k in ("клиент", "организ", "аппарат", "серийн", "неисправ", "дата")):
+                        continue
+                    while len(vals) < 10:
+                        vals.append("")
+                    client, device, serial, counter, work, date_str, master, work_time, cost, comment = vals[:10]
+                    if not (client or device or work):
+                        continue
+                    recs.append(
+                        {
+                            "row_num": row_idx,
+                            "client": client,
+                            "device": device,
+                            "serial": serial,
+                            "counter": counter,
+                            "work": work,
+                            "date_str": date_str,
+                            "master": master,
+                            "work_time": work_time,
+                            "cost": cost,
+                            "comment": comment,
+                        }
+                    )
+                if recs:
+                    is_arch = (str(sname).strip() != active_year)
+                    self.cache_db.replace_printer_sheet_records(
+                        "LOCAL_PRINTERS_TEST",
+                        "Принтеры (тест)",
+                        str(sname).strip(),
+                        is_archive=is_arch,
+                        records=recs,
+                    )
+                    total_loaded += len(recs)
+                    sheets_loaded += 1
+            wb.close()
+
+            if total_loaded == 0:
+                QMessageBox.warning(self, "Тест Принтеры", "Не удалось найти записи в выбранном Excel-файле.")
+                return
+
+            self.printers_draft = {
+                "name": "Принтеры (тест)",
+                "spreadsheet_id": "LOCAL_PRINTERS_TEST",
+                "url": "local://test",
+                "theme": "sky",
+                "custom_color": "",
+                "is_local_test": True,
+            }
+            self._refresh_printers_label()
+            self._refresh_archive_stats()
+            QMessageBox.information(
+                self,
+                "Локальный тест «Принтеры»",
+                f"Загружено {total_loaded:,} записей из {sheets_loaded} листов.\n\n"
+                "Нажмите «Сохранить» внизу Настроек — откроется вкладка «Принтеры (тест)», "
+                "а также «Поиск: Принтеры» и раздел «Отчёты → Техника».".replace(",", " "),
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка импорта Excel", f"Не удалось прочитать Excel-файл:\n{exc}")
 
     def _edit_printers_table(self) -> None:
         cur = self.printers_draft or {"name": "Принтеры", "url": "", "theme": "sky", "custom_color": ""}
@@ -755,6 +861,9 @@ class SettingsDialog(QDialog):
         self._rebuild_visible_tabs_checks()
 
     def _test_printers_connection(self) -> None:
+        if self.printers_draft and self.printers_draft.get("spreadsheet_id") == "LOCAL_PRINTERS_TEST":
+            QMessageBox.information(self, "Локальный тест", "Сейчас включён локальный тестовый режим из Excel (без Google Диска).")
+            return
         if not self.printers_draft or not self.printers_draft.get("spreadsheet_id"):
             QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Принтеры».")
             return

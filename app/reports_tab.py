@@ -549,8 +549,8 @@ class ReportsTab(QWidget):
         m_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
         mt_lay.addWidget(m_hdr)
 
-        self.masters_tbl = QTableWidget(0, 5)
-        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки", "Ремонты", "Доля"])
+        self.masters_tbl = QTableWidget(0, 6)
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки", "Ремонты", "Ср./день", "Доля"])
         self.masters_tbl.verticalHeader().setVisible(False)
         self.masters_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.masters_tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -558,8 +558,9 @@ class ReportsTab(QWidget):
         self.masters_tbl.setMinimumHeight(150)
         mh = self.masters_tbl.horizontalHeader()
         mh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c in (1, 2, 3, 4):
-            mh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        for c, w in ((1, 74), (2, 82), (3, 82), (4, 78), (5, 72)):
+            mh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+            self.masters_tbl.setColumnWidth(c, w)
         mt_lay.addWidget(self.masters_tbl)
 
         m_chart_card = QFrame()
@@ -591,8 +592,9 @@ class ReportsTab(QWidget):
         self.months_tbl.setMinimumHeight(260)
         moh = self.months_tbl.horizontalHeader()
         moh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c in (1, 2, 3):
-            moh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        for c, w in ((1, 118), (2, 118), (3, 118)):
+            moh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+            self.months_tbl.setColumnWidth(c, w)
         mo_lay.addWidget(self.months_tbl)
         self.months_card.setVisible(False)
         b_lay.addWidget(self.months_card)
@@ -651,7 +653,8 @@ class ReportsTab(QWidget):
         tbl.setMinimumHeight(210)
         th = tbl.horizontalHeader()
         th.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        th.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        th.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        tbl.setColumnWidth(1, 88)
         lay.addWidget(tbl)
 
         parent_row.addWidget(card, 1)
@@ -870,7 +873,7 @@ class ReportsTab(QWidget):
             empty_text="За выбранный период картриджей не было",
         )
 
-        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки", "Ремонты", "Доля"])
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Заправки", "Ремонты", "Ср./день", "Доля"])
         masters = rep["by_master"]
         self.masters_tbl.setRowCount(len(masters))
         for r, m in enumerate(masters):
@@ -878,9 +881,8 @@ class ReportsTab(QWidget):
             self._set_center_cell(self.masters_tbl, r, 1, str(m["total"]), bold=True)
             self._set_center_cell(self.masters_tbl, r, 2, str(m["refills"]))
             self._set_center_cell(self.masters_tbl, r, 3, str(m["repairs"]))
-            it_p = QTableWidgetItem(f"{m['share_pct']:.1f}%")
-            it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.masters_tbl.setItem(r, 4, it_p)
+            self._set_center_cell(self.masters_tbl, r, 4, f"{float(m.get('avg_per_day') or 0):.1f}")
+            self._set_center_cell(self.masters_tbl, r, 5, f"{m['share_pct']:.1f}%")
 
         self.masters_chart.set_data(masters)
 
@@ -945,7 +947,7 @@ class ReportsTab(QWidget):
             empty_text="За выбранный период ремонтов техники не было",
         )
 
-        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "ТО", "Ремонты", "Доля"])
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "ТО", "Ремонты", "Ср./день", "Доля"])
         masters = rep["by_master"]
         self.masters_tbl.setRowCount(len(masters))
         for r, m in enumerate(masters):
@@ -953,9 +955,8 @@ class ReportsTab(QWidget):
             self._set_center_cell(self.masters_tbl, r, 1, str(m["total"]), bold=True)
             self._set_center_cell(self.masters_tbl, r, 2, str(m["to_count"]))
             self._set_center_cell(self.masters_tbl, r, 3, str(m["repairs"]))
-            it_p = QTableWidgetItem(f"{m['share_pct']:.1f}%")
-            it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.masters_tbl.setItem(r, 4, it_p)
+            self._set_center_cell(self.masters_tbl, r, 4, f"{float(m.get('avg_per_day') or 0):.1f}")
+            self._set_center_cell(self.masters_tbl, r, 5, f"{m['share_pct']:.1f}%")
 
         self.masters_chart.set_data(masters)
 

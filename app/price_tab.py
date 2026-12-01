@@ -71,7 +71,7 @@ class _PriceHeaderModel(QAbstractTableModel):
         if is_service_category(category_code):
             new_h = ["Услуга", "Техника / описание", "Условия", "Цена"]
         elif category_code == "inkjet":
-            new_h = ["Картридж", "Модели аппаратов", "Объём", "Заправка"]
+            new_h = ["Картридж", "Модели аппаратов", "Ресурс", "Заправка"]
         else:
             new_h = ["Картридж", "Модели аппаратов", "Ресурс", "Заправка"]
         if self._headers != new_h:
@@ -321,9 +321,9 @@ class PriceItemEditDialog(QDialog):
         self.inkjet_notice.setVisible(is_ink)
         self.btn_apply_preset.setVisible(not is_ink and not is_svc)
         self.yield_spin.setVisible(not is_svc)
-        self.vol_lbl.setVisible(is_ink or is_svc)
-        self.vol_lbl.setText("Условие:" if is_svc else "Объём:")
-        self.vol_edit.setVisible(is_ink or is_svc)
+        self.vol_lbl.setVisible(is_svc)
+        self.vol_lbl.setText("Условие:")
+        self.vol_edit.setVisible(is_svc)
         self.vol_edit.setPlaceholderText("от цены / При отказе" if is_svc else "8–15 мл")
         self.orig_lbl.setVisible(is_ink)
         self.refill_orig_spin.setVisible(is_ink)
@@ -394,7 +394,7 @@ class PriceItemEditDialog(QDialog):
             "printers": self.printers_edit.text().strip(),
             "construct_type": self.construct_edit.text().strip(),
             "yield_pages": 0 if is_svc else int(self.yield_spin.value()),
-            "volume_ml": self.vol_edit.text().strip() if (is_ink or is_svc) else "",
+            "volume_ml": self.vol_edit.text().strip() if is_svc else "",
             "refill_price": int(self.refill_spin.value()),
             "refill_orig_price": int(self.refill_orig_spin.value()) if is_ink else 0,
             "refill_cogs": int((self.orig_item or {}).get("refill_cogs") or 0),
@@ -532,8 +532,6 @@ class PriceAccordionRow(QFrame):
         vol = str(item.get("volume_ml") or "").strip()
         if is_svc:
             meta_txt = vol or "—"
-        elif cat_code == "inkjet" and vol:
-            meta_txt = vol
         elif yld > 0:
             meta_txt = f"{yld:,} стр.".replace(",", " ")
         else:
@@ -686,9 +684,9 @@ class PriceAccordionRow(QFrame):
             orig_p = int(self.item.get("refill_orig_price") or 0)
             if orig_p > 0:
                 pills_flow.addWidget(self._make_pill("Заправка (оригинал)", orig_p))
-            vol = str(self.item.get("volume_ml") or "").strip()
-            if vol:
-                pills_flow.addWidget(self._make_info_pill(f"Объём: {vol}"))
+            yld_ink = int(self.item.get("yield_pages") or 0)
+            if yld_ink > 0:
+                pills_flow.addWidget(self._make_info_pill(f"Ресурс: {yld_ink:,} стр.".replace(",", " ")))
         else:
             repairs = parse_repairs_json(self.item.get("repairs_json") or self.item.get("repairs"))
             active_count = 0

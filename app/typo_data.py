@@ -158,3 +158,77 @@ def format_order_works_summary(items: List[Dict[str, Any]], max_items: int = 2) 
     if len(items) > max_items:
         parts.append(f"+{len(items) - max_items}")
     return ", ".join(parts)
+
+
+_IMG_EXTS_TYPO = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic", ".tif", ".tiff"}
+_UNKNOWN_QTY_EXTS = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rar", ".7z", ".cdr", ".ai", ".psd"}
+
+
+def _count_pdf_pages(path_str: str) -> int:
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(path_str)
+        return max(1, len(reader.pages))
+    except Exception:
+        pass
+    try:
+        with open(path_str, "rb") as f:
+            raw = f.read()
+        # Count /Type /Page objects (excluding /Type /Pages)
+        matches = re.findall(rb"/Type\s*/Page\b(?!s)", raw)
+        if matches:
+            return len(matches)
+        # Fallback: /Count N in /Pages dictionary
+        cnts = [int(m) for m in re.findall(rb"/Count\s+(\d+)", raw)]
+        if cnts:
+            return max(cnts)
+    except Exception:
+        pass
+    return 0
+
+
+def inspect_typo_file(path_str: str) -> Dict[str, Any]:
+    """
+    Inspects a local file to auto-detect page count (PDF), photo/file count (ZIP),
+    or flag unknown page counts (DOCX/RAR/etc.) without unpacking archives.
+    """
+    p = str(path_str or "")
+    ext = os.path.splitext(p)[1].lower()
+    if ext == ".pdf":
+        pages = _count_pdf_pages(p)
+        if pages > 0:
+            return {"kind": "pdf", "detected_qty": pages, "unknown_qty": False, "meta_badge": f"{pages} стр."}
+        return {"kind": "pdf", "detected_qty": 0, "unknown_qty": True, "meta_badge": "? уточнить стр."}
+
+    if ext == ".zip":
+        try:
+            import zipfile
+            with zipfile.ZipFile(p, "r") as zf:
+                names = [n for n in zf.namelist() if n and not n.endswith("/") and "__MACOSX" not in n]
+                img_cnt = sum(1 for n in names if os.path.splitext(n)[1].lower() in _IMG_EXTS_TYPO)
+                total_cnt = len(names)
+                if img_cnt > 0:
+                    return {
+                        "kind": "zip_photos",
+                        "detected_qty": img_cnt,
+                        "unknown_qty": False,
+                        "meta_badge": f"{img_cnt} фото в архиве",
+                    }
+                if total_cnt > 0:
+                    return {
+                        "kind": "zip",
+                        "detected_qty": total_cnt,
+                        "unknown_qty": False,
+                        "meta_badge": f"{total_cnt} файлов в архиве",
+                    }
+        except Exception:
+            pass
+        return {"kind": "zip", "detected_qty": 0, "unknown_qty": True, "meta_badge": "? архив (уточнить)"}
+
+    if ext in _IMG_EXTS_TYPO:
+        return {"kind": "image", "detected_qty": 1, "unknown_qty": False, "meta_badge": "1 фото"}
+
+    if ext in _UNKNOWN_QTY_EXTS:
+        return {"kind": "unknown", "detected_qty": 0, "unknown_qty": True, "meta_badge": "? уточнить кол-во"}
+
+    return {"kind": "other", "detected_qty": 0, "unknown_qty": False, "meta_badge": ""}

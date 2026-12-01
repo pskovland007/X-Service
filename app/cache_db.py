@@ -1004,12 +1004,15 @@ class CacheDB:
             return int(conn.execute("SELECT COUNT(*) FROM price_items").fetchone()[0])
 
     def ensure_default_price_seeded(self) -> bool:
-        """Seeds the 110 default items once if price_items table is empty."""
-        if self.count_price_items() > 0:
+        """Seeds or upgrades local price_items when PRICE_DATA_VERSION advances."""
+        from app.price_data import DEFAULT_PRICE_ITEMS, PRICE_DATA_VERSION
+
+        cur_ver = self.get_meta("price_data_version", "")
+        if self.count_price_items() > 0 and cur_ver == PRICE_DATA_VERSION:
             return False
-        from app.price_data import DEFAULT_PRICE_ITEMS
 
         self.replace_all_price_items(DEFAULT_PRICE_ITEMS)
+        self.set_meta("price_data_version", PRICE_DATA_VERSION)
         return True
 
     def get_price_items(self, category: str = "", brand: str = "", query: str = "") -> List[Dict[str, Any]]:

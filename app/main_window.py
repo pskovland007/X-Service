@@ -268,6 +268,8 @@ class SyncWorker(QThread):
         try:
             tables = self.config.get_tables()
             prn_tbl = self.config.get_printers_table()
+            if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
+                prn_tbl = None
             if not tables and not prn_tbl:
                 self.finished_ok.emit("Подключите Google Таблицу в Настройках", True)
                 return
@@ -366,6 +368,56 @@ class PushListsWorker(QThread):
         except Exception:
             pass
 
+
+
+GLOBAL_ROUNDED_SCROLLBAR_QSS = """
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px 1px 2px 1px;
+}
+QScrollBar::handle:vertical {
+    background: #B8C9BF;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #8FA99A;
+}
+QScrollBar::handle:vertical:pressed {
+    background: #198744;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    subcontrol-origin: margin;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 1px 2px 1px 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #B8C9BF;
+    min-width: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #8FA99A;
+}
+QScrollBar::handle:horizontal:pressed {
+    background: #198744;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+    subcontrol-origin: margin;
+}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: transparent;
+}
+"""
 
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets: SheetsClient):
@@ -478,6 +530,11 @@ class MainWindow(QMainWindow):
             self.setWindowState(Qt.WindowState.WindowMaximized)
 
     def _build_ui(self) -> None:
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            cur_qss = app_inst.styleSheet() or ""
+            if "QScrollBar::handle:vertical" not in cur_qss:
+                app_inst.setStyleSheet(cur_qss + "\n" + GLOBAL_ROUNDED_SCROLLBAR_QSS)
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
