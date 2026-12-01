@@ -1953,7 +1953,8 @@ class SheetsClient:
                         self.delete_work_record(tbl, sheet_name, target_row)
                         deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "sync_price":
-                    self.push_price_sheet(tbl, cache_db)
+                    # Прайс работает локально без синхронизации с Google Диском
+                    pass
                 elif op_type == "set_billed":
                     billed = bool(payload.get("billed", True))
                     rec_ids = payload.get("record_ids") or []

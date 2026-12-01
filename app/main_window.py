@@ -289,7 +289,7 @@ class SyncWorker(QThread):
             if main_tbl and not self.target_file_id:
                 self.progress.emit("Синхронизация общих справочников и прайса...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
-                self.sheets.sync_price_sheet(main_tbl, self.cache_db)
+                # Прайс хранится локально (+ авто-бэкап Excel в папке программы), без синхронизации с Google Диском
                 try:
                     self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
                 except Exception:
@@ -1915,7 +1915,6 @@ class MainWindow(QMainWindow):
 
     def _on_price_changed(self) -> None:
         self._update_status_indicators()
-        self._start_sync(only_flush_queue=True, silent=True)
 
     def _on_typo_orders_changed(self, event_payload: Dict[str, Any]) -> None:
         self._lan_chat.broadcast_typo_event_async(self._online_peers, event_payload)

@@ -1025,10 +1025,15 @@ class CacheDB:
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM price_items").fetchone()[0])
 
+    def clear_pending_price_sync(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pending_ops WHERE op_type = 'sync_price'")
+
     def ensure_default_price_seeded(self) -> bool:
-        """Seeds or upgrades local price_items when PRICE_DATA_VERSION advances."""
+        """Seeds or upgrades local price_items when PRICE_DATA_VERSION advances (local-only, no Drive sync)."""
         from app.price_data import DEFAULT_PRICE_ITEMS, PRICE_DATA_VERSION
 
+        self.clear_pending_price_sync()
         cur_ver = self.get_meta("price_data_version", "")
         if self.count_price_items() > 0 and cur_ver == PRICE_DATA_VERSION:
             return False

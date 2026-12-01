@@ -856,7 +856,7 @@ class SettingsDialog(QDialog):
                         }
                     )
                 if recs:
-                    is_arch = (title != active_year)
+                    is_arch = False  # В тестовом режиме Excel все листы открыты с шапкой ввода
                     self.cache_db.replace_printer_sheet_records(
                         "LOCAL_PRINTERS_TEST",
                         "Принтеры (тест)",

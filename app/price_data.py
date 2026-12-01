@@ -1,4 +1,4 @@
-PRICE_DATA_VERSION = "2026-02-13-v3"
+PRICE_DATA_VERSION = "2026-02-13-v4"
 
 import json
 import re
@@ -773,8 +773,54 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
   {
     "category": "laser_mono",
     "brand": "HP",
-    "cartridge": "CF259A / W1510A (59A / 151A)",
+    "cartridge": "CF259A (59A)",
     "printers": "HP LJ Pro M304a / M404dn / M404dw / M404n / M428dw / M428fdn / M428fdw",
+    "construct_type": "Всё-в-одном",
+    "yield_pages": 3000,
+    "volume_ml": "",
+    "refill_price": 550,
+    "refill_orig_price": 0,
+    "refill_cogs": 0,
+    "repairs": {
+      "drum": {
+        "enabled": true,
+        "price": 500,
+        "cogs": 0
+      },
+      "blade": {
+        "enabled": false,
+        "price": 0,
+        "cogs": 0
+      },
+      "pcr": {
+        "enabled": false,
+        "price": 0,
+        "cogs": 0
+      },
+      "doctor": {
+        "enabled": false,
+        "price": 0,
+        "cogs": 0
+      },
+      "mag_roller": {
+        "enabled": false,
+        "price": 0,
+        "cogs": 0
+      },
+      "chip": {
+        "enabled": false,
+        "price": 0,
+        "cogs": 0
+      }
+    },
+    "is_ours": false,
+    "note": "Аналог Canon 057"
+  },
+  {
+    "category": "laser_mono",
+    "brand": "HP",
+    "cartridge": "W1510A (151A)",
+    "printers": "HP LaserJet Pro 4003 / 4103 / M304 / M404 / M428",
     "construct_type": "Всё-в-одном",
     "yield_pages": 3000,
     "volume_ml": "",
@@ -814,7 +860,7 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       }
     },
     "is_ours": false,
-    "note": "Аналог Canon 057; 151A — 500 ₽"
+    "note": "По прайсу 151A — 500 ₽"
   },
   {
     "category": "laser_mono",
@@ -13984,3 +14030,139 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
   }
 ]
 """)
+
+
+def export_price_backup_xlsx(items: List[Dict[str, Any]], target_path: Any) -> str:
+    """Exports the current price list to a formatted Excel backup workbook in the app folder."""
+    from pathlib import Path
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    out_path = Path(target_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    cat_titles = [
+        ("laser_mono", "Лазерные ч-б"),
+        ("laser_color", "Лазерные цветные"),
+        ("inkjet", "Струйные"),
+        ("repair_office", "Ремонт оргтехники"),
+        ("repair_pc", "Ремонт ПК и ноутбуков"),
+    ]
+
+    hdr_fill = PatternFill("solid", fgColor="145A32")
+    hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill("solid", fgColor="F2FAF5")
+    thin_side = Side(style="thin", color="D5E2DA")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    body_font = Font(name="Calibri", size=10, color="1C2833")
+    bold_font = Font(name="Calibri", size=10, bold=True, color="145A32")
+
+    for cat_code, sheet_title in cat_titles:
+        cat_items = [it for it in items if str(it.get("category") or "") == cat_code]
+        if not cat_items:
+            continue
+        ws = wb.create_sheet(title=sheet_title)
+        is_svc = is_service_category(cat_code)
+        if is_svc:
+            headers = ["Раздел", "Услуга", "Техника / описание", "Условие", "Цена (₽)", "Примечание"]
+            col_widths = [24, 38, 42, 18, 14, 36]
+            price_col = 5
+        elif cat_code == "inkjet":
+            headers = ["Бренд", "Картридж", "Модели аппаратов", "Ресурс (стр.)", "Заправка (₽)", "Примечание"]
+            col_widths = [16, 30, 52, 16, 15, 32]
+            price_col = 5
+        else:
+            headers = [
+                "Бренд",
+                "Картридж",
+                "Модели аппаратов",
+                "Тип",
+                "Ресурс (стр.)",
+                "Заправка (₽)",
+                "Барабан (₽)",
+                "Ракель (₽)",
+                "Ролик заряда (₽)",
+                "Дозирующее (₽)",
+                "Магн. вал (₽)",
+                "Чип (₽)",
+                "Примечание",
+            ]
+            col_widths = [14, 28, 48, 16, 15, 14, 14, 13, 17, 16, 14, 12, 30]
+            price_col = 6
+
+        ws.append(headers)
+        ws.row_dimensions[1].height = 24
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(1, col_idx)
+            c.fill = hdr_fill
+            c.font = hdr_font
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border = cell_border
+
+        for r_i, it in enumerate(cat_items, start=2):
+            rep = parse_repairs_json(it.get("repairs_json") or it.get("repairs"))
+            if is_svc:
+                row_vals = [
+                    str(it.get("brand") or ""),
+                    str(it.get("cartridge") or ""),
+                    str(it.get("printers") or ""),
+                    str(it.get("volume_ml") or "") or str(it.get("construct_type") or ""),
+                    int(it.get("refill_price") or 0),
+                    str(it.get("note") or ""),
+                ]
+            elif cat_code == "inkjet":
+                row_vals = [
+                    str(it.get("brand") or ""),
+                    str(it.get("cartridge") or ""),
+                    str(it.get("printers") or ""),
+                    int(it.get("yield_pages") or 0) or "",
+                    int(it.get("refill_price") or 0),
+                    str(it.get("note") or ""),
+                ]
+            else:
+                def _rp(k: str) -> Any:
+                    e = rep.get(k) or {}
+                    pv = int(e.get("price") or 0)
+                    return pv if (e.get("enabled") and pv > 0) else ""
+
+                row_vals = [
+                    str(it.get("brand") or ""),
+                    str(it.get("cartridge") or ""),
+                    str(it.get("printers") or ""),
+                    str(it.get("construct_type") or ""),
+                    int(it.get("yield_pages") or 0) or "",
+                    int(it.get("refill_price") or 0),
+                    _rp("drum"),
+                    _rp("blade"),
+                    _rp("pcr"),
+                    _rp("doctor"),
+                    _rp("mag_roller"),
+                    _rp("chip"),
+                    str(it.get("note") or ""),
+                ]
+
+            ws.append(row_vals)
+            is_zebra = (r_i % 2 == 0)
+            for col_idx, val in enumerate(row_vals, start=1):
+                c = ws.cell(r_i, col_idx)
+                c.font = bold_font if col_idx == price_col else body_font
+                c.border = cell_border
+                if is_zebra:
+                    c.fill = zebra_fill
+                if isinstance(val, int):
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = "#,##0"
+                else:
+                    c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+        for col_idx, w in enumerate(col_widths, start=1):
+            ws.column_dimensions[get_column_letter(col_idx)].width = w
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(cat_items) + 1}"
+
+    wb.save(str(out_path))
+    return str(out_path)

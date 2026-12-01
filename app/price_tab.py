@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from app.cache_db import CacheDB
 from app.config import AppConfig
+from app.paths import get_app_dir
 from app.price_data import (
     CONSTRUCT_REPAIR_PRESETS,
     CONSTRUCT_TYPES_INKJET,
@@ -35,6 +36,7 @@ from app.price_data import (
     DEFAULT_PRICE_ITEMS,
     PRICE_CATEGORIES,
     REPAIR_FIELDS,
+    export_price_backup_xlsx,
     format_service_price,
     is_service_category,
     parse_repairs_json,
@@ -804,7 +806,8 @@ class PriceTab(QWidget):
         self._col_save_timer.setInterval(350)
         self._col_save_timer.timeout.connect(self._save_col_widths_now)
 
-        self.cache_db.ensure_default_price_seeded()
+        seeded = self.cache_db.ensure_default_price_seeded()
+        self._ensure_price_excel_backup(force=seeded)
         self._build_ui()
         self._apply_styles()
         self.refresh_all()
@@ -1237,7 +1240,7 @@ class PriceTab(QWidget):
             QMessageBox.information(
                 self,
                 "Прайс обновлён",
-                f"Загружено {cnt} актуальных позиций и отправлено на синхронизацию в Google Таблицу.",
+                f"Загружено {cnt} актуальных позиций. Резервная таблица обновлена в папке backup.",
             )
         elif clicked == btn_merge:
             added = self.cache_db.merge_missing_price_items(DEFAULT_PRICE_ITEMS)
@@ -1248,7 +1251,7 @@ class PriceTab(QWidget):
                 self,
                 "Прайс дополнен",
                 f"Добавлено новых позиций: {added}."
-                + (" Изменения отправлены в Google Таблицу." if added > 0 else " Все модели уже есть в прайсе."),
+                + (" Резервная таблица обновлена в папке backup." if added > 0 else " Все модели уже есть в прайсе."),
             )
 
     def _add_new_item(self) -> None:
@@ -1304,10 +1307,20 @@ class PriceTab(QWidget):
             self._notify_price_changed()
             self.refresh_all(preserve_state=True)
 
+    def _price_backup_path(self):
+        return get_app_dir() / "backup" / "Прайс_Экселент-Псков_резерв.xlsx"
+
+    def _ensure_price_excel_backup(self, force: bool = False) -> None:
+        try:
+            bpath = self._price_backup_path()
+            if force or not bpath.exists():
+                export_price_backup_xlsx(self.cache_db.get_price_items(), bpath)
+        except Exception:
+            pass
+
     def _notify_price_changed(self) -> None:
-        main_tbl = self.config.get_main_table()
-        if main_tbl:
-            self.cache_db.replace_pending_price_sync(main_tbl["spreadsheet_id"], main_tbl["name"])
+        # Прайс работает локально без синхронизации с Google Диском; автообновляем резервную таблицу Excel в папке программы
+        self._ensure_price_excel_backup(force=True)
         self.price_changed.emit()
 
     def _open_print_dialog(self) -> None:

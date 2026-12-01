@@ -695,8 +695,23 @@ class PrintersTab(QWidget):
             app_inst.installEventFilter(self)
             self.destroyed.connect(lambda _obj=None, a=app_inst: a.removeEventFilter(self))
 
+    def _is_local_test(self) -> bool:
+        return (
+            str(self.table_cfg.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST"
+            or bool(self.table_cfg.get("is_local_test"))
+        )
+
+    def _current_sheet_name(self) -> str:
+        return (self.sheet_combo.currentText() or self.active_year).strip() or self.active_year
+
     def _is_active_sheet_selected(self) -> bool:
-        return (self.sheet_combo.currentText() or self.active_year) == self.active_year
+        if self._is_local_test():
+            return True
+        cur = self._current_sheet_name()
+        if cur == self.active_year:
+            return True
+        # Show entry header on any non-archive working sheet (not only hardcoded 2027)
+        return not self.cache_db.is_archive_synced(self.table_cfg["spreadsheet_id"], cur)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -888,7 +903,7 @@ class PrintersTab(QWidget):
 
         self.btn_sync = QPushButton("Обновить")
         self.btn_sync.setFixedHeight(28)
-        self.btn_sync.clicked.connect(self.request_sync_printers.emit)
+        self.btn_sync.clicked.connect(lambda: self.reload_table(scroll_to_bottom=False) if self._is_local_test() else self.request_sync_printers.emit())
 
         self.count_label = QLabel("0")
         self.count_label.setStyleSheet("color: #566573; font-weight: 600; padding: 0 3px;")
@@ -1050,14 +1065,19 @@ class PrintersTab(QWidget):
         self._rebuild_printer_works()
 
     def refresh_sheet_combo(self) -> None:
-        cur = self.sheet_combo.currentText() or self.active_year
+        cur = self.sheet_combo.currentText()
         sheets = self.cache_db.get_printer_distinct_sheets(self.table_cfg["spreadsheet_id"])
-        if self.active_year not in sheets:
-            sheets = [self.active_year] + sheets
+        if self._is_local_test():
+            if not sheets:
+                sheets = [self.active_year]
+        else:
+            if self.active_year not in sheets:
+                sheets = [self.active_year] + sheets
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         self.sheet_combo.addItems(sheets)
-        idx = self.sheet_combo.findText(cur)
+        target = cur if cur else (sheets[0] if self._is_local_test() else self.active_year)
+        idx = self.sheet_combo.findText(target)
         self.sheet_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.sheet_combo.blockSignals(False)
         self._update_editable_state()
@@ -1123,10 +1143,12 @@ class PrintersTab(QWidget):
             self.work_extra_edit.setFocus()
             return
 
+        target_sheet = self._current_sheet_name()
+        is_local = self._is_local_test()
         rec = {
             "file_id": self.table_cfg["spreadsheet_id"],
             "file_name": self.table_cfg["name"],
-            "sheet_name": self.active_year,
+            "sheet_name": target_sheet,
             "client": client,
             "device": device,
             "serial": serial,
@@ -1138,15 +1160,16 @@ class PrintersTab(QWidget):
             "cost": cost,
             "comment": "",
         }
-        local_id = self.cache_db.insert_local_printer_record(rec, pending=True)
-        self.cache_db.enqueue_op(
-            op_type="add_printer_record",
-            file_id=self.table_cfg["spreadsheet_id"],
-            file_name=self.table_cfg["name"],
-            sheet_name=self.active_year,
-            local_record_id=local_id,
-            payload=rec,
-        )
+        local_id = self.cache_db.insert_local_printer_record(rec, pending=not is_local)
+        if not is_local:
+            self.cache_db.enqueue_op(
+                op_type="add_printer_record",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=target_sheet,
+                local_record_id=local_id,
+                payload=rec,
+            )
         self._push_undo({"action": "add", "record_id": local_id, "snapshot": dict(rec)})
         self._reset_after_add()
         self.reload_autocomplete()
@@ -1168,8 +1191,7 @@ class PrintersTab(QWidget):
     def reload_table(self, scroll_to_bottom: bool = False) -> None:
         sheet = self.sheet_combo.currentText() or self.active_year
         q = self.filter_edit.text().strip()
-        is_active = (sheet == self.active_year)
-        limit = 0 if (is_active or q) else self.ARCHIVE_VIEW_LIMIT
+        limit = 0 if (q or sheet == self.active_year) else self.ARCHIVE_VIEW_LIMIT
 
         prev_scroll = self.table_view.verticalScrollBar().value()
         prev_sel_ids = set()
@@ -1262,7 +1284,7 @@ class PrintersTab(QWidget):
             row_num=int(rec.get("row_num") or 0),
         )
         target = fresh or dict(rec)
-        can_edit = self._is_active_sheet_selected() and not bool(target.get("is_archive"))
+        can_edit = self._is_active_sheet_selected() and (self._is_local_test() or not bool(target.get("is_archive")))
         dlg = PrinterInfoDialog(target, self.config, self.cache_db, can_edit=can_edit, parent=self)
         dlg.show_serial_history_requested.connect(self.request_serial_history.emit)
         dlg.record_edited.connect(lambda upd, orig=dict(target): self._apply_record_edit(orig, upd))
@@ -1279,22 +1301,24 @@ class PrintersTab(QWidget):
         updated["file_id"] = file_id
         updated["sheet_name"] = sheet_name
         updated["row_num"] = row_num
+        is_local = self._is_local_test()
         was_pending = bool(original.get("pending"))
-        updated["pending"] = True
+        updated["pending"] = not is_local
         actual_id = self.cache_db.update_printer_record_local(rec_id, updated)
         if actual_id > 0:
             updated["id"] = actual_id
             rec_id = actual_id
 
-        if not (was_pending and self.cache_db.update_pending_add_printer_payload(rec_id, updated)):
-            self.cache_db.enqueue_op(
-                op_type="edit_printer_record",
-                file_id=file_id,
-                file_name=self.table_cfg["name"],
-                sheet_name=sheet_name,
-                local_record_id=rec_id,
-                payload=updated,
-            )
+        if not is_local:
+            if not (was_pending and self.cache_db.update_pending_add_printer_payload(rec_id, updated)):
+                self.cache_db.enqueue_op(
+                    op_type="edit_printer_record",
+                    file_id=file_id,
+                    file_name=self.table_cfg["name"],
+                    sheet_name=sheet_name,
+                    local_record_id=rec_id,
+                    payload=updated,
+                )
 
         if push_undo:
             self._push_undo({"action": "edit", "record_id": rec_id, "previous": original})
@@ -1315,12 +1339,12 @@ class PrintersTab(QWidget):
                 snaps.append(snap)
                 if snap.get("pending"):
                     self.cache_db.remove_pending_ops_for_record(rid)
-                elif int(snap.get("row_num") or 0) >= 2:
+                elif (not self._is_local_test()) and int(snap.get("row_num") or 0) >= 2:
                     self.cache_db.enqueue_op(
                         op_type="delete_printer_record",
                         file_id=self.table_cfg["spreadsheet_id"],
                         file_name=self.table_cfg["name"],
-                        sheet_name=str(snap.get("sheet_name") or self.active_year),
+                        sheet_name=str(snap.get("sheet_name") or self._current_sheet_name()),
                         local_record_id=rid,
                         payload={"row_num": int(snap["row_num"])},
                     )
@@ -1341,10 +1365,12 @@ class PrintersTab(QWidget):
             return
         entry = self._undo_stack.pop()
         act = entry.get("action")
+        is_local = self._is_local_test()
+        target_sheet = self._current_sheet_name()
         if act == "add":
             rid = int(entry.get("record_id") or 0)
             cur = self.cache_db.delete_local_printer_record(rid)
-            if cur:
+            if cur and not is_local:
                 if cur.get("pending"):
                     self.cache_db.remove_pending_ops_for_record(rid)
                 elif int(cur.get("row_num") or 0) >= 2:
@@ -1352,7 +1378,7 @@ class PrintersTab(QWidget):
                         op_type="delete_printer_record",
                         file_id=self.table_cfg["spreadsheet_id"],
                         file_name=self.table_cfg["name"],
-                        sheet_name=self.active_year,
+                        sheet_name=str(cur.get("sheet_name") or target_sheet),
                         local_record_id=rid,
                         payload={"row_num": int(cur["row_num"])},
                     )
@@ -1360,29 +1386,33 @@ class PrintersTab(QWidget):
             for snap in entry.get("snapshots") or []:
                 restored = dict(snap)
                 restored["row_num"] = 0
-                nid = self.cache_db.insert_local_printer_record(restored, pending=True)
-                self.cache_db.enqueue_op(
-                    op_type="add_printer_record",
-                    file_id=self.table_cfg["spreadsheet_id"],
-                    file_name=self.table_cfg["name"],
-                    sheet_name=self.active_year,
-                    local_record_id=nid,
-                    payload=restored,
-                )
+                sh_name = str(restored.get("sheet_name") or target_sheet)
+                restored["sheet_name"] = sh_name
+                nid = self.cache_db.insert_local_printer_record(restored, pending=not is_local)
+                if not is_local:
+                    self.cache_db.enqueue_op(
+                        op_type="add_printer_record",
+                        file_id=self.table_cfg["spreadsheet_id"],
+                        file_name=self.table_cfg["name"],
+                        sheet_name=sh_name,
+                        local_record_id=nid,
+                        payload=restored,
+                    )
         elif act == "edit":
             rid = int(entry.get("record_id") or 0)
             prev = dict(entry.get("previous") or {})
             if rid > 0 and prev:
-                prev["pending"] = True
+                prev["pending"] = not is_local
                 self.cache_db.update_printer_record_local(rid, prev)
-                self.cache_db.enqueue_op(
-                    op_type="edit_printer_record",
-                    file_id=self.table_cfg["spreadsheet_id"],
-                    file_name=self.table_cfg["name"],
-                    sheet_name=str(prev.get("sheet_name") or self.active_year),
-                    local_record_id=rid,
-                    payload=prev,
-                )
+                if not is_local:
+                    self.cache_db.enqueue_op(
+                        op_type="edit_printer_record",
+                        file_id=self.table_cfg["spreadsheet_id"],
+                        file_name=self.table_cfg["name"],
+                        sheet_name=str(prev.get("sheet_name") or target_sheet),
+                        local_record_id=rid,
+                        payload=prev,
+                    )
         self.reload_table(scroll_to_bottom=False)
         self.data_changed.emit()
         self.request_flush_queue.emit()
@@ -1416,11 +1446,13 @@ class PrintersTab(QWidget):
             return
         today = self.date_edit.date().toString("dd.MM.yyyy")
         master = self.master1_box.currentText().strip() or str(self.config.get("current_master", "Костя"))
+        target_sheet = self._current_sheet_name()
+        is_local = self._is_local_test()
         for src in source_records:
             rec = {
                 "file_id": self.table_cfg["spreadsheet_id"],
                 "file_name": self.table_cfg["name"],
-                "sheet_name": self.active_year,
+                "sheet_name": target_sheet,
                 "client": src.get("client", ""),
                 "device": src.get("device", ""),
                 "serial": "",
@@ -1432,15 +1464,16 @@ class PrintersTab(QWidget):
                 "cost": src.get("cost", ""),
                 "comment": "",
             }
-            nid = self.cache_db.insert_local_printer_record(rec, pending=True)
-            self.cache_db.enqueue_op(
-                op_type="add_printer_record",
-                file_id=self.table_cfg["spreadsheet_id"],
-                file_name=self.table_cfg["name"],
-                sheet_name=self.active_year,
-                local_record_id=nid,
-                payload=rec,
-            )
+            nid = self.cache_db.insert_local_printer_record(rec, pending=not is_local)
+            if not is_local:
+                self.cache_db.enqueue_op(
+                    op_type="add_printer_record",
+                    file_id=self.table_cfg["spreadsheet_id"],
+                    file_name=self.table_cfg["name"],
+                    sheet_name=target_sheet,
+                    local_record_id=nid,
+                    payload=rec,
+                )
             self._push_undo({"action": "add", "record_id": nid, "snapshot": rec})
         self.reload_table(scroll_to_bottom=True)
         self.data_changed.emit()
