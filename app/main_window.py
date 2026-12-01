@@ -459,6 +459,9 @@ class MainWindow(QMainWindow):
         self._workers: List[QThread] = []
         self._sync_busy: bool = False
         self._resync_flush_needed: bool = False
+        self._dirty_tabs = set()
+        self._last_file_sync_ts: Dict[str, float] = {}
+        self._pending_sync_target: str = ""
         self._is_online: bool = True
         self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
@@ -492,10 +495,6 @@ class MainWindow(QMainWindow):
         self._upd_timer = QTimer(self)
         self._upd_timer.timeout.connect(self._on_update_timer_tick)
         self._upd_timer.start(30 * 60 * 1000)
-
-        self._dirty_tabs = set()
-        self._last_file_sync_ts: Dict[str, float] = {}
-        self._pending_sync_target: str = ""
 
         self._bg_timer = QTimer(self)
         self._bg_timer.timeout.connect(self._on_background_tick)
