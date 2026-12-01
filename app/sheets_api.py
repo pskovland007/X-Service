@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import socket
@@ -84,6 +85,13 @@ WEAR_TEXT_MAP = {
     1: "Удовл.",
     0: "",
 }
+
+
+
+def _compute_records_digest(records: List[Dict[str, Any]]) -> str:
+    """Fast deterministic SHA-256 digest of parsed sheet rows to skip unchanged SQLite rewrites."""
+    payload = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def parse_wear_value(raw: Any) -> int:
@@ -315,6 +323,8 @@ def _retry_on_quota(
 class SheetsClient:
     def __init__(self, config: AppConfig):
         self.config = config
+        self.last_changed_file_ids = set()
+        self.last_flushed_file_ids = set()
         self._gc: Optional[gspread.Client] = None
         self._cred_path_used: Optional[str] = None
 
@@ -545,13 +555,25 @@ class SheetsClient:
                 }
             )
 
-        return cache_db.replace_sheet_records(
-            file_id=table_cfg["spreadsheet_id"],
+        file_id = table_cfg["spreadsheet_id"]
+        hash_key = f"sheet_hash:{file_id}:{active_year}"
+        new_digest = _compute_records_digest(records)
+        old_digest = cache_db.get_meta(hash_key, "")
+        if old_digest and old_digest == new_digest and not cache_db.has_pending_ops_for_file(file_id):
+            existing_rows = cache_db.count_sheet_records(file_id, active_year)
+            if existing_rows == len(records):
+                return len(records)
+
+        written = cache_db.replace_sheet_records(
+            file_id=file_id,
             file_name=table_cfg["name"],
             sheet_name=active_year,
             is_archive=False,
             records=records,
         )
+        cache_db.set_meta(hash_key, new_digest)
+        self.last_changed_file_ids.add(file_id)
+        return written
 
     def sync_archives(
         self,
@@ -1691,13 +1713,25 @@ class SheetsClient:
                 }
             )
 
-        return cache_db.replace_printer_sheet_records(
-            file_id=table_cfg["spreadsheet_id"],
+        file_id = table_cfg["spreadsheet_id"]
+        hash_key = f"printer_sheet_hash:{file_id}:{active_year}"
+        new_digest = _compute_records_digest(records)
+        old_digest = cache_db.get_meta(hash_key, "")
+        if old_digest and old_digest == new_digest and not cache_db.has_pending_ops_for_file(file_id):
+            existing_rows = cache_db.count_printer_sheet_records(file_id, active_year)
+            if existing_rows == len(records):
+                return len(records)
+
+        written = cache_db.replace_printer_sheet_records(
+            file_id=file_id,
             file_name=table_cfg["name"],
             sheet_name=active_year,
             is_archive=False,
             records=records,
         )
+        cache_db.set_meta(hash_key, new_digest)
+        self.last_changed_file_ids.add(file_id)
+        return written
 
     def sync_printer_archives(
         self,
@@ -1902,6 +1936,7 @@ class SheetsClient:
         _retry_on_quota(lambda: ws.delete_rows(row_num))
 
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
+        self.last_flushed_file_ids = set()
         ops = cache_db.get_pending_ops()
         if not ops:
             return 0, 0, ""
@@ -2014,6 +2049,8 @@ class SheetsClient:
                         self.delete_printer_record(tbl, sheet_name, target_row)
                         deleted_printer_sheets.add((tbl["spreadsheet_id"], sheet_name))
 
+                if op.get("file_id"):
+                    self.last_flushed_file_ids.add(str(op["file_id"]))
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1
             except Exception as exc:

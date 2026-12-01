@@ -675,6 +675,7 @@ class PrintersTab(QWidget):
         self._col_widths_key = "printers_table_v1"
         self._table_prefs: Dict[str, Any] = config.get_table_prefs("printers", is_search=False)
         self._undo_stack: List[Dict[str, Any]] = []
+        self._custom_gap_rows = set()
         self._clipboard_records: List[Dict[str, Any]] = []
 
         self._filter_timer = QTimer(self)
@@ -1218,6 +1219,7 @@ class PrintersTab(QWidget):
             limit=limit,
         )
         total_in_sheet = self.cache_db.count_printer_sheet_records(self.table_cfg["spreadsheet_id"], sheet)
+        self._custom_gap_rows.clear()
         self.table_model.set_rows(rows)
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
@@ -1683,12 +1685,14 @@ class PrintersTab(QWidget):
 
         day_gap_enabled = bool(self._table_prefs.get("day_gap", True))
         gap_px = StyledTableDelegate.DAY_GAP_PX if day_gap_enabled else 0
-        # Only set custom row height on day-boundary rows (much faster for 2500+ rows!)
-        for r in range(self.table_model.rowCount()):
-            if gap_px and self.table_model.is_new_day_row(r):
-                self.table_view.setRowHeight(r, row_h + gap_px)
-            else:
+        row_cnt = self.table_model.rowCount()
+        new_gap_rows = {r for r in range(row_cnt) if gap_px and self.table_model.is_new_day_row(r)}
+        for r in self._custom_gap_rows - new_gap_rows:
+            if r < row_cnt:
                 self.table_view.setRowHeight(r, row_h)
+        for r in new_gap_rows:
+            self.table_view.setRowHeight(r, row_h + gap_px)
+        self._custom_gap_rows = new_gap_rows
 
     def flush_ui_state(self) -> None:
         hdr = self.table_view.horizontalHeader()
@@ -1720,6 +1724,7 @@ class PrintersSearchTab(QWidget):
         self.config = config
         self.cache_db = cache_db
         self._prefs: Dict[str, Any] = config.get_table_prefs("search_printers", is_search=True)
+        self._custom_gap_rows = set()
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -1865,6 +1870,7 @@ class PrintersSearchTab(QWidget):
             master_filter=str(self.master_combo.currentData() or ""),
             limit=1500,
         )
+        self._custom_gap_rows.clear()
         self.model.set_rows(rows)
         self._apply_row_heights()
         if rows:
@@ -1966,11 +1972,14 @@ class PrintersSearchTab(QWidget):
             row_h = max(row_h, int(round(row_h * 1.25)))
         self.table.verticalHeader().setDefaultSectionSize(row_h)
         gap_px = StyledTableDelegate.DAY_GAP_PX if self._prefs.get("day_gap", True) else 0
-        for r in range(self.model.rowCount()):
-            if gap_px and self.model.is_new_day_row(r):
-                self.table.setRowHeight(r, row_h + gap_px)
-            else:
+        row_cnt = self.model.rowCount()
+        new_gap_rows = {r for r in range(row_cnt) if gap_px and self.model.is_new_day_row(r)}
+        for r in self._custom_gap_rows - new_gap_rows:
+            if r < row_cnt:
                 self.table.setRowHeight(r, row_h)
+        for r in new_gap_rows:
+            self.table.setRowHeight(r, row_h + gap_px)
+        self._custom_gap_rows = new_gap_rows
 
     def flush_ui_state(self) -> None:
         fn = getattr(self.table.horizontalHeader(), "_flush_column_widths", None)

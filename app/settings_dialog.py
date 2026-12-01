@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -20,6 +21,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSlider,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -37,6 +40,7 @@ from app.paths import get_backups_dir
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
 from app.updater import UpdateCheckerThread
+from app.ui_scale import clamp_ui_scale_pct, fit_dialog_to_screen
 from app.version import APP_VERSION
 from app.widgets import FlowLayout, make_color_dot_icon
 
@@ -209,6 +213,7 @@ class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
     update_install_requested = Signal(str)
+    ui_scale_changed = Signal(int)
     update_downloaded = Signal(str, str)
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
@@ -224,9 +229,9 @@ class SettingsDialog(QDialog):
         self._update_worker = None
         self._downloaded_update_path = ""
         self.catalog_was_modified = False
+        self._initial_ui_scale = clamp_ui_scale_pct(int(config.get("ui_scale_pct", 100) or 100))
 
         self.setWindowTitle("Настройки X-Сервис")
-        self.resize(880, 640)
 
         root = QVBoxLayout(self)
         tabs = _SettingsTabWidget()
@@ -338,7 +343,12 @@ class SettingsDialog(QDialog):
         arch_lay.addWidget(self.arch_status_lbl)
         t1_layout.addWidget(arch_box)
 
-        tabs.addTab(tab_google, "Google Таблицы и архивы")
+        scroll_t1 = QScrollArea()
+        scroll_t1.setWidgetResizable(True)
+        scroll_t1.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_t1.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll_t1.setWidget(tab_google)
+        tabs.addTab(scroll_t1, "Google Таблицы и архивы")
 
         # ==================== Tab 2: Справочники (Модели, Клиенты, Тонеры) ====================
         self.catalog_tab = CatalogTab(self.cache_db, self.config)
@@ -369,12 +379,51 @@ class SettingsDialog(QDialog):
         self.year_edit.setMaximumWidth(120)
         form.addRow("Активный лист (год):", self.year_edit)
 
+        sync_row = QHBoxLayout()
+        sync_row.setSpacing(8)
+        self.sync_mode_combo = QComboBox()
+        self.sync_mode_combo.addItem("Ленивая (только изменённые файлы)", "lazy")
+        self.sync_mode_combo.addItem("Периодическая по таймеру", "periodic")
+        cur_sync_mode = str(config.get("sync_mode", "lazy") or "lazy")
+        sm_idx = self.sync_mode_combo.findData(cur_sync_mode)
+        self.sync_mode_combo.setCurrentIndex(sm_idx if sm_idx >= 0 else 0)
+
         self.sync_spin = QSpinBox()
-        self.sync_spin.setRange(15, 600)
+        self.sync_spin.setRange(30, 600)
         self.sync_spin.setSuffix(" сек.")
-        self.sync_spin.setValue(int(config.get("sync_interval_sec", 40)))
-        self.sync_spin.setMaximumWidth(140)
-        form.addRow("Автосинхронизация:", self.sync_spin)
+        self.sync_spin.setValue(max(30, int(config.get("sync_interval_sec", 120) or 120)))
+        self.sync_spin.setMaximumWidth(120)
+        self.sync_spin.setEnabled(cur_sync_mode == "periodic")
+        self.sync_mode_combo.currentIndexChanged.connect(
+            lambda _i: self.sync_spin.setEnabled(str(self.sync_mode_combo.currentData() or "lazy") == "periodic")
+        )
+        sync_row.addWidget(self.sync_mode_combo, 1)
+        sync_row.addWidget(self.sync_spin)
+        form.addRow("Синхронизация:", sync_row)
+
+        ui_scale_row = QHBoxLayout()
+        ui_scale_row.setSpacing(8)
+        self.ui_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ui_scale_slider.setRange(80, 130)
+        self.ui_scale_slider.setSingleStep(5)
+        self.ui_scale_slider.setPageStep(10)
+        self.ui_scale_spin = QSpinBox()
+        self.ui_scale_spin.setRange(80, 130)
+        self.ui_scale_spin.setSingleStep(5)
+        self.ui_scale_spin.setSuffix(" %")
+        self.ui_scale_spin.setFixedWidth(92)
+        self.ui_scale_slider.setValue(self._initial_ui_scale)
+        self.ui_scale_spin.setValue(self._initial_ui_scale)
+        self.ui_scale_slider.valueChanged.connect(self.ui_scale_spin.setValue)
+        self.ui_scale_spin.valueChanged.connect(self.ui_scale_slider.setValue)
+        self.ui_scale_spin.valueChanged.connect(self.ui_scale_changed.emit)
+        btn_scale_reset = QPushButton("100%")
+        btn_scale_reset.setFixedWidth(54)
+        btn_scale_reset.clicked.connect(lambda: self.ui_scale_spin.setValue(100))
+        ui_scale_row.addWidget(self.ui_scale_slider, 1)
+        ui_scale_row.addWidget(self.ui_scale_spin)
+        ui_scale_row.addWidget(btn_scale_reset)
+        form.addRow("Масштаб интерфейса:", ui_scale_row)
 
         res_nums = config.get_reserved_numbers()
         if res_nums:
@@ -471,19 +520,25 @@ class SettingsDialog(QDialog):
         t3_layout.addWidget(upd_box)
         t3_layout.addStretch()
 
-        tabs.addTab(tab_work, "Рабочее место и бэкап")
+        scroll_t3 = QScrollArea()
+        scroll_t3.setWidgetResizable(True)
+        scroll_t3.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_t3.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll_t3.setWidget(tab_work)
+        tabs.addTab(scroll_t3, "Рабочее место и бэкап")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
         buttons.accepted.connect(self._save_and_close)
-        buttons.rejected.connect(self.reject)
+        buttons.rejected.connect(self._cancel_and_close)
         root.addWidget(buttons)
 
         self._refresh_email_label()
         self._refresh_table_list()
         self._refresh_printers_label()
         self._rebuild_visible_tabs_checks()
+        fit_dialog_to_screen(self, 860, 620, parent=parent, min_w=640, min_h=460)
 
     def _on_catalog_modified(self) -> None:
         self.catalog_was_modified = True
@@ -980,11 +1035,18 @@ class SettingsDialog(QDialog):
         self.config.set("masters", masters, autosave=False)
         self.config.set("current_master", self.master_combo.currentText().strip(), autosave=False)
         self.config.set("active_year", self.year_edit.text().strip() or "2027", autosave=False)
+        self.config.set("sync_mode", str(self.sync_mode_combo.currentData() or "lazy"), autosave=False)
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)
+        self.config.set("ui_scale_pct", clamp_ui_scale_pct(int(self.ui_scale_spin.value())), autosave=False)
         self.config.set("counter_start", int(self.counter_spin.value()), autosave=False)
         self.config.set("price_password", self.pwd_edit.text().strip() or "1234", autosave=False)
         if save:
             self.config.save()
+
+    def _cancel_and_close(self) -> None:
+        if clamp_ui_scale_pct(int(self.ui_scale_spin.value())) != self._initial_ui_scale:
+            self.ui_scale_changed.emit(self._initial_ui_scale)
+        self.reject()
 
     def _save_and_close(self) -> None:
         self._sync_hidden_draft_from_checks()

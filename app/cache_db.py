@@ -740,6 +740,23 @@ class CacheDB:
         with self._connect() as conn:
             conn.execute("DELETE FROM pending_ops WHERE id = ?", (op_id,))
 
+    def has_pending_ops_for_file(self, file_id: str) -> bool:
+        with self._connect() as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM pending_ops WHERE file_id = ?",
+                (str(file_id or ""),),
+            ).fetchone()[0]
+            return int(cnt) > 0
+
+    def count_sheet_records(self, file_id: str, sheet_name: str) -> int:
+        with self._connect() as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM records WHERE file_id = ? AND sheet_name = ?",
+                    (file_id, sheet_name),
+                ).fetchone()[0]
+            )
+
     def count_pending_ops(self) -> int:
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0])

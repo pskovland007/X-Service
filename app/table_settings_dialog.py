@@ -6,11 +6,13 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -23,14 +25,16 @@ from app.table_prefs import (
     GRID_STYLES,
     default_table_prefs,
 )
+from app.ui_scale import fit_dialog_to_screen
 from app.widgets import UnifiedSelectBox
 
 
 class TableSettingsDialog(QDialog):
     """
-    Clean, generously sized table display settings dialog with ZERO internal scrollbars.
-    All columns (7 for Employee sheets, 9 for Global Search) fit completely on screen.
-    Every single change applies LIVE immediately to the table underneath!
+    Table display settings dialog adapted for both desktop and 768p laptop screens:
+    - Body lives in a borderless QScrollArea so it never overflows behind the Windows taskbar
+    - Action buttons (Reset / Cancel / Done) stay permanently pinned at the bottom
+    - Every change applies LIVE immediately to the table underneath
     """
 
     prefs_changed = Signal(dict)
@@ -49,23 +53,35 @@ class TableSettingsDialog(QDialog):
         self._loading = True
 
         self.setWindowTitle("Настройки отображения таблицы")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(520)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 4, 0)
+        body_lay.setSpacing(8)
 
         # ---- Section 1: Font, Scale, Density, Grid ----
-        box_view = QGroupBox("Шрифт, масштаб и вид")
+        box_view = QGroupBox("Шрифт, масштаб и вид таблицы")
         g1 = QGridLayout(box_view)
-        g1.setContentsMargins(12, 10, 12, 10)
+        g1.setContentsMargins(10, 8, 10, 8)
         g1.setHorizontalSpacing(10)
-        g1.setVerticalSpacing(8)
-        g1.setColumnMinimumWidth(0, 130)
+        g1.setVerticalSpacing(6)
+        g1.setColumnMinimumWidth(0, 124)
         g1.setColumnStretch(1, 1)
 
         # Row 0: Scale
-        g1.addWidget(QLabel("Масштаб:"), 0, 0)
+        g1.addWidget(QLabel("Масштаб таблицы:"), 0, 0)
         scale_row = QHBoxLayout()
         scale_row.setContentsMargins(0, 0, 0, 0)
         scale_row.setSpacing(8)
@@ -77,7 +93,7 @@ class TableSettingsDialog(QDialog):
         self.scale_spin.setRange(85, 140)
         self.scale_spin.setSingleStep(5)
         self.scale_spin.setSuffix(" %")
-        self.scale_spin.setFixedSize(86, 28)
+        self.scale_spin.setFixedSize(86, 26)
         self.scale_slider.valueChanged.connect(self.scale_spin.setValue)
         self.scale_spin.valueChanged.connect(self.scale_slider.setValue)
         self.scale_spin.valueChanged.connect(self._emit_live)
@@ -90,7 +106,7 @@ class TableSettingsDialog(QDialog):
         font_row = QHBoxLayout()
         font_row.setContentsMargins(0, 0, 0, 0)
         font_row.setSpacing(10)
-        self.font_combo = UnifiedSelectBox(min_width=155)
+        self.font_combo = UnifiedSelectBox(min_width=150)
         self.font_combo.addItems(AVAILABLE_FONTS)
         self.font_combo.currentIndexChanged.connect(self._emit_live)
         self.chk_mono_num = QCheckBox("Consolas для «№»")
@@ -104,7 +120,7 @@ class TableSettingsDialog(QDialog):
         dens_row = QHBoxLayout()
         dens_row.setContentsMargins(0, 0, 0, 0)
         dens_row.setSpacing(10)
-        self.density_combo = UnifiedSelectBox(min_width=155)
+        self.density_combo = UnifiedSelectBox(min_width=150)
         self.density_combo.addItem("Компактная", "compact")
         self.density_combo.addItem("Обычная", "normal")
         self.density_combo.addItem("Свободная", "comfortable")
@@ -117,7 +133,7 @@ class TableSettingsDialog(QDialog):
 
         # Row 3: Grid lines
         g1.addWidget(QLabel("Линии сетки:"), 3, 0)
-        self.grid_combo = UnifiedSelectBox(min_width=220)
+        self.grid_combo = UnifiedSelectBox(min_width=210)
         for gid, glabel in GRID_STYLES:
             self.grid_combo.addItem(glabel, gid)
         self.grid_combo.currentIndexChanged.connect(self._emit_live)
@@ -128,19 +144,19 @@ class TableSettingsDialog(QDialog):
         self.chk_stretch.toggled.connect(self._emit_live)
         g1.addWidget(self.chk_stretch, 4, 1)
 
-        root.addWidget(box_view)
+        body_lay.addWidget(box_view)
 
         # ---- Section 2: Day & Client Separation ----
         box_sep = QGroupBox("Разделение дней и клиентов")
         g2 = QGridLayout(box_sep)
-        g2.setContentsMargins(12, 10, 12, 10)
+        g2.setContentsMargins(10, 8, 10, 8)
         g2.setHorizontalSpacing(10)
-        g2.setVerticalSpacing(8)
-        g2.setColumnMinimumWidth(0, 130)
+        g2.setVerticalSpacing(6)
+        g2.setColumnMinimumWidth(0, 124)
         g2.setColumnStretch(1, 1)
 
         g2.addWidget(QLabel("Разделение клиентов:"), 0, 0)
-        self.client_sep_combo = UnifiedSelectBox(min_width=220)
+        self.client_sep_combo = UnifiedSelectBox(min_width=210)
         for sid, slabel in CLIENT_SEP_STYLES:
             self.client_sep_combo.addItem(slabel, sid)
         self.client_sep_combo.currentIndexChanged.connect(self._emit_live)
@@ -150,20 +166,20 @@ class TableSettingsDialog(QDialog):
         self.chk_day_gap.toggled.connect(self._emit_live)
         g2.addWidget(self.chk_day_gap, 1, 1)
 
-        root.addWidget(box_sep)
+        body_lay.addWidget(box_sep)
 
-        # ---- Section 3: Columns (Direct layout — ZERO scrollbars, fits all columns completely!) ----
+        # ---- Section 3: Columns ----
         box_cols = QGroupBox("Колонки: видимость и выравнивание")
         bc_lay = QVBoxLayout(box_cols)
-        bc_lay.setContentsMargins(12, 8, 12, 10)
+        bc_lay.setContentsMargins(10, 6, 10, 8)
         bc_lay.setSpacing(4)
 
         inner = QWidget()
         inner.setObjectName("ColsGridHost")
         c_grid = QGridLayout(inner)
         c_grid.setContentsMargins(2, 2, 2, 2)
-        c_grid.setHorizontalSpacing(14)
-        c_grid.setVerticalSpacing(6)
+        c_grid.setHorizontalSpacing(12)
+        c_grid.setVerticalSpacing(4)
         c_grid.setColumnStretch(0, 1)
 
         h_name = QLabel("Колонка")
@@ -184,8 +200,8 @@ class TableSettingsDialog(QDialog):
             """
             QWidget#ColsGridHost { background: transparent; }
             QWidget#ColsGridHost QPushButton[alignSeg="true"] {
-                padding: 2px 11px;
-                font-size: 9pt;
+                padding: 1px 10px;
+                font-size: 8.8pt;
                 border: 1px solid #BDC3C7;
                 background-color: #FFFFFF;
                 color: #34495E;
@@ -225,8 +241,8 @@ class TableSettingsDialog(QDialog):
                 b.setCheckable(True)
                 b.setProperty("alignSeg", True)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
-                b.setFixedHeight(26)
-                b.setMinimumWidth(68)
+                b.setFixedHeight(24)
+                b.setMinimumWidth(64)
                 b.clicked.connect(self._emit_live)
                 grp.addButton(b)
                 btn_map[code] = b
@@ -236,9 +252,18 @@ class TableSettingsDialog(QDialog):
             c_grid.addLayout(seg_row, row, 2)
 
         bc_lay.addWidget(inner)
-        root.addWidget(box_cols)
+        body_lay.addWidget(box_cols)
+        body_lay.addStretch(1)
 
-        # ---- Bottom Bar ----
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        # ---- Pinned Bottom Bar (always visible above taskbar!) ----
+        sep_line = QFrame()
+        sep_line.setFrameShape(QFrame.Shape.HLine)
+        sep_line.setStyleSheet("color: #D5DBDB;")
+        root.addWidget(sep_line)
+
         bottom = QHBoxLayout()
         btn_reset = QPushButton("Сбросить по умолчанию")
         btn_reset.setFixedHeight(28)
@@ -259,8 +284,10 @@ class TableSettingsDialog(QDialog):
 
         self._load_into_ui(current_prefs)
         self._loading = False
-        self.adjustSize()
-        self.resize(max(580, self.sizeHint().width() + 12), self.sizeHint().height() + 8)
+        body.adjustSize()
+        pref_w = max(570, body.sizeHint().width() + 42)
+        pref_h = body.sizeHint().height() + 72
+        fit_dialog_to_screen(self, pref_w, pref_h, parent=parent, min_w=520, min_h=400)
 
     def _load_into_ui(self, prefs: Dict[str, Any]) -> None:
         self._loading = True

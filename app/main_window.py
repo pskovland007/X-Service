@@ -1,4 +1,5 @@
 import os
+import time
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -246,7 +247,7 @@ class GlobalSearchModel(QAbstractTableModel):
 
 class SyncWorker(QThread):
     progress = Signal(str)
-    finished_ok = Signal(str, bool)
+    finished_ok = Signal(str, bool, object)
     failed = Signal(str, bool)
 
     def __init__(
@@ -256,6 +257,7 @@ class SyncWorker(QThread):
         cache_db: CacheDB,
         target_file_id: str = "",
         only_flush_queue: bool = False,
+        include_shared: bool = True,
     ):
         super().__init__()
         self.sheets = sheets
@@ -263,15 +265,19 @@ class SyncWorker(QThread):
         self.cache_db = cache_db
         self.target_file_id = target_file_id
         self.only_flush_queue = only_flush_queue
+        self.include_shared = include_shared
 
     def run(self) -> None:
         try:
+            self.sheets.last_changed_file_ids = set()
+            self.sheets.last_flushed_file_ids = set()
+
             tables = self.config.get_tables()
             prn_tbl = self.config.get_printers_table()
             if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
                 prn_tbl = None
             if not tables and not prn_tbl:
-                self.finished_ok.emit("Подключите Google Таблицу в Настройках", True)
+                self.finished_ok.emit("Подключите Google Таблицу в Настройках", True, {"changed": set(), "flushed": set(), "synced": set(), "typo": False})
                 return
 
             flushed, remaining, err = self.sheets.flush_pending_ops(self.cache_db)
@@ -279,17 +285,18 @@ class SyncWorker(QThread):
                 self.failed.emit(err or "Нет связи с Google", True)
                 return
 
+            flushed_ids = set(self.sheets.last_flushed_file_ids)
             if self.only_flush_queue:
-                msg = f"Отправлено из очереди: {flushed}" if flushed else "Онлайн — все данные синхронизированы"
-                self.finished_ok.emit(msg, True)
+                msg = f"Отправлено изменений: {flushed}" if flushed else "Нет несохранённых изменений"
+                self.finished_ok.emit(msg, True, {"changed": set(), "flushed": flushed_ids, "synced": set(), "typo": False})
                 return
 
             active_year = str(self.config.get("active_year", "2027"))
             main_tbl = self.config.get_main_table()
-            if main_tbl and not self.target_file_id:
-                self.progress.emit("Синхронизация общих справочников и прайса...")
+            typo_synced = False
+            if main_tbl and self.include_shared and not self.target_file_id:
+                self.progress.emit("Синхронизация справочников...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
-                # Прайс хранится локально (+ авто-бэкап Excel в папке программы), без синхронизации с Google Диском
                 try:
                     self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
                 except Exception:
@@ -301,6 +308,7 @@ class SyncWorker(QThread):
                 try:
                     self.sheets.sync_typo_services_sheet(main_tbl, self.cache_db)
                     self.sheets.sync_typo_orders_sheet(main_tbl, self.cache_db)
+                    typo_synced = True
                 except Exception:
                     pass
 
@@ -311,24 +319,35 @@ class SyncWorker(QThread):
                     s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
                     self.config.add_reserved_block(s_num, e_num)
 
+            synced_ids = set()
             active_total = 0
             for tbl in tables:
                 if self.target_file_id and tbl["spreadsheet_id"] != self.target_file_id:
                     continue
-                self.progress.emit(f"Синхронизация «{tbl['name']}» → {active_year}...")
+                self.progress.emit(f"Проверка «{tbl['name']}» ({active_year})...")
                 active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year)
+                synced_ids.add(tbl["spreadsheet_id"])
 
             prn_total = 0
             if prn_tbl and (not self.target_file_id or self.target_file_id == prn_tbl["spreadsheet_id"]):
-                self.progress.emit(f"Синхронизация техники «{prn_tbl['name']}» → {active_year}...")
+                self.progress.emit(f"Проверка техники «{prn_tbl['name']}» ({active_year})...")
                 prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, active_year)
+                synced_ids.add(prn_tbl["spreadsheet_id"])
 
-            prn_note = f", техника: {prn_total}" if prn_tbl else ""
-            if flushed > 0:
-                msg = f"Отправлено из очереди: {flushed}, синхронизировано ({active_year}): {active_total}{prn_note}"
+            changed_ids = set(self.sheets.last_changed_file_ids)
+            if not changed_ids and flushed == 0:
+                msg = "Актуально — изменений нет"
             else:
-                msg = f"Синхронизировано ({active_year}): {active_total} картриджей{prn_note}"
-            self.finished_ok.emit(msg, True)
+                prn_note = f", техника: {prn_total}" if (prn_tbl and prn_tbl["spreadsheet_id"] in synced_ids) else ""
+                if flushed > 0:
+                    msg = f"Отправлено: {flushed}, обновлено ({active_year}): {active_total}{prn_note}"
+                else:
+                    msg = f"Обновлено ({active_year}): {active_total} картриджей{prn_note}"
+            self.finished_ok.emit(
+                msg,
+                True,
+                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced},
+            )
         except Exception as exc:
             self.failed.emit(str(exc), True)
 
@@ -473,10 +492,13 @@ class MainWindow(QMainWindow):
         self._upd_timer.timeout.connect(self._on_update_timer_tick)
         self._upd_timer.start(30 * 60 * 1000)
 
-        interval_ms = max(15, int(config.get("sync_interval_sec", 40))) * 1000
+        self._dirty_tabs = set()
+        self._last_file_sync_ts: Dict[str, float] = {}
+        self._pending_sync_target: str = ""
+
         self._bg_timer = QTimer(self)
         self._bg_timer.timeout.connect(self._on_background_tick)
-        self._bg_timer.start(interval_ms)
+        self._configure_sync_timer()
 
         self._backup_timer = QTimer(self)
         self._backup_timer.timeout.connect(self._trigger_daily_backup)
@@ -520,12 +542,20 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(650, self._prompt_first_run_profile)
 
         if (self.config.get_tables() or self.config.get_printers_table()) and self.config.resolve_credentials_path().exists():
-            QTimer.singleShot(450, lambda: self._start_sync())
+            QTimer.singleShot(500, self._startup_lazy_sync)
 
     def _restore_window_geometry(self) -> None:
         geom = self.config.get("window_geometry") or {}
-        w = max(920, int(geom.get("width") or 1260))
-        h = max(600, int(geom.get("height") or 780))
+        w = max(900, int(geom.get("width") or 1220))
+        h = max(560, int(geom.get("height") or 740))
+        try:
+            scr = QApplication.primaryScreen()
+            if scr is not None:
+                avail = scr.availableGeometry()
+                w = min(w, avail.width() - 24)
+                h = min(h, avail.height() - 40)
+        except Exception:
+            pass
         self.resize(w, h)
         if "x" in geom and "y" in geom:
             try:
@@ -647,45 +677,7 @@ class MainWindow(QMainWindow):
         tab_strip_lay.setContentsMargins(0, 0, 0, 0)
         tab_strip_lay.setSpacing(0)
 
-        tab_bar_qss = """
-            QTabBar {
-                background: transparent;
-            }
-            QTabBar::tab {
-                background: #E8EEEC;
-                color: #2C3E50;
-                border: 1px solid #BDC3C7;
-                border-bottom: none;
-                border-top-left-radius: 5px;
-                border-top-right-radius: 5px;
-                padding: 6px 14px;
-                margin-right: 2px;
-                font-size: 9.6pt;
-            }
-            QTabBar::tab:hover {
-                background: #F4F8F6;
-            }
-            QTabBar[inactiveBar="false"]::tab:selected {
-                background: #FFFFFF;
-                color: #145A32;
-                font-weight: 700;
-                border-top: 2px solid #198744;
-                border-left: 1px solid #BDC3C7;
-                border-right: 1px solid #BDC3C7;
-                border-bottom: 1px solid #FFFFFF;
-                padding-top: 5px;
-            }
-            QTabBar[inactiveBar="true"]::tab:selected {
-                background: #E8EEEC;
-                color: #2C3E50;
-                font-weight: 400;
-                border: 1px solid #BDC3C7;
-                border-bottom: none;
-            }
-            QTabBar[inactiveBar="true"]::tab:selected:hover {
-                background: #F4F8F6;
-            }
-        """
+        tab_bar_qss = self._build_tab_bar_qss(int(self.config.get("ui_scale_pct", 100) or 100))
 
         self.left_tab_bar = _CleanTabBar()
         self.left_tab_bar.setMovable(True)
@@ -950,6 +942,134 @@ class MainWindow(QMainWindow):
             self.master_combo.setCurrentText(name.strip())
             self._push_lists_async()
 
+    @staticmethod
+    def _build_tab_bar_qss(ui_scale_pct: int = 100) -> str:
+        s = clamp_ui_scale_pct(ui_scale_pct) / 100.0
+        pt = round(9.6 * s, 1)
+        pv = max(4, int(round(6 * s)))
+        ph = max(8, int(round(14 * s)))
+        return f"""
+            QTabBar {{
+                background: transparent;
+            }}
+            QTabBar::tab {{
+                background: #E8EEEC;
+                color: #2C3E50;
+                border: 1px solid #BDC3C7;
+                border-bottom: none;
+                border-top-left-radius: 5px;
+                border-top-right-radius: 5px;
+                padding: {pv}px {ph}px;
+                margin-right: 2px;
+                font-size: {pt}pt;
+            }}
+            QTabBar::tab:hover {{
+                background: #F4F8F6;
+            }}
+            QTabBar[inactiveBar="false"]::tab:selected {{
+                background: #FFFFFF;
+                color: #145A32;
+                font-weight: 700;
+                border-top: 2px solid #198744;
+                border-left: 1px solid #BDC3C7;
+                border-right: 1px solid #BDC3C7;
+                border-bottom: 1px solid #FFFFFF;
+                padding-top: {max(3, pv - 1)}px;
+            }}
+            QTabBar[inactiveBar="true"]::tab:selected {{
+                background: #E8EEEC;
+                color: #2C3E50;
+                font-weight: 400;
+                border: 1px solid #BDC3C7;
+                border-bottom: none;
+            }}
+            QTabBar[inactiveBar="true"]::tab:selected:hover {{
+                background: #F4F8F6;
+            }}
+        """
+
+    def _apply_ui_scale_live(self, pct: int) -> None:
+        clean = apply_ui_scale(QApplication.instance(), pct)
+        qss = self._build_tab_bar_qss(clean)
+        self.left_tab_bar.setStyleSheet(qss)
+        self.right_tab_bar.setStyleSheet(qss)
+        self._set_tab_bars_active_side(self._active_side)
+
+    def _configure_sync_timer(self) -> None:
+        mode = str(self.config.get("sync_mode", "lazy") or "lazy")
+        if mode == "periodic":
+            interval_ms = max(30, int(self.config.get("sync_interval_sec", 120) or 120)) * 1000
+            self._bg_timer.start(interval_ms)
+        else:
+            self._bg_timer.stop()
+
+    def _has_google_connection_configured(self) -> bool:
+        prn = self.config.get_printers_table()
+        has_prn_cloud = bool(prn and str(prn.get("spreadsheet_id") or "") != "LOCAL_PRINTERS_TEST")
+        return bool((self.config.get_tables() or has_prn_cloud) and self.config.resolve_credentials_path().exists())
+
+    def _startup_lazy_sync(self) -> None:
+        if not self._has_google_connection_configured():
+            return
+        mode = str(self.config.get("sync_mode", "lazy") or "lazy")
+        if mode == "periodic":
+            self._start_sync(silent=True)
+            return
+        cur_w = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
+        if isinstance(cur_w, EmployeeTab):
+            self._start_sync(target_file_id=cur_w.table_cfg["spreadsheet_id"], silent=True, include_shared=True)
+        elif cur_w is self.printers_tab and self.printers_tab is not None:
+            sid = str(self.printers_tab.table_cfg.get("spreadsheet_id") or "")
+            if sid and sid != "LOCAL_PRINTERS_TEST":
+                self._start_sync(target_file_id=sid, silent=True, include_shared=True)
+            elif self.cache_db.count_pending_ops() > 0:
+                self._start_sync(only_flush_queue=True, silent=True)
+        elif self.cache_db.count_pending_ops() > 0:
+            self._start_sync(only_flush_queue=True, silent=True)
+
+    def _refresh_widget_from_cache(self, w: Optional[QWidget]) -> None:
+        if w is None:
+            return
+        key = self._tab_key_for_widget(w)
+        if key in self._dirty_tabs:
+            self._dirty_tabs.discard(key)
+        if w is self.search_page:
+            self._refresh_filter_combos()
+            self._run_search()
+        elif w is self.printers_search_tab:
+            self.printers_search_tab.refresh_filters()
+            self.printers_search_tab.run_search()
+        elif w is self.typo_tab:
+            self.typo_tab.refresh_all()
+        elif w is self.reports_tab:
+            self.reports_tab.refresh_if_unlocked()
+        elif isinstance(w, EmployeeTab):
+            w.reload_autocomplete()
+            w.refresh_sheet_combo()
+            w.reload_table(scroll_to_bottom=False)
+        elif w is self.printers_tab and self.printers_tab is not None:
+            w.reload_autocomplete()
+            w.refresh_sheet_combo()
+            w.reload_table(scroll_to_bottom=False)
+
+    def _maybe_lazy_sync_tab(self, w: Optional[QWidget]) -> None:
+        if w is None or str(self.config.get("sync_mode", "lazy") or "lazy") != "lazy":
+            return
+        if not self._has_google_connection_configured():
+            return
+        sid = ""
+        if isinstance(w, EmployeeTab):
+            sid = str(w.table_cfg.get("spreadsheet_id") or "")
+        elif w is self.printers_tab and self.printers_tab is not None:
+            cand = str(self.printers_tab.table_cfg.get("spreadsheet_id") or "")
+            if cand and cand != "LOCAL_PRINTERS_TEST":
+                sid = cand
+        if not sid:
+            return
+        last_ts = self._last_file_sync_ts.get(sid, 0.0)
+        if (time.monotonic() - last_ts) >= 60.0:
+            self._start_sync(target_file_id=sid, silent=True, include_shared=False)
+
     def _set_tab_bars_active_side(self, side: str) -> None:
         self._active_side = "right" if side == "right" else "left"
         self.left_tab_bar.setProperty("inactiveBar", self._active_side != "left")
@@ -962,29 +1082,38 @@ class MainWindow(QMainWindow):
     def _activate_tab_widget(self, w: Optional[QWidget], persist: bool = True) -> None:
         if w is None:
             return
-        if w in self._left_widgets:
+        target_side = "left" if w in self._left_widgets else ("right" if w in self._right_widgets else "")
+        if not target_side:
+            return
+
+        already_current = (self.pages_stack.currentWidget() is w) and (self._active_side == target_side)
+        if already_current:
+            return
+
+        if target_side == "left":
             idx = self._left_widgets.index(w)
             self.left_tab_bar.blockSignals(True)
             self.left_tab_bar.setCurrentIndex(idx)
             self.left_tab_bar.blockSignals(False)
             self._set_tab_bars_active_side("left")
-        elif w in self._right_widgets:
+        else:
             idx = self._right_widgets.index(w)
             self.right_tab_bar.blockSignals(True)
             self.right_tab_bar.setCurrentIndex(idx)
             self.right_tab_bar.blockSignals(False)
             self._set_tab_bars_active_side("right")
-        else:
-            return
 
         self.pages_stack.setCurrentWidget(w)
+        key = self._tab_key_for_widget(w)
+        if key in self._dirty_tabs:
+            self._refresh_widget_from_cache(w)
         if w is self.reports_tab:
             self.reports_tab.focus_password_if_locked()
             self.reports_tab.refresh_if_unlocked()
+        if persist and key and str(self.config.get("last_active_tab", "")) != key:
+            self.config.set("last_active_tab", key)
         if persist:
-            key = self._tab_key_for_widget(w)
-            if key:
-                self.config.set("last_active_tab", key)
+            self._maybe_lazy_sync_tab(w)
 
     def _on_left_tab_clicked(self, idx: int) -> None:
         if self._handling_tab_move or not (0 <= idx < len(self._left_widgets)):
@@ -1185,9 +1314,16 @@ class MainWindow(QMainWindow):
             self._handling_tab_move = False
 
     def _on_any_data_changed(self) -> None:
-        self._refresh_filter_combos()
-        self._run_search()
-        self.reports_tab.refresh_if_unlocked()
+        cur = self.pages_stack.currentWidget()
+        if cur is self.search_page:
+            self._refresh_filter_combos()
+            self._run_search()
+        else:
+            self._dirty_tabs.add("search_cartridges")
+        if cur is self.reports_tab:
+            self.reports_tab.refresh_if_unlocked()
+        else:
+            self._dirty_tabs.add("reports")
         self._update_status_indicators()
 
     def _refresh_filter_combos(self) -> None:
@@ -1572,17 +1708,21 @@ class MainWindow(QMainWindow):
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
+        dlg.ui_scale_changed.connect(self._apply_ui_scale_live)
         res = dlg.exec()
         if res or dlg.catalog_was_modified:
+            self._apply_ui_scale_live(int(self.config.get("ui_scale_pct", 100) or 100))
+            self._configure_sync_timer()
             self._populate_masters()
             self._rebuild_tabs()
-            self._refresh_filter_combos()
-            self._run_search()
-            self.printers_search_tab.refresh_filters()
-            self.printers_search_tab.run_search()
+            self._dirty_tabs.update({"search_cartridges", "search_printers", "reports"})
+            self._refresh_widget_from_cache(self.pages_stack.currentWidget())
             self._update_status_indicators()
-            if res and (self.config.get_tables() or self.config.get_printers_table()) and self.config.resolve_credentials_path().exists():
-                self._start_sync()
+            if res and self._has_google_connection_configured():
+                if str(self.config.get("sync_mode", "lazy") or "lazy") == "periodic":
+                    self._start_sync()
+                else:
+                    self._startup_lazy_sync()
 
     def _on_toners_updated_from_settings(self) -> None:
         self._push_lists_async()
@@ -1608,7 +1748,10 @@ class MainWindow(QMainWindow):
         self._update_status_indicators()
 
     def _on_background_tick(self) -> None:
-        if (not self.config.get_tables() and not self.config.get_printers_table()) or not self.config.resolve_credentials_path().exists():
+        if str(self.config.get("sync_mode", "lazy") or "lazy") != "periodic":
+            self._bg_timer.stop()
+            return
+        if not self._has_google_connection_configured():
             return
         self._start_sync(silent=True)
 
@@ -1625,10 +1768,17 @@ class MainWindow(QMainWindow):
         target_file_id: str = "",
         only_flush_queue: bool = False,
         silent: bool = False,
+        include_shared: bool = True,
     ) -> None:
+        if only_flush_queue and self.cache_db.count_pending_ops() == 0:
+            return
+        if not self._has_google_connection_configured():
+            return
         if self._sync_busy:
             if only_flush_queue:
                 self._resync_flush_needed = True
+            elif target_file_id:
+                self._pending_sync_target = target_file_id
             return
         self._sync_busy = True
         if not silent:
@@ -1641,41 +1791,72 @@ class MainWindow(QMainWindow):
             self.cache_db,
             target_file_id=target_file_id,
             only_flush_queue=only_flush_queue,
+            include_shared=include_shared,
         )
         worker.progress.connect(self.statusBar().showMessage)
-        worker.finished_ok.connect(lambda msg, online, wf=was_full: self._on_sync_done(msg, online, was_full_sync=wf))
+        worker.finished_ok.connect(
+            lambda msg, online, meta, wf=was_full: self._on_sync_done(msg, online, meta=meta, was_full_sync=wf)
+        )
         worker.failed.connect(lambda err, offline: self._on_sync_error(err, offline, silent=silent))
         self._track_worker(worker)
         worker.start()
 
-    def _on_sync_done(self, msg: str, online: bool, was_full_sync: bool = True) -> None:
+    def _on_sync_done(
+        self,
+        msg: str,
+        online: bool,
+        meta: Optional[Dict[str, Any]] = None,
+        was_full_sync: bool = True,
+    ) -> None:
         self._sync_busy = False
         self._is_online = online
         self.progress_bar.setVisible(False)
-        self._populate_masters()
-        self._refresh_filter_combos()
-        self._run_search()
-        if was_full_sync:
-            self.price_tab.refresh_all(preserve_state=True)
-            self.typo_tab.refresh_all()
-            self.reports_tab.refresh_if_unlocked()
-        for tab in self.employee_tabs.values():
-            tab.reload_autocomplete()
-            tab.refresh_sheet_combo()
-            tab.reload_table(scroll_to_bottom=False)
-        if self.printers_tab is not None:
-            self.printers_tab.reload_autocomplete()
-            self.printers_tab.refresh_sheet_combo()
-            self.printers_tab.reload_table(scroll_to_bottom=False)
-        self.printers_search_tab.refresh_filters()
-        self.printers_search_tab.run_search()
-        self._update_status_indicators()
-        self.statusBar().showMessage(msg)
 
-        # If user made edits (e.g. in Price or journal) while previous sync was busy, flush them right away!
+        info = meta or {}
+        changed_ids = set(info.get("changed") or ())
+        flushed_ids = set(info.get("flushed") or ())
+        synced_ids = set(info.get("synced") or ())
+        typo_synced = bool(info.get("typo"))
+        now_ts = time.monotonic()
+        for sid in synced_ids:
+            self._last_file_sync_ts[sid] = now_ts
+
+        touched_ids = changed_ids | flushed_ids
+        if was_full_sync and (changed_ids or typo_synced):
+            self._populate_masters()
+
+        # Mark ONLY affected tabs as dirty; refresh ONLY the currently visible tab (zero background UI freezes!)
+        prn_tbl = self.config.get_printers_table()
+        prn_sid = str(prn_tbl.get("spreadsheet_id") or "") if prn_tbl else ""
+
+        for sid in touched_ids:
+            if sid in self.employee_tabs:
+                self._dirty_tabs.add(sid)
+                self._dirty_tabs.add("search_cartridges")
+                self._dirty_tabs.add("reports")
+            elif prn_sid and sid == prn_sid:
+                self._dirty_tabs.add("printers")
+                self._dirty_tabs.add("search_printers")
+                self._dirty_tabs.add("reports")
+
+        if typo_synced:
+            self._dirty_tabs.add("typo")
+
+        cur_w = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
+        cur_key = self._tab_key_for_widget(cur_w) if cur_w is not None else ""
+        if cur_key and cur_key in self._dirty_tabs:
+            self._refresh_widget_from_cache(cur_w)
+
+        self._update_status_indicators()
+        self.statusBar().showMessage(msg, 5000)
+
         if self._resync_flush_needed or (online and self.cache_db.count_pending_ops() > 0):
             self._resync_flush_needed = False
             QTimer.singleShot(180, lambda: self._start_sync(only_flush_queue=True, silent=True))
+        elif self._pending_sync_target:
+            nxt = self._pending_sync_target
+            self._pending_sync_target = ""
+            QTimer.singleShot(180, lambda fid=nxt: self._start_sync(target_file_id=fid, silent=True, include_shared=False))
 
     def _on_sync_error(self, err: str, offline_likely: bool, silent: bool = False) -> None:
         self._sync_busy = False
@@ -1745,9 +1926,16 @@ class MainWindow(QMainWindow):
         self.printers_search_tab.search_serial(serial)
 
     def _on_printers_data_changed(self) -> None:
-        self.printers_search_tab.refresh_filters()
-        self.printers_search_tab.run_search()
-        self.reports_tab.refresh_if_unlocked()
+        cur = self.pages_stack.currentWidget()
+        if cur is self.printers_search_tab:
+            self.printers_search_tab.refresh_filters()
+            self.printers_search_tab.run_search()
+        else:
+            self._dirty_tabs.add("search_printers")
+        if cur is self.reports_tab:
+            self.reports_tab.refresh_if_unlocked()
+        else:
+            self._dirty_tabs.add("reports")
         self._update_status_indicators()
 
     def _on_printer_search_record_edited(self, updated: Dict[str, Any]) -> None:
