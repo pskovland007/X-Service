@@ -10,7 +10,10 @@ permissions:
 
 jobs:
   build-windows:
+    name: Build Windows 10/11 (x64)
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -37,20 +40,90 @@ jobs:
 
       - name: Build X-Service.exe
         shell: pwsh
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+        run: pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
 
-      - name: Upload build artifact
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "dist/X-Service.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  X-Service.exe" | Out-File -FilePath "dist/X-Service.exe.sha256" -Encoding ascii
+
+      - name: Upload Win10/11 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: X-Service-v${{ steps.ver.outputs.version }}
-          path: dist/X-Service.exe
+          name: dist-win10
+          path: |
+            dist/X-Service.exe
+            dist/X-Service.exe.sha256
+
+  build-windows-win7:
+    name: Build Windows 7 (x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.8
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+
+      - name: Install Win7 dependencies (PySide2)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-win7.txt
+          pip install "pyinstaller>=5.13,<6.0"
+
+      - name: Adapt code for PySide2 (Windows 7)
+        run: python scripts/convert_to_win7.py .
+
+      - name: Build X-Service-Win7.exe
+        shell: pwsh
+        run: pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service-Win7" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+
+      - name: Generate SHA-256 checksum (Win7)
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "dist/X-Service-Win7.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  X-Service-Win7.exe" | Out-File -FilePath "dist/X-Service-Win7.exe.sha256" -Encoding ascii
+
+      - name: Upload Win7 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-win7
+          path: |
+            dist/X-Service-Win7.exe
+            dist/X-Service-Win7.exe.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-windows, build-windows-win7 ]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Win10/11 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-win10
+          path: release-files
+
+      - name: Download Win7 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-win7
+          path: release-files
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.ver.outputs.version }}
-          name: X-Сервис v${{ steps.ver.outputs.version }}
-          files: dist/X-Service.exe
+          tag_name: v${{ needs.build-windows.outputs.version }}
+          name: X-Сервис v${{ needs.build-windows.outputs.version }}
+          files: |
+            release-files/X-Service.exe
+            release-files/X-Service.exe.sha256
+            release-files/X-Service-Win7.exe
+            release-files/X-Service-Win7.exe.sha256
           make_latest: true
           generate_release_notes: true
         env:
