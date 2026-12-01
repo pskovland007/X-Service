@@ -419,6 +419,15 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
 }
 """
 
+
+class _CleanTabBar(QTabBar):
+    """Adds horizontal breathing room to tabSizeHint so Qt5 (Windows 7) never clips bold tab labels."""
+
+    def tabSizeHint(self, index: int) -> QSize:
+        sz = super().tabSizeHint(index)
+        return QSize(sz.width() + 18, max(sz.height(), 30))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets: SheetsClient):
         super().__init__()
@@ -678,7 +687,7 @@ class MainWindow(QMainWindow):
             }
         """
 
-        self.left_tab_bar = QTabBar()
+        self.left_tab_bar = _CleanTabBar()
         self.left_tab_bar.setMovable(True)
         self.left_tab_bar.setExpanding(False)
         self.left_tab_bar.setDrawBase(False)
@@ -688,7 +697,7 @@ class MainWindow(QMainWindow):
         self.left_tab_bar.tabBarClicked.connect(self._on_left_tab_clicked)
         self.left_tab_bar.currentChanged.connect(self._on_left_tab_changed)
 
-        self.right_tab_bar = QTabBar()
+        self.right_tab_bar = _CleanTabBar()
         self.right_tab_bar.setMovable(False)
         self.right_tab_bar.setExpanding(False)
         self.right_tab_bar.setDrawBase(False)

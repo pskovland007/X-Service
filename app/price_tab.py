@@ -356,7 +356,6 @@ class PriceItemEditDialog(QDialog):
             "doctor": 300,
             "mag_roller": 400,
             "chip": 300,
-            "full": 0,
         }
         for rkey, (cb, sp, _cogs) in self._repair_controls.items():
             should_on = rkey in active_keys

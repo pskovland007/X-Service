@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabBar,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -190,6 +191,20 @@ class TableEditDialog(QDialog):
         }
 
 
+class _SettingsTabBar(QTabBar):
+    """Prevents Qt5 (Windows 7) from clipping bold tab titles in SettingsDialog."""
+
+    def tabSizeHint(self, index: int) -> QSize:
+        sz = super().tabSizeHint(index)
+        return QSize(sz.width() + 18, max(sz.height(), 30))
+
+
+class _SettingsTabWidget(QTabWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setTabBar(_SettingsTabBar(self))
+
+
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
@@ -211,10 +226,10 @@ class SettingsDialog(QDialog):
         self.catalog_was_modified = False
 
         self.setWindowTitle("Настройки X-Сервис")
-        self.resize(900, 680)
+        self.resize(880, 640)
 
         root = QVBoxLayout(self)
-        tabs = QTabWidget()
+        tabs = _SettingsTabWidget()
         root.addWidget(tabs, 1)
 
         # ==================== Tab 1: Google Tables & Archives ====================
@@ -274,9 +289,14 @@ class SettingsDialog(QDialog):
         t1_layout.addWidget(tbl_box, 1)
 
         prn_box = QGroupBox("Таблица ремонта техники (Принтеры — архив «только чтение» + лист 2027)")
-        prn_lay = QHBoxLayout(prn_box)
+        prn_lay = QVBoxLayout(prn_box)
+        prn_lay.setSpacing(6)
         self.prn_status_lbl = QLabel("")
         self.prn_status_lbl.setWordWrap(True)
+        prn_lay.addWidget(self.prn_status_lbl)
+
+        prn_btns = QHBoxLayout()
+        prn_btns.setSpacing(6)
         btn_prn_cfg = QPushButton("Google Таблица...")
         btn_prn_cfg.clicked.connect(self._edit_printers_table)
         btn_prn_xlsx = QPushButton("Тест: загрузить Excel")
@@ -286,11 +306,12 @@ class SettingsDialog(QDialog):
         btn_prn_clear.clicked.connect(self._clear_printers_table)
         btn_prn_test = QPushButton("Проверить связь")
         btn_prn_test.clicked.connect(self._test_printers_connection)
-        prn_lay.addWidget(self.prn_status_lbl, 1)
-        prn_lay.addWidget(btn_prn_cfg)
-        prn_lay.addWidget(btn_prn_xlsx)
-        prn_lay.addWidget(btn_prn_clear)
-        prn_lay.addWidget(btn_prn_test)
+        prn_btns.addWidget(btn_prn_cfg)
+        prn_btns.addWidget(btn_prn_xlsx)
+        prn_btns.addWidget(btn_prn_clear)
+        prn_btns.addStretch()
+        prn_btns.addWidget(btn_prn_test)
+        prn_lay.addLayout(prn_btns)
         t1_layout.addWidget(prn_box)
 
         arch_box = QGroupBox("Архивы прошлых лет (только чтение + зелёные счета + подсказки)")
@@ -749,8 +770,11 @@ class SettingsDialog(QDialog):
         if not path:
             return
         try:
+            import re as _re
             import openpyxl
-            from datetime import datetime as _dt
+            from datetime import datetime as _dt, date as _date
+            from app.date_utils import normalize_date_str
+            from app.sheets_api import SERVICE_SHEETS
 
             wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
             active_year = str(self.config.get("active_year", "2027"))
@@ -760,28 +784,62 @@ class SettingsDialog(QDialog):
             def _cell_str(v) -> str:
                 if v is None:
                     return ""
-                if isinstance(v, _dt):
+                if isinstance(v, (_dt, _date)):
                     return v.strftime("%d.%m.%Y")
+                if isinstance(v, float) and v.is_integer():
+                    return str(int(v))
                 return str(v).strip()
 
+            def _is_hdr(vals_list) -> bool:
+                joined = " ".join(str(c or "").strip().lower() for c in vals_list[:9])
+                if not joined:
+                    return True
+                if ("клиент" in joined and ("принтер" in joined or "работ" in joined or "аппарат" in joined)) or "принтеры-учёт" in joined:
+                    return True
+                if "записывать технику очень просто" in joined:
+                    return True
+                return False
+
             for sname in wb.sheetnames:
+                title = str(sname).strip()
+                if not title or title in SERVICE_SHEETS:
+                    continue
                 ws = wb[sname]
-                rows_iter = ws.iter_rows(values_only=True)
                 recs = []
                 row_idx = 0
-                for raw_row in rows_iter:
+                for raw_row in ws.iter_rows(values_only=True):
                     row_idx += 1
                     vals = [_cell_str(x) for x in (raw_row or ())]
                     if not any(vals):
                         continue
-                    joined_low = " ".join(vals[:6]).lower()
-                    if row_idx <= 2 and any(k in joined_low for k in ("клиент", "организ", "аппарат", "серийн", "неисправ", "дата")):
-                        continue
                     while len(vals) < 10:
                         vals.append("")
-                    client, device, serial, counter, work, date_str, master, work_time, cost, comment = vals[:10]
-                    if not (client or device or work):
+                    if row_idx <= 6 and _is_hdr(vals):
                         continue
+
+                    client = vals[0].strip()
+                    device = vals[1].strip()
+                    serial = vals[2].strip()
+                    counter = vals[3].strip()
+                    work = vals[4].strip()
+                    date_str = normalize_date_str(vals[5])
+                    master = vals[6].strip()
+                    work_time = vals[7].strip()
+                    cost = vals[8].strip()
+                    comment = vals[9].strip()
+
+                    if not (client or device or serial or work):
+                        continue
+
+                    # Legacy 6-column sheets without S/n & Counter
+                    if not date_str and vals[3].strip() and _re.match(r"^\d{2,4}[-./]\d{1,2}[-./]\d{2,4}", vals[3].strip()):
+                        date_str = normalize_date_str(vals[3])
+                        work = vals[2].strip()
+                        cost = vals[4].strip()
+                        master = vals[5].strip()
+                        serial = ""
+                        counter = ""
+
                     recs.append(
                         {
                             "row_num": row_idx,
@@ -798,11 +856,11 @@ class SettingsDialog(QDialog):
                         }
                     )
                 if recs:
-                    is_arch = (str(sname).strip() != active_year)
+                    is_arch = (title != active_year)
                     self.cache_db.replace_printer_sheet_records(
                         "LOCAL_PRINTERS_TEST",
                         "Принтеры (тест)",
-                        str(sname).strip(),
+                        title,
                         is_archive=is_arch,
                         records=recs,
                     )
@@ -823,7 +881,7 @@ class SettingsDialog(QDialog):
                 "is_local_test": True,
             }
             self._refresh_printers_label()
-            self._refresh_archive_stats()
+            self._update_arch_stats_label()
             QMessageBox.information(
                 self,
                 "Локальный тест «Принтеры»",

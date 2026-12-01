@@ -1118,7 +1118,7 @@ class SheetsClient:
                     _rep_cell("doctor"),
                     _rep_cell("mag_roller"),
                     _rep_cell("chip"),
-                    _rep_cell("full"),
+                    "",  # Восстановление убрано — все детали считаются по отдельности
                     str(it.get("note") or ""),
                     "Да" if it.get("is_ours") else "",
                     cogs_str,
@@ -1156,7 +1156,7 @@ class SheetsClient:
             return int(s) if s else 0
 
         parsed_items: List[Dict[str, Any]] = []
-        repair_keys_order = ("drum", "blade", "pcr", "doctor", "mag_roller", "chip", "full")
+        repair_keys_order = ("drum", "blade", "pcr", "doctor", "mag_roller", "chip")
 
         for idx, row in enumerate(values, start=1):
             padded = list(row) + [""] * max(0, 19 - len(row))

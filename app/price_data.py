@@ -1,4 +1,4 @@
-PRICE_DATA_VERSION = "2026-02-13-v2"
+PRICE_DATA_VERSION = "2026-02-13-v3"
 
 import json
 import re
@@ -45,7 +45,6 @@ REPAIR_FIELDS: List[Tuple[str, str, str]] = [
     ("doctor", "Дозирующее", "Замена дозирующего лезвия"),
     ("mag_roller", "Магн. вал", "Замена магнитного вала"),
     ("chip", "Чип", "Замена чипа"),
-    ("full", "Восстановление", "Восстановление (барабан + ролик заряда + ракель, без заправки)"),
 ]
 
 REPAIR_LABEL_BY_KEY: Dict[str, str] = {k: short for k, short, _ in REPAIR_FIELDS}
@@ -74,7 +73,7 @@ CONSTRUCT_TYPES_SERVICE: List[str] = [
 ]
 
 CONSTRUCT_REPAIR_PRESETS: Dict[str, List[str]] = {
-    "Всё-в-одном": ["drum", "full", "chip"],
+    "Всё-в-одном": ["drum", "blade", "pcr", "chip"],
     "Тонер-картридж": ["drum", "chip"],
     "Туба": ["chip"],
 }
@@ -201,7 +200,6 @@ def estimate_record_sale_price(record: Dict[str, Any], price_items: List[Dict[st
 
     if not is_inkjet:
         keyword_map = [
-            ("full", ("полный", "восстановлен")),
             ("drum", ("барабан", "фотобарабан")),
             ("blade", ("ракел",)),
             ("pcr", ("ролик заряда", "pcr")),
@@ -209,17 +207,11 @@ def estimate_record_sale_price(record: Dict[str, Any], price_items: List[Dict[st
             ("mag_roller", ("магн",)),
             ("chip", ("чип",)),
         ]
-        full_entry = repairs.get("full") or {}
-        if any(k in work_low for k in ("полный", "восстановлен")) and full_entry.get("enabled") and full_entry.get("price", 0) > 0:
-            total += int(full_entry["price"])
-        else:
-            for rkey, kws in keyword_map:
-                if rkey == "full":
-                    continue
-                if any(k in work_low for k in kws):
-                    entry = repairs.get(rkey) or {}
-                    if entry.get("enabled") and int(entry.get("price") or 0) > 0:
-                        total += int(entry["price"])
+        for rkey, kws in keyword_map:
+            if any(k in work_low for k in kws):
+                entry = repairs.get(rkey) or {}
+                if entry.get("enabled") and int(entry.get("price") or 0) > 0:
+                    total += int(entry["price"])
 
     return total
 
@@ -267,11 +259,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -317,11 +304,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -369,11 +351,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -419,11 +396,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -471,11 +443,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -521,11 +488,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -573,11 +535,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -623,11 +580,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -675,11 +627,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -725,11 +672,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -777,11 +719,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -827,11 +764,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -879,11 +811,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -930,11 +857,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -978,11 +900,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -1032,11 +949,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1080,11 +992,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -1134,11 +1041,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1182,11 +1084,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -1236,11 +1133,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1284,11 +1176,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -1338,11 +1225,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 400,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1386,11 +1268,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -1440,11 +1317,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1488,11 +1360,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -1542,11 +1409,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1592,11 +1454,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -1644,11 +1501,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1694,11 +1546,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -1746,11 +1593,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1796,11 +1638,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -1848,11 +1685,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1899,11 +1731,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -1947,11 +1774,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -2001,11 +1823,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2051,11 +1868,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
         "cogs": 0
       }
     },
@@ -2103,11 +1915,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2153,11 +1960,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
         "cogs": 0
       }
     },
@@ -2205,11 +2007,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2255,11 +2052,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
         "cogs": 0
       }
     },
@@ -2307,11 +2099,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2358,11 +2145,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2406,11 +2188,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -2460,11 +2237,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2510,11 +2282,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 500,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -2562,11 +2329,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 500,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2612,11 +2374,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -2664,11 +2421,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2714,11 +2466,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 150,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1130,
         "cogs": 0
       }
     },
@@ -2766,11 +2513,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2816,11 +2558,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
         "cogs": 0
       }
     },
@@ -2868,11 +2605,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -2918,11 +2650,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
         "cogs": 0
       }
     },
@@ -2970,11 +2697,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3020,11 +2742,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
         "cogs": 0
       }
     },
@@ -3072,11 +2789,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1430,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3122,11 +2834,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -3174,11 +2881,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -3224,11 +2926,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -3276,11 +2973,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -3326,11 +3018,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -3378,11 +3065,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3428,11 +3110,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -3480,11 +3157,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3530,11 +3202,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -3582,11 +3249,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3632,11 +3294,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
         "cogs": 0
       }
     },
@@ -3684,11 +3341,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3735,11 +3387,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 930,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3783,11 +3430,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -3837,11 +3479,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3885,11 +3522,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -3939,11 +3571,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -3987,11 +3614,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4041,11 +3663,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4091,11 +3708,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": false,
         "price": 0,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1230,
         "cogs": 0
       }
     },
@@ -4143,11 +3755,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": true,
-        "price": 1230,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4191,11 +3798,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4245,11 +3847,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4293,11 +3890,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4347,11 +3939,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4395,11 +3982,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4449,11 +4031,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4497,11 +4074,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4551,11 +4123,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4599,11 +4166,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4653,11 +4215,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4701,11 +4258,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4755,11 +4307,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -4803,11 +4350,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4857,11 +4399,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -4905,11 +4442,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -4959,11 +4491,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5007,11 +4534,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5061,11 +4583,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5109,11 +4626,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5163,11 +4675,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5211,11 +4718,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5265,11 +4767,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5313,11 +4810,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5367,11 +4859,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5415,11 +4902,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5469,11 +4951,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5517,11 +4994,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5571,11 +5043,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5619,11 +5086,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5673,11 +5135,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5721,11 +5178,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5775,11 +5227,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5823,11 +5270,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5877,11 +5319,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 300,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -5925,11 +5362,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -5979,11 +5411,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6027,11 +5454,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6081,11 +5503,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6129,11 +5546,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6183,11 +5595,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6231,11 +5638,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6285,11 +5687,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6333,11 +5730,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6387,11 +5779,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -6435,11 +5822,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6489,11 +5871,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6537,11 +5914,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6591,11 +5963,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6639,11 +6006,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -6693,11 +6055,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6743,11 +6100,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -6795,11 +6147,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6845,11 +6192,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -6897,11 +6239,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -6947,11 +6284,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -6999,11 +6331,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7049,11 +6376,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -7101,11 +6423,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7151,11 +6468,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 250,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -7203,11 +6515,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 250,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7253,11 +6560,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -7305,11 +6607,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -7355,11 +6652,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -7407,11 +6699,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7457,11 +6744,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -7509,11 +6791,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7559,11 +6836,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -7611,11 +6883,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7662,11 +6929,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7710,11 +6972,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -7764,11 +7021,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7812,11 +7064,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -7866,11 +7113,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7917,11 +7159,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 300,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -7965,11 +7202,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -8019,11 +7251,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8069,11 +7296,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8121,11 +7343,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8171,11 +7388,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 250,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8223,11 +7435,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 250,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8273,11 +7480,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 250,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8325,11 +7527,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 250,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8375,11 +7572,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 250,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8427,11 +7619,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 250,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8477,11 +7664,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 250,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8529,11 +7711,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8579,11 +7756,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8631,11 +7803,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 400,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8681,11 +7848,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 400,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -8733,11 +7895,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 350,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8784,11 +7941,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 1900,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8832,11 +7984,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -8886,11 +8033,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -8934,11 +8076,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -8988,11 +8125,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9036,11 +8168,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -9090,11 +8217,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9138,11 +8260,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -9192,11 +8309,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9240,11 +8352,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -9294,11 +8401,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9344,11 +8446,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 100,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -9396,11 +8493,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9446,11 +8538,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 300,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -9498,11 +8585,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 300,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9549,11 +8631,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 150,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9597,11 +8674,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -9651,11 +8723,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 300,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9701,11 +8768,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 100,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -9753,11 +8815,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9804,11 +8861,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9852,11 +8904,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -9906,11 +8953,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -9954,11 +8996,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10008,11 +9045,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10056,11 +9088,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10110,11 +9137,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10158,11 +9180,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10212,11 +9229,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10260,11 +9272,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10314,11 +9321,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10362,11 +9364,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10416,11 +9413,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10464,11 +9456,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10518,11 +9505,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10566,11 +9548,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10620,11 +9597,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10668,11 +9640,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10722,11 +9689,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10770,11 +9732,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10824,11 +9781,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -10872,11 +9824,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -10926,11 +9873,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -10974,11 +9916,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11028,11 +9965,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": true,
@@ -11076,11 +10008,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11130,11 +10057,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11178,11 +10100,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11232,11 +10149,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11283,11 +10195,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11331,11 +10238,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11385,11 +10287,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11433,11 +10330,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11487,11 +10379,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11535,11 +10422,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11589,11 +10471,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11637,11 +10514,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11691,11 +10563,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11739,11 +10606,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11793,11 +10655,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11841,11 +10698,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11895,11 +10747,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -11943,11 +10790,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -11997,11 +10839,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12045,11 +10882,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -12099,11 +10931,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12147,11 +10974,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -12201,11 +11023,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 1000,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12249,11 +11066,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -12303,11 +11115,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12351,11 +11158,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -12405,11 +11207,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12455,11 +11252,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 100,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -12507,11 +11299,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12557,11 +11344,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 100,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -12609,11 +11391,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12659,11 +11436,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 100,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -12711,11 +11483,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12762,11 +11529,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 100,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12810,11 +11572,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -12864,11 +11621,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -12912,11 +11664,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -12966,11 +11713,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 150,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13016,11 +11758,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 150,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -13068,11 +11805,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 150,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13119,11 +11851,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 150,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13167,11 +11894,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -13221,11 +11943,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13271,11 +11988,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 100,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -13323,11 +12035,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13371,11 +12078,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -13425,11 +12127,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13475,11 +12172,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -13527,11 +12219,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13577,11 +12264,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 200,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -13629,11 +12311,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 200,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13677,11 +12354,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -13731,11 +12403,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13781,11 +12448,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 250,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -13833,11 +12495,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 400,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13883,11 +12540,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
       "chip": {
         "enabled": true,
         "price": 550,
-        "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
         "cogs": 0
       }
     },
@@ -13935,11 +12587,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 550,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -13983,11 +12630,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -14037,11 +12679,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": true,
         "price": 300,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -14085,11 +12722,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -14139,11 +12771,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -14187,11 +12814,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -14241,11 +12863,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -14289,11 +12906,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
@@ -14343,11 +12955,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -14394,11 +13001,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "enabled": false,
         "price": 0,
         "cogs": 0
-      },
-      "full": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
       }
     },
     "is_ours": false,
@@ -14442,11 +13044,6 @@ DEFAULT_PRICE_ITEMS: List[Dict[str, Any]] = json.loads(r"""
         "cogs": 0
       },
       "chip": {
-        "enabled": false,
-        "price": 0,
-        "cogs": 0
-      },
-      "full": {
         "enabled": false,
         "price": 0,
         "cogs": 0
