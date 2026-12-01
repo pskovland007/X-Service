@@ -80,6 +80,11 @@ class CacheDB:
                     PRIMARY KEY (file_id, sheet_name)
                 );
 
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS catalog_orgs (
                     org TEXT PRIMARY KEY,
                     org_lower TEXT NOT NULL,
@@ -997,6 +1002,23 @@ class CacheDB:
                 "models": int(models),
                 "last_sync": last_sync,
             }
+
+    # ---- General Key-Value App Metadata ----
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT meta_value FROM app_meta WHERE meta_key = ?",
+                (str(key),),
+            ).fetchone()
+            return str(row[0]) if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO app_meta (meta_key, meta_value) VALUES (?, ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+                (str(key), str(value)),
+            )
 
     # ---- Price Catalog Management (Прайс) ----
     def count_price_items(self) -> int:
