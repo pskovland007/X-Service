@@ -50,6 +50,7 @@ from app.sheets_api import SheetsClient
 from app.table_prefs import DENSITY_ROW_HEIGHT
 from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
+from app.ui_scale import apply_ui_scale, clamp_ui_scale_pct
 from app.updater import UpdateCheckerThread, apply_update_and_restart, apply_update_silently_on_exit
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
