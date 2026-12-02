@@ -1772,6 +1772,30 @@ class CacheDB:
         with self._connect() as conn:
             conn.execute("DELETE FROM chat_messages WHERE peer_uid = ?", (str(peer_uid or "").strip(),))
 
+    def get_chat_received_files(self, peer_uid: str) -> List[Dict[str, Any]]:
+        """Returns incoming downloaded chat files for a peer (never touches outgoing original files)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, file_name, file_path, file_size
+                FROM chat_messages
+                WHERE peer_uid = ? AND direction = 'in' AND file_path != ''
+                ORDER BY id ASC
+                """,
+                (str(peer_uid or "").strip(),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def clear_chat_file_paths(self, msg_ids: List[int]) -> int:
+        """Clears only file_path links after deleting local files while keeping full chat message history."""
+        clean_ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
+        if not clean_ids:
+            return 0
+        with self._connect() as conn:
+            for mid in clean_ids:
+                conn.execute("UPDATE chat_messages SET file_path = '' WHERE id = ?", (mid,))
+        return len(clean_ids)
+
 
     # ==================== TYPOGRAPHY SERVICES CATALOG ====================
     def count_typo_services(self) -> int:

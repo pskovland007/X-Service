@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QFontMetrics,
     QIcon,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
@@ -233,6 +234,160 @@ def make_palette_icon(size: int = 18) -> QIcon:
 
     p.end()
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_bell_icon(enabled: bool = True, size: int = 18) -> QIcon:
+    """Crisp vector notification bell (on / red-slashed off) — never turns into missing-glyph box on Win7."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    col = QColor("#145A32") if enabled else QColor("#7F8C8D")
+    p.setBrush(col)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    # Top knob
+    p.drawEllipse(QPointF(S * 0.50, S * 0.16), S * 0.065, S * 0.065)
+
+    # Bell body path
+    path = QPainterPath()
+    path.moveTo(S * 0.50, S * 0.19)
+    path.cubicTo(S * 0.28, S * 0.19, S * 0.25, S * 0.36, S * 0.25, S * 0.52)
+    path.lineTo(S * 0.17, S * 0.70)
+    path.lineTo(S * 0.83, S * 0.70)
+    path.lineTo(S * 0.75, S * 0.52)
+    path.cubicTo(S * 0.75, S * 0.36, S * 0.72, S * 0.19, S * 0.50, S * 0.19)
+    path.closeSubpath()
+    p.drawPath(path)
+
+    # Clapper at bottom
+    p.drawEllipse(QPointF(S * 0.50, S * 0.78), S * 0.095, S * 0.08)
+
+    if not enabled:
+        # White halo under red slash for crisp contrast
+        pen_bg = QPen(QColor("#FFFFFF"), 5.0)
+        pen_bg.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen_bg)
+        p.drawLine(QPointF(S * 0.16, S * 0.16), QPointF(S * 0.84, S * 0.84))
+
+        pen_red = QPen(QColor("#C0392B"), 2.8)
+        pen_red.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen_red)
+        p.drawLine(QPointF(S * 0.16, S * 0.16), QPointF(S * 0.84, S * 0.84))
+
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_clean_files_icon(size: int = 18) -> QIcon:
+    """Crisp vector folder/file with small red 'x' badge — clears transferred chat files only."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    # Document sheet
+    p.setBrush(QColor("#FFFFFF"))
+    p.setPen(QPen(QColor("#566573"), 2.0))
+    p.drawRoundedRect(QRectF(S * 0.16, S * 0.12, S * 0.52, S * 0.70), 3.0, 3.0)
+
+    # Horizontal text lines on document
+    p.setPen(QPen(QColor("#95A5A6"), 1.8))
+    p.drawLine(QPointF(S * 0.25, S * 0.30), QPointF(S * 0.58, S * 0.30))
+    p.drawLine(QPointF(S * 0.25, S * 0.44), QPointF(S * 0.58, S * 0.44))
+    p.drawLine(QPointF(S * 0.25, S * 0.58), QPointF(S * 0.48, S * 0.58))
+
+    # Red circle with crisp white 'x' in bottom-right
+    cx, cy, r = S * 0.69, S * 0.69, S * 0.22
+    p.setBrush(QColor("#E74C3C"))
+    p.setPen(QPen(QColor("#FFFFFF"), 2.0))
+    p.drawEllipse(QPointF(cx, cy), r, r)
+
+    pen_x = QPen(QColor("#FFFFFF"), 2.4)
+    pen_x.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen_x)
+    d = r * 0.44
+    p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+    p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_unread_alert_icon(size: int = 16, pulse_alt: bool = False) -> QIcon:
+    """Vivid circular '!' alert icon for the status bar unread indicator."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    fill_col = QColor("#F39C12") if pulse_alt else QColor("#E74C3C")
+    p.setBrush(fill_col)
+    p.setPen(QPen(QColor("#FFFFFF"), 1.6))
+    p.drawEllipse(QRectF(2.0, 2.0, S - 4.0, S - 4.0))
+
+    p.setPen(QColor("#FFFFFF"))
+    f = QFont("Segoe UI", max(8, int(S * 0.52)))
+    f.setBold(True)
+    p.setFont(f)
+    p.drawText(QRectF(0, -1, S, S), int(Qt.AlignmentFlag.AlignCenter), "!")
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_badged_app_icon(base_icon: QIcon) -> QIcon:
+    """Overlays a crisp bright-red circular '!' badge onto every resolution of the app icon for Windows taskbar."""
+    out = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        if base_icon is not None and not base_icon.isNull():
+            pix = base_icon.pixmap(sz, sz)
+            if pix.isNull():
+                pix = QPixmap(sz, sz)
+                pix.fill(Qt.GlobalColor.transparent)
+            elif pix.width() != sz or pix.height() != sz:
+                pix = pix.scaled(
+                    sz, sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
+        else:
+            pix = QPixmap(sz, sz)
+            pix.fill(QColor("#145A32"))
+
+        canvas = QPixmap(sz, sz)
+        canvas.fill(Qt.GlobalColor.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.drawPixmap((sz - pix.width()) // 2, (sz - pix.height()) // 2, pix)
+
+        # Bright red circle with white border in bottom-right corner
+        diam = max(9.0, sz * 0.54)
+        bx = sz - diam - max(0.5, sz * 0.02)
+        by = sz - diam - max(0.5, sz * 0.02)
+        border_w = max(1.2, sz * 0.065)
+
+        p.setBrush(QColor("#E74C3C"))
+        p.setPen(QPen(QColor("#FFFFFF"), border_w))
+        p.drawEllipse(QRectF(bx, by, diam, diam))
+
+        # Crisp vector exclamation mark (cleaner than font at 16px!)
+        cx = bx + diam / 2.0
+        bar_w = max(1.5, diam * 0.17)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(
+            QRectF(cx - bar_w / 2.0, by + diam * 0.20, bar_w, diam * 0.38),
+            bar_w / 2.0,
+            bar_w / 2.0,
+        )
+        dot_r = max(1.0, bar_w * 0.62)
+        p.drawEllipse(QPointF(cx, by + diam * 0.74), dot_r, dot_r)
+
+        p.end()
+        out.addPixmap(canvas)
+    return out
 
 
 def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:

@@ -2,11 +2,12 @@ import os
 import time
 from datetime import datetime
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QDialog,
     QCheckBox,
@@ -69,6 +70,10 @@ from app.widgets import (
     TableGearOverlay,
     UnifiedSelectBox,
     make_alert_icon,
+    make_badged_app_icon,
+    make_bell_icon,
+    make_clean_files_icon,
+    make_unread_alert_icon,
     make_color_dot_icon,
     make_plus_icon,
     setup_persistent_header,
@@ -480,15 +485,19 @@ class MainWindow(QMainWindow):
         self._restart_triggered: bool = False
         self._search_prefs: Dict[str, Any] = config.get_table_prefs("search", is_search=True)
 
+        self._base_app_icon: QIcon = self._load_base_app_icon()
+        self._alert_app_icon: QIcon = make_badged_app_icon(self._base_app_icon)
+        self._has_unread_alert: bool = False
+        self._unread_avatar_buttons: List[QToolButton] = []
+        self._unread_pulse_phase: int = 0
+        self._unread_pulse_timer = QTimer(self)
+        self._unread_pulse_timer.setInterval(520)
+        self._unread_pulse_timer.timeout.connect(self._on_unread_pulse_tick)
+
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self._restore_window_geometry()
-        ico_path = get_icon_ico()
-        if ico_path.exists():
-            self.setWindowIcon(QIcon(str(ico_path)))
-        else:
-            icon_path = get_icon_png()
-            if icon_path.exists():
-                self.setWindowIcon(QIcon(str(icon_path)))
+        if not self._base_app_icon.isNull():
+            self.setWindowIcon(self._base_app_icon)
 
         self._search_debounce = QTimer(self)
         self._search_debounce.setSingleShot(True)
@@ -560,6 +569,31 @@ class MainWindow(QMainWindow):
 
         if (self.config.get_tables() or self.config.get_printers_table()) and self.config.resolve_credentials_path().exists():
             QTimer.singleShot(500, self._startup_lazy_sync)
+
+    @staticmethod
+    def _load_base_app_icon() -> QIcon:
+        ic = QIcon()
+        png = get_icon_png()
+        if png.exists():
+            pix = QPixmap(str(png))
+            if not pix.isNull():
+                for sz in (16, 24, 32, 48, 64, 128, 256):
+                    ic.addPixmap(
+                        pix.scaled(
+                            sz,
+                            sz,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                if not ic.isNull():
+                    return ic
+        ico = get_icon_ico()
+        if ico.exists():
+            ic_ico = QIcon(str(ico))
+            if not ic_ico.isNull():
+                return ic_ico
+        return QIcon()
 
     def _restore_window_geometry(self) -> None:
         geom = self.config.get("window_geometry") or {}
@@ -762,6 +796,17 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setFixedWidth(130)
         self.progress_bar.setVisible(False)
+        self.btn_unread_status = QPushButton("")
+        self.btn_unread_status.setObjectName("UnreadStatusBtn")
+        self.btn_unread_status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_unread_status.setFixedHeight(22)
+        self.btn_unread_status.setIcon(make_unread_alert_icon(15, pulse_alt=False))
+        self.btn_unread_status.setIconSize(QSize(15, 15))
+        self.btn_unread_status.setVisible(False)
+        self.btn_unread_status.setToolTip("Есть непрочитанные сообщения в чате — нажмите, чтобы открыть")
+        self.btn_unread_status.clicked.connect(self._open_first_unread_chat)
+        self.statusBar().addPermanentWidget(self.btn_unread_status)
+
         self.status_stats_label = QLabel("")
         self.statusBar().addPermanentWidget(self.status_stats_label)
         self.statusBar().addPermanentWidget(self.progress_bar)
@@ -1651,6 +1696,7 @@ class MainWindow(QMainWindow):
             win.send_payload_requested.connect(self._on_chat_send_requested)
             win.marked_read.connect(lambda _u: self._refresh_online_avatars())
             win.sound_toggled.connect(self._sync_chat_sound_buttons)
+            self._enhance_chat_dialog_buttons(win, uid, str(p_copy.get("name") or "Сотрудник"))
             self._chat_windows[uid] = win
         else:
             win.update_peer_info(peer, online=online)
@@ -1750,10 +1796,244 @@ class MainWindow(QMainWindow):
             self._play_chat_sound()
             preview = saved_msg["text"][:45] if saved_msg["text"] else f"файл: {saved_msg['file_name']}"
             self.statusBar().showMessage(f"Новое сообщение от {peer_name}: {preview}", 7000)
+            try:
+                QApplication.alert(self, 0)
+            except Exception:
+                pass
 
         self._refresh_online_avatars()
 
+    def _enhance_chat_dialog_buttons(self, win: QDialog, peer_uid: str, peer_name: str) -> None:
+        """
+        Replaces Win7-incompatible emoji glyphs (🔕 / 🗑) in ChatDialog header with crisp vector icons
+        and converts the clear button to clean ONLY transferred local files while keeping full chat history.
+        """
+        sound_btn: Optional[QAbstractButton] = None
+        clear_btn: Optional[QAbstractButton] = None
+
+        for attr in ("btn_sound", "sound_btn", "btn_mute", "mute_btn", "btn_notify"):
+            cand = getattr(win, attr, None)
+            if isinstance(cand, QAbstractButton):
+                sound_btn = cand
+                break
+
+        for attr in ("btn_clear", "clear_btn", "btn_clear_history", "btn_trash", "trash_btn"):
+            cand = getattr(win, attr, None)
+            if isinstance(cand, QAbstractButton):
+                clear_btn = cand
+                break
+
+        all_btns = list(win.findChildren(QAbstractButton))
+        if sound_btn is None:
+            for b in all_btns:
+                txt = str(b.text() or "")
+                tip = str(b.toolTip() or "").lower()
+                if any(ch in txt for ch in ("🔔", "🔕", "🔊", "🔇")) or any(
+                    kw in tip for kw in ("звук", "оповещ", "уведомл", "sound", "mute")
+                ):
+                    sound_btn = b
+                    break
+
+        if clear_btn is None:
+            for b in all_btns:
+                if b is sound_btn:
+                    continue
+                txt = str(b.text() or "")
+                tip = str(b.toolTip() or "").lower()
+                if any(skip in tip or skip in txt.lower() for skip in ("отправ", "файл", "прикреп", "встав")):
+                    continue
+                if any(ch in txt for ch in ("🗑", "🧹")) or any(
+                    kw in tip for kw in ("очист", "истор", "удал", "clear", "trash")
+                ):
+                    clear_btn = b
+                    break
+
+        # Sibling fallback: if sound_btn sits next to a twin small square button in the same parent
+        if clear_btn is None and sound_btn is not None and sound_btn.parentWidget() is not None:
+            for b in sound_btn.parentWidget().findChildren(QAbstractButton):
+                if b is sound_btn:
+                    continue
+                if b.maximumWidth() <= 44 and b.maximumHeight() <= 44:
+                    txt_l = str(b.text() or "").lower()
+                    if not any(skip in txt_l for skip in ("отправ", "файл", "+")):
+                        clear_btn = b
+                        break
+
+        if sound_btn is not None:
+            def _apply_bell_visual() -> None:
+                en = bool(self.config.get("chat_sound_enabled", True))
+                sound_btn.setText("")
+                sound_btn.setIcon(make_bell_icon(enabled=en, size=18))
+                sound_btn.setIconSize(QSize(18, 18))
+                sound_btn.setToolTip(
+                    "Звук уведомлений: ВКЛ (нажмите, чтобы выключить)"
+                    if en
+                    else "Звук уведомлений: ВЫКЛ (нажмите, чтобы включить)"
+                )
+
+            orig_sync = getattr(win, "sync_sound_state", None)
+            if callable(orig_sync):
+                def _wrapped_sync(_orig=orig_sync, _apply=_apply_bell_visual) -> None:
+                    _orig()
+                    _apply()
+
+                setattr(win, "sync_sound_state", _wrapped_sync)
+
+            sound_btn.clicked.connect(lambda *_: QTimer.singleShot(0, _apply_bell_visual))
+            _apply_bell_visual()
+
+        if clear_btn is not None:
+            try:
+                clear_btn.clicked.disconnect()
+            except Exception:
+                pass
+            clear_btn.setText("")
+            clear_btn.setIcon(make_clean_files_icon(size=18))
+            clear_btn.setIconSize(QSize(18, 18))
+            clear_btn.setToolTip("Очистить пересланные файлы этого чата (история переписки сохранится)")
+            clear_btn.clicked.connect(
+                lambda _c=False, u=peer_uid, n=peer_name, w=win: self._clear_peer_transferred_files(u, n, w)
+            )
+
+    def _clear_peer_transferred_files(self, peer_uid: str, peer_name: str, parent_dlg: QWidget) -> None:
+        rows = self.cache_db.get_chat_received_files(peer_uid)
+        existing: List[Tuple[int, str, int]] = []
+        total_bytes = 0
+        for r in rows:
+            fp = str(r.get("file_path") or "").strip()
+            if fp and os.path.isfile(fp):
+                try:
+                    sz = os.path.getsize(fp)
+                except Exception:
+                    sz = int(r.get("file_size") or 0)
+                existing.append((int(r["id"]), fp, sz))
+                total_bytes += sz
+
+        if not existing:
+            QMessageBox.information(
+                parent_dlg,
+                "Очистка пересланных файлов",
+                f"В чате с «{peer_name}» нет сохранённых принятых файлов на диске.\n"
+                f"История переписки полностью сохранена.",
+            )
+            return
+
+        if total_bytes >= 1024 * 1024:
+            size_txt = f"{total_bytes / (1024.0 * 1024.0):.1f} МБ"
+        else:
+            size_txt = f"{max(1, total_bytes // 1024)} КБ"
+
+        ans = QMessageBox.question(
+            parent_dlg,
+            "Очистить пересланные файлы",
+            f"Удалить с диска принятые файлы из чата с «{peer_name}» ({len(existing)} шт., {size_txt})?\n\n"
+            f"Вся история переписки в чате полностью сохранится.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        deleted_ids: List[int] = []
+        for mid, fp, _sz in existing:
+            try:
+                os.remove(fp)
+                deleted_ids.append(mid)
+            except Exception:
+                pass
+
+        if deleted_ids:
+            self.cache_db.clear_chat_file_paths(deleted_ids)
+        self.statusBar().showMessage(
+            f"Удалено принятых файлов чата с «{peer_name}»: {len(deleted_ids)} ({size_txt}). История сохранена.",
+            6500,
+        )
+
+    def _style_unread_avatar_btn(self, btn: QToolButton, phase: int) -> None:
+        if phase % 2 == 0:
+            btn.setStyleSheet(
+                "QToolButton { background-color: #FADBD8; border: 2px solid #E74C3C; "
+                "border-radius: 17px; padding: 1px; }"
+                "QToolButton:hover { background-color: #F5B7B1; }"
+            )
+        else:
+            btn.setStyleSheet(
+                "QToolButton { background-color: #FCF3CF; border: 2px solid #F39C12; "
+                "border-radius: 17px; padding: 1px; }"
+                "QToolButton:hover { background-color: #F9E79F; }"
+            )
+
+    def _style_unread_status_btn(self, phase: int) -> None:
+        self.btn_unread_status.setIcon(make_unread_alert_icon(15, pulse_alt=(phase % 2 == 1)))
+        if phase % 2 == 0:
+            self.btn_unread_status.setStyleSheet(
+                "QPushButton#UnreadStatusBtn { background-color: #FDEDEC; color: #922B21; "
+                "border: 1.5px solid #E74C3C; border-radius: 10px; padding: 1px 9px; font-weight: 700; }"
+                "QPushButton#UnreadStatusBtn:hover { background-color: #FADBD8; }"
+            )
+        else:
+            self.btn_unread_status.setStyleSheet(
+                "QPushButton#UnreadStatusBtn { background-color: #FEF5E7; color: #9A5B06; "
+                "border: 1.5px solid #F39C12; border-radius: 10px; padding: 1px 9px; font-weight: 700; }"
+                "QPushButton#UnreadStatusBtn:hover { background-color: #FDEBD0; }"
+            )
+
+    def _on_unread_pulse_tick(self) -> None:
+        if not self._has_unread_alert:
+            self._unread_pulse_timer.stop()
+            return
+        self._unread_pulse_phase = (self._unread_pulse_phase + 1) % 2
+        for btn in list(self._unread_avatar_buttons):
+            try:
+                self._style_unread_avatar_btn(btn, self._unread_pulse_phase)
+            except RuntimeError:
+                pass
+        if self.btn_unread_status.isVisible():
+            self._style_unread_status_btn(self._unread_pulse_phase)
+
+    def _update_unread_indicators(self, unread_map: Dict[str, int]) -> None:
+        total_unread = sum(int(v or 0) for v in (unread_map or {}).values())
+        has_alert = total_unread > 0
+        self._has_unread_alert = has_alert
+
+        if has_alert:
+            lbl = f"Сообщение ({total_unread})" if total_unread == 1 else f"Сообщения ({total_unread})"
+            self.btn_unread_status.setText(lbl)
+            self._style_unread_status_btn(self._unread_pulse_phase)
+            self.btn_unread_status.setVisible(True)
+            self.setWindowTitle(f"(! {total_unread}) {APP_NAME} v{APP_VERSION}")
+            if not self._alert_app_icon.isNull():
+                self.setWindowIcon(self._alert_app_icon)
+                app_inst = QApplication.instance()
+                if app_inst is not None:
+                    app_inst.setWindowIcon(self._alert_app_icon)
+            if not self._unread_pulse_timer.isActive():
+                self._unread_pulse_timer.start()
+        else:
+            self._unread_pulse_timer.stop()
+            self._unread_pulse_phase = 0
+            self.btn_unread_status.setVisible(False)
+            self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+            if not self._base_app_icon.isNull():
+                self.setWindowIcon(self._base_app_icon)
+                app_inst = QApplication.instance()
+                if app_inst is not None:
+                    app_inst.setWindowIcon(self._base_app_icon)
+
+    def _open_first_unread_chat(self) -> None:
+        unread_peers = self.cache_db.get_unread_peers_info()
+        if not unread_peers:
+            self._refresh_online_avatars()
+            return
+        target = unread_peers[0]
+        uid = str(target.get("uid") or "")
+        for p in self._online_peers:
+            if str(p.get("uid") or "") == uid:
+                self._open_chat_with_peer(dict(p), online=True)
+                return
+        self._open_chat_with_peer(dict(target), online=False)
+
     def _refresh_online_avatars(self) -> None:
+        self._unread_avatar_buttons = []
         while self.online_avatars_lay.count():
             it = self.online_avatars_lay.takeAt(0)
             if it.widget():
@@ -1805,15 +2085,19 @@ class MainWindow(QMainWindow):
                 )
             )
             p_btn.setIconSize(QSize(28, 28))
-            p_btn.setFixedSize(32, 32)
+            p_btn.setFixedSize(34 if u_cnt > 0 else 32, 34 if u_cnt > 0 else 32)
             p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             ip_note = f" ({p_ip})" if p_ip else ""
-            unread_note = f"\nНепрочитанных сообщений: {u_cnt}" if u_cnt > 0 else ""
+            unread_note = f"\n! Непрочитанных сообщений: {u_cnt}" if u_cnt > 0 else ""
             p_btn.setToolTip(f"{p_name} — в сети{ip_note}{unread_note}\nНажмите, чтобы открыть чат / отправить файл")
-            p_btn.setStyleSheet(
-                "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
-                "QToolButton:hover { background: #EBF5FB; }"
-            )
+            if u_cnt > 0:
+                self._style_unread_avatar_btn(p_btn, self._unread_pulse_phase)
+                self._unread_avatar_buttons.append(p_btn)
+            else:
+                p_btn.setStyleSheet(
+                    "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
+                    "QToolButton:hover { background: #EBF5FB; }"
+                )
             p_btn.clicked.connect(lambda _=False, pr=dict(peer): self._open_chat_with_peer(pr, online=True))
             self.online_avatars_lay.addWidget(p_btn)
 
@@ -1834,17 +2118,17 @@ class MainWindow(QMainWindow):
                 )
             )
             p_btn.setIconSize(QSize(28, 28))
-            p_btn.setFixedSize(32, 32)
+            p_btn.setFixedSize(34, 34)
             p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             p_btn.setToolTip(
-                f"{u_peer['name']} — не в сети\nНепрочитанных сообщений: {u_peer['unread']}\nНажмите, чтобы прочитать"
+                f"{u_peer['name']} — не в сети\n! Непрочитанных сообщений: {u_peer['unread']}\nНажмите, чтобы прочитать"
             )
-            p_btn.setStyleSheet(
-                "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
-                "QToolButton:hover { background: #F4F6F7; }"
-            )
+            self._style_unread_avatar_btn(p_btn, self._unread_pulse_phase)
+            self._unread_avatar_buttons.append(p_btn)
             p_btn.clicked.connect(lambda _=False, pr=dict(u_peer): self._open_chat_with_peer(pr, online=False))
             self.online_avatars_lay.addWidget(p_btn)
+
+        self._update_unread_indicators(unread_map)
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
