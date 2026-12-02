@@ -26,13 +26,13 @@ ACTIVE_HEADERS = [
 
 PRINTER_ACTIVE_HEADERS = [
     "Клиент",
+    "Квитанция",
     "Принтер-Копир",
     "S/n",
     "Счётчик",
     "Вып.работа",
     "Дата",
     "Мастер",
-    "Время",
     "Стоимость",
 ]
 
@@ -821,7 +821,7 @@ class SheetsClient:
         ws = self._ensure_settings_sheet(sh)
         smap = self._read_settings_map(ws)
 
-        for key in ("toners", "repair_parts", "inkjet_parts", "printer_works", "masters"):
+        for key in ("toners", "repair_parts", "inkjet_parts", "printer_works", "part_brands", "masters"):
             local_list: List[str] = list(self.config.get(key) or [])
             remote_list: List[str] = []
             if key in smap:
@@ -1670,6 +1670,23 @@ class SheetsClient:
             )
         return ws
 
+    @staticmethod
+    def _sheet_has_receipt_col(first_row: List[str]) -> bool:
+        if len(first_row) >= 2 and "квитанц" in str(first_row[1] or "").strip().lower():
+            return True
+        return False
+
+    def _find_last_printer_date(self, ws: gspread.Worksheet, date_col_idx: int) -> str:
+        col_letter = chr(ord("A") + date_col_idx)
+        vals = _retry_on_quota(lambda: ws.get(f"{col_letter}2:{col_letter}", value_render_option="FORMATTED_VALUE")) or []
+        last_d = ""
+        for r in vals:
+            if r and str(r[0] or "").strip():
+                d = normalize_date_str(r[0])
+                if d:
+                    last_d = d
+        return last_d
+
     def sync_printer_active_sheet(
         self,
         table_cfg: Dict[str, Any],
@@ -1678,34 +1695,57 @@ class SheetsClient:
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_printer_active_sheet(sh, active_year)
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
+        has_receipt = self._sheet_has_receipt_col(first_row)
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
 
         records: List[Dict[str, Any]] = []
+        last_date = ""
         for idx, row in enumerate(values, start=2):
             padded = list(row) + [""] * max(0, 10 - len(row))
             if idx <= 5 and self._is_printer_header_or_title_row(padded):
+                if self._sheet_has_receipt_col(padded):
+                    has_receipt = True
                 continue
-            client = padded[0].strip()
-            device = padded[1].strip()
-            serial = _clean_num_str(padded[2])
-            counter = _clean_num_str(padded[3])
-            work = padded[4].strip()
-            date_str = normalize_date_str(padded[5])
-            master = padded[6].strip()
-            work_time = padded[7].strip()
-            cost = _clean_num_str(padded[8])
-            comment = padded[9].strip()
-            if not (client or device or serial or work):
+            if has_receipt:
+                client = padded[0].strip()
+                receipt = _clean_num_str(padded[1])
+                device = padded[2].strip()
+                serial = _clean_num_str(padded[3])
+                counter = _clean_num_str(padded[4])
+                work = padded[5].strip()
+                raw_date = normalize_date_str(padded[6])
+                master = padded[7].strip()
+                work_time = ""
+                cost = _clean_num_str(padded[8])
+                comment = padded[9].strip()
+            else:
+                client = padded[0].strip()
+                receipt = ""
+                device = padded[1].strip()
+                serial = _clean_num_str(padded[2])
+                counter = _clean_num_str(padded[3])
+                work = padded[4].strip()
+                raw_date = normalize_date_str(padded[5])
+                master = padded[6].strip()
+                work_time = padded[7].strip()
+                cost = _clean_num_str(padded[8])
+                comment = padded[9].strip()
+
+            if raw_date:
+                last_date = raw_date
+            if not (client or receipt or device or serial or work):
                 continue
             records.append(
                 {
                     "row_num": idx,
                     "client": client,
+                    "receipt": receipt,
                     "device": device,
                     "serial": serial,
                     "counter": counter,
                     "work": work,
-                    "date_str": date_str,
+                    "date_str": raw_date or last_date,
                     "master": master,
                     "work_time": work_time,
                     "cost": cost,
@@ -1764,6 +1804,7 @@ class SheetsClient:
 
             max_rows = max(ws.row_count, 1)
             all_records: List[Dict[str, Any]] = []
+            last_arch_date = ""
             start_row = 1
             empty_chunks = 0
 
@@ -1816,15 +1857,18 @@ class SheetsClient:
                         serial = ""
                         counter = ""
 
+                    if date_str:
+                        last_arch_date = date_str
                     all_records.append(
                         {
                             "row_num": row_num,
                             "client": client,
+                            "receipt": "",
                             "device": device,
                             "serial": serial,
                             "counter": counter,
                             "work": work,
-                            "date_str": date_str,
+                            "date_str": date_str or last_arch_date,
                             "master": master,
                             "work_time": work_time,
                             "cost": cost,
@@ -1863,20 +1907,41 @@ class SheetsClient:
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_printer_active_sheet(sh, active_year)
-        row_values = [
-            str(record.get("client") or "").strip(),
-            str(record.get("device") or "").strip(),
-            str(record.get("serial") or "").strip(),
-            str(record.get("counter") or "").strip(),
-            str(record.get("work") or "").strip(),
-            normalize_date_str(str(record.get("date_str") or "")),
-            str(record.get("master") or "").strip(),
-            str(record.get("work_time") or "").strip(),
-            str(record.get("cost") or "").strip(),
-        ]
-        # Prevent Google Sheets from treating '1200+1500' or '=...' unexpectedly while keeping numbers numeric
-        if row_values[8].startswith("="):
-            row_values[8] = "'" + row_values[8]
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
+        has_receipt = self._sheet_has_receipt_col(first_row)
+
+        rec_date = normalize_date_str(str(record.get("date_str") or ""))
+        last_date = self._find_last_printer_date(ws, date_col_idx=6 if has_receipt else 5)
+        sheet_date = "" if (last_date and rec_date and last_date == rec_date) else rec_date
+
+        cost_val = str(record.get("cost") or "").strip()
+        if cost_val.startswith("="):
+            cost_val = "'" + cost_val
+
+        if has_receipt:
+            row_values = [
+                str(record.get("client") or "").strip(),
+                str(record.get("receipt") or "").strip(),
+                str(record.get("device") or "").strip(),
+                str(record.get("serial") or "").strip(),
+                str(record.get("counter") or "").strip(),
+                str(record.get("work") or "").strip(),
+                sheet_date,
+                str(record.get("master") or "").strip(),
+                cost_val,
+            ]
+        else:
+            row_values = [
+                str(record.get("client") or "").strip(),
+                str(record.get("device") or "").strip(),
+                str(record.get("serial") or "").strip(),
+                str(record.get("counter") or "").strip(),
+                str(record.get("work") or "").strip(),
+                sheet_date,
+                str(record.get("master") or "").strip(),
+                str(record.get("work_time") or "").strip(),
+                cost_val,
+            ]
         resp = _retry_on_quota(
             lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:I1")
         )
@@ -1901,20 +1966,49 @@ class SheetsClient:
             return
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
+        has_receipt = self._sheet_has_receipt_col(first_row)
+
+        rec_date = normalize_date_str(str(record.get("date_str") or ""))
+        prev_date = ""
+        if row_num > 2:
+            col_l = "G" if has_receipt else "F"
+            above = _retry_on_quota(lambda: ws.get(f"{col_l}2:{col_l}{row_num - 1}", value_render_option="FORMATTED_VALUE")) or []
+            for r in above:
+                if r and str(r[0] or "").strip():
+                    d = normalize_date_str(r[0])
+                    if d:
+                        prev_date = d
+        sheet_date = "" if (prev_date and rec_date and prev_date == rec_date) else rec_date
+
         cost_val = str(record.get("cost") or "").strip()
         if cost_val.startswith("="):
             cost_val = "'" + cost_val
-        row_values = [
-            str(record.get("client") or "").strip(),
-            str(record.get("device") or "").strip(),
-            str(record.get("serial") or "").strip(),
-            str(record.get("counter") or "").strip(),
-            str(record.get("work") or "").strip(),
-            normalize_date_str(str(record.get("date_str") or "")),
-            str(record.get("master") or "").strip(),
-            str(record.get("work_time") or "").strip(),
-            cost_val,
-        ]
+
+        if has_receipt:
+            row_values = [
+                str(record.get("client") or "").strip(),
+                str(record.get("receipt") or "").strip(),
+                str(record.get("device") or "").strip(),
+                str(record.get("serial") or "").strip(),
+                str(record.get("counter") or "").strip(),
+                str(record.get("work") or "").strip(),
+                sheet_date,
+                str(record.get("master") or "").strip(),
+                cost_val,
+            ]
+        else:
+            row_values = [
+                str(record.get("client") or "").strip(),
+                str(record.get("device") or "").strip(),
+                str(record.get("serial") or "").strip(),
+                str(record.get("counter") or "").strip(),
+                str(record.get("work") or "").strip(),
+                sheet_date,
+                str(record.get("master") or "").strip(),
+                str(record.get("work_time") or "").strip(),
+                cost_val,
+            ]
         _retry_on_quota(
             lambda: ws.update(
                 range_name=f"A{row_num}:I{row_num}",

@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -605,16 +606,6 @@ class EmployeeTab(QWidget):
         self.comment_edit.setFixedHeight(28)
         self.comment_edit.setPlaceholderText("Комментарий для клиента (необязательно)...")
 
-        lbl_date = QLabel("Дата:")
-        lbl_date.setStyleSheet("font-weight: 600;")
-        self.date_edit = UnifiedDatePicker(
-            QDate.currentDate(),
-            header_hex=self.palette_cfg["header"],
-            accent_hex=self.palette_cfg["accent"],
-            sel_hex=self.palette_cfg["selection"],
-        )
-        self.date_edit.setToolTip("Системная дата (в таблице ставится 1 раз в начале дня)")
-
         self.btn_submit_buffer = QPushButton("⏳ В работу")
         self.btn_submit_buffer.setObjectName("AccentSecondaryBtn")
         self.btn_submit_buffer.setFixedHeight(28)
@@ -638,8 +629,6 @@ class EmployeeTab(QWidget):
         row3.addWidget(alert_lbl)
         row3.addWidget(self.comment_edit, 1)
         row3.addSpacing(6)
-        row3.addWidget(lbl_date)
-        row3.addWidget(self.date_edit)
         row3.addWidget(self.btn_submit_buffer)
         row3.addWidget(self.btn_submit)
         card_lay.addLayout(row3)
@@ -1181,7 +1170,6 @@ class EmployeeTab(QWidget):
             self.laser_extra_edit,
             *self.wear_selector.buttons_in_order(),
             self.comment_edit,
-            self.date_edit,
             self.btn_submit,
         ]
         for a, b in zip(nav_order, nav_order[1:]):
@@ -1602,7 +1590,7 @@ class EmployeeTab(QWidget):
         is_inkjet = self._current_is_inkjet
         num = "" if is_inkjet else self.num_edit.text().strip()
         master = str(self.config.get("current_master", "Костя")).strip()
-        date_str = self.date_edit.date().toString("dd.MM.yyyy")
+        date_str = datetime.now().strftime("%d.%m.%Y")
         wear = self.wear_selector.value()
         comment = self.comment_edit.text().strip()
         work_text, details = self._build_work_payload()
@@ -1746,7 +1734,7 @@ class EmployeeTab(QWidget):
                     "number": str(r.get("number") or ""),
                     "work": str(r.get("work") or ""),
                     "master": str(r.get("master") or str(self.config.get("current_master", "Костя"))),
-                    "date_str": str(r.get("date_str") or self.date_edit.date().toString("dd.MM.yyyy")),
+                    "date_str": str(r.get("date_str") or datetime.now().strftime("%d.%m.%Y")),
                     "wear": int(r.get("wear") or 0),
                     "comment": str(r.get("comment") or ""),
                     "details_json": str(r.get("details_json") or ""),
@@ -1787,7 +1775,7 @@ class EmployeeTab(QWidget):
         items = self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], batch_key)
         if not items:
             return
-        finish_date = self.date_edit.date().toString("dd.MM.yyyy")
+        finish_date = datetime.now().strftime("%d.%m.%Y")
         created_records: List[Dict[str, Any]] = []
 
         for idx, it in enumerate(items):
@@ -1843,7 +1831,7 @@ class EmployeeTab(QWidget):
         is_inkjet = self._current_is_inkjet
         num = "" if is_inkjet else self.num_edit.text().strip()
         master = str(self.config.get("current_master", "Костя")).strip()
-        date_str = self.date_edit.date().toString("dd.MM.yyyy")
+        date_str = datetime.now().strftime("%d.%m.%Y")
         wear = self.wear_selector.value()
         comment = self.comment_edit.text().strip()
         work_text, details = self._build_work_payload()
@@ -2311,7 +2299,7 @@ class EmployeeTab(QWidget):
     def _insert_cloned_records(self, source_records: List[Dict[str, Any]], label_hint: str) -> None:
         if not self._is_active_sheet_selected() or not source_records:
             return
-        today = self.date_edit.date().toString("dd.MM.yyyy")
+        today = datetime.now().strftime("%d.%m.%Y")
         master = str(self.config.get("current_master", "Костя")).strip()
         active_client_raw = self.client_box.text().strip()
 

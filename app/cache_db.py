@@ -216,6 +216,8 @@ class CacheDB:
                     is_archive INTEGER NOT NULL DEFAULT 0,
                     client TEXT NOT NULL DEFAULT '',
                     client_lower TEXT NOT NULL DEFAULT '',
+                    receipt TEXT NOT NULL DEFAULT '',
+                    receipt_lower TEXT NOT NULL DEFAULT '',
                     device TEXT NOT NULL DEFAULT '',
                     device_lower TEXT NOT NULL DEFAULT '',
                     serial TEXT NOT NULL DEFAULT '',
@@ -279,6 +281,13 @@ class CacheDB:
             mod_cols = {row["name"] for row in conn.execute("PRAGMA table_info(catalog_models)").fetchall()}
             if "usage_count" not in mod_cols:
                 conn.execute("ALTER TABLE catalog_models ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 1")
+
+            prn_cols = {row["name"] for row in conn.execute("PRAGMA table_info(printer_records)").fetchall()}
+            if "receipt" not in prn_cols:
+                conn.execute("ALTER TABLE printer_records ADD COLUMN receipt TEXT NOT NULL DEFAULT ''")
+            if "receipt_lower" not in prn_cols:
+                conn.execute("ALTER TABLE printer_records ADD COLUMN receipt_lower TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_printers_receipt ON printer_records(receipt_lower)")
 
             # Auto-normalize any legacy slash/ISO dates already stored in cache.db
             bad_dates = conn.execute(
@@ -2226,6 +2235,7 @@ class CacheDB:
 
         for r in records:
             client = str(r.get("client") or "").strip()
+            receipt = str(r.get("receipt") or "").strip()
             device = str(r.get("device") or "").strip()
             serial = str(r.get("serial") or "").strip()
             counter = str(r.get("counter") or "").strip()
@@ -2246,6 +2256,8 @@ class CacheDB:
                     1 if is_archive else 0,
                     client,
                     client.lower(),
+                    receipt,
+                    receipt.lower(),
                     device,
                     device.lower(),
                     serial,
@@ -2302,10 +2314,10 @@ class CacheDB:
                     """
                     INSERT INTO printer_records (
                         file_id, file_name, sheet_name, row_num, is_archive,
-                        client, client_lower, device, device_lower, serial, serial_lower,
+                        client, client_lower, receipt, receipt_lower, device, device_lower, serial, serial_lower,
                         counter, work, work_lower, date_str, master, master_lower,
                         work_time, cost, comment, pending
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     filtered_rows,
                 )
@@ -2338,6 +2350,7 @@ class CacheDB:
 
     def insert_local_printer_record(self, rec: Dict[str, Any], pending: bool = True) -> int:
         client = str(rec.get("client") or "").strip()
+        receipt = str(rec.get("receipt") or "").strip()
         device = str(rec.get("device") or "").strip()
         serial = str(rec.get("serial") or "").strip()
         counter = str(rec.get("counter") or "").strip()
@@ -2361,10 +2374,10 @@ class CacheDB:
                 """
                 INSERT INTO printer_records (
                     file_id, file_name, sheet_name, row_num, is_archive,
-                    client, client_lower, device, device_lower, serial, serial_lower,
+                    client, client_lower, receipt, receipt_lower, device, device_lower, serial, serial_lower,
                     counter, work, work_lower, date_str, master, master_lower,
                     work_time, cost, comment, pending
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec["file_id"],
@@ -2373,6 +2386,8 @@ class CacheDB:
                     row_num,
                     client,
                     client.lower(),
+                    receipt,
+                    receipt.lower(),
                     device,
                     device.lower(),
                     serial,
@@ -2463,6 +2478,7 @@ class CacheDB:
 
     def update_printer_record_local(self, record_id: int, updates: Dict[str, Any]) -> int:
         client = str(updates.get("client") or "").strip()
+        receipt = str(updates.get("receipt") or "").strip()
         device = str(updates.get("device") or "").strip()
         serial = str(updates.get("serial") or "").strip()
         counter = str(updates.get("counter") or "").strip()
@@ -2480,6 +2496,8 @@ class CacheDB:
         vals = (
             client,
             client.lower(),
+            receipt,
+            receipt.lower(),
             device,
             device.lower(),
             serial,
@@ -2497,7 +2515,7 @@ class CacheDB:
         )
         upd_sql = """
             UPDATE printer_records SET
-                client = ?, client_lower = ?, device = ?, device_lower = ?,
+                client = ?, client_lower = ?, receipt = ?, receipt_lower = ?, device = ?, device_lower = ?,
                 serial = ?, serial_lower = ?, counter = ?, work = ?, work_lower = ?,
                 date_str = ?, master = ?, master_lower = ?, work_time = ?,
                 cost = ?, comment = ?,
@@ -2587,10 +2605,10 @@ class CacheDB:
         if q:
             like = f"%{q}%"
             where += (
-                " AND (serial_lower LIKE ? OR client_lower LIKE ? OR device_lower LIKE ?"
+                " AND (serial_lower LIKE ? OR client_lower LIKE ? OR receipt_lower LIKE ? OR device_lower LIKE ?"
                 " OR work_lower LIKE ? OR master_lower LIKE ? OR date_str LIKE ? OR cost LIKE ?)"
             )
-            params.extend([like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like])
 
         with self._connect() as conn:
             if limit and limit > 0:
@@ -2636,11 +2654,11 @@ class CacheDB:
         if q:
             like = f"%{q}%"
             clauses.append(
-                "(serial_lower = ? OR serial_lower LIKE ? OR client_lower LIKE ? "
+                "(serial_lower = ? OR serial_lower LIKE ? OR receipt_lower LIKE ? OR client_lower LIKE ? "
                 "OR device_lower LIKE ? OR work_lower LIKE ? OR master_lower LIKE ? "
                 "OR date_str LIKE ? OR cost LIKE ?)"
             )
-            params.extend([q, like, like, like, like, like, like, like])
+            params.extend([q, like, like, like, like, like, like, like, like])
             order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
             order_params = [q, f"{q}%"]
 

@@ -8,7 +8,7 @@ from html import escape
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,7 +30,21 @@ from app.avatars import render_avatar_pixmap
 from app.cache_db import CacheDB
 from app.config import AppConfig
 from app.lan_chat import IMAGE_EXTS
+from app.chat_stickers import (
+    STICKER_LABELS,
+    AnimatedStickerWidget,
+    StickerPickerBody,
+    make_sticker_token,
+    parse_sticker_token,
+)
 from app.paths import get_chat_files_dir
+from app.widgets import (
+    _DismissablePopupFrame,
+    make_bell_icon,
+    make_clean_files_icon,
+    make_paperclip_icon,
+    make_smiley_icon,
+)
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -181,25 +195,27 @@ class ChatDialog(QDialog):
         h_lay.addLayout(title_col, 1)
 
         self.btn_sound = QToolButton()
-        self.btn_sound.setFixedSize(30, 28)
+        self.btn_sound.setFixedSize(32, 28)
+        self.btn_sound.setIconSize(QSize(18, 18))
         self.btn_sound.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sound.setStyleSheet(
-            "QToolButton { background: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; font-size: 11pt; }"
+            "QToolButton { background: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; }"
             "QToolButton:hover { background: #E6F7EC; }"
         )
         self.btn_sound.clicked.connect(self._toggle_sound)
         self._refresh_sound_btn()
 
         btn_clear = QToolButton()
-        btn_clear.setText("🗑")
-        btn_clear.setToolTip("Очистить историю переписки на этом компьютере")
-        btn_clear.setFixedSize(30, 28)
+        btn_clear.setIcon(make_clean_files_icon(size=18))
+        btn_clear.setIconSize(QSize(18, 18))
+        btn_clear.setToolTip("Очистить пересланные файлы этого чата (история переписки сохранится)")
+        btn_clear.setFixedSize(32, 28)
         btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clear.setStyleSheet(
-            "QToolButton { background: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; font-size: 10.5pt; }"
+            "QToolButton { background: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; }"
             "QToolButton:hover { background: #FDEDEC; border-color: #F5B7B1; }"
         )
-        btn_clear.clicked.connect(self._confirm_clear)
+        btn_clear.clicked.connect(self._confirm_clear_files)
 
         h_lay.addWidget(self.btn_sound)
         h_lay.addWidget(btn_clear)
@@ -237,15 +253,47 @@ class ChatDialog(QDialog):
         comp = QHBoxLayout()
         comp.setSpacing(6)
 
-        self.btn_attach = QPushButton("📎")
+        left_tools = QVBoxLayout()
+        left_tools.setContentsMargins(0, 0, 0, 0)
+        left_tools.setSpacing(4)
+
+        self.btn_attach = QToolButton()
+        self.btn_attach.setIcon(make_paperclip_icon(size=18))
+        self.btn_attach.setIconSize(QSize(18, 18))
         self.btn_attach.setToolTip("Отправить файл или картинку (также можно перетащить файл в окно)")
-        self.btn_attach.setFixedSize(36, 56)
+        self.btn_attach.setFixedSize(34, 26)
         self.btn_attach.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_attach.setStyleSheet(
-            "QPushButton { background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 7px; font-size: 13pt; }"
-            "QPushButton:hover { background: #EAFAF1; border-color: #198744; }"
+            "QToolButton { background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 6px; }"
+            "QToolButton:hover { background: #EAFAF1; border-color: #198744; }"
         )
         self.btn_attach.clicked.connect(self._pick_and_send_file)
+
+        self.btn_stickers = QToolButton()
+        self.btn_stickers.setIcon(make_smiley_icon(size=18))
+        self.btn_stickers.setIconSize(QSize(18, 18))
+        self.btn_stickers.setToolTip("Анимированные рабочие стикеры")
+        self.btn_stickers.setFixedSize(34, 26)
+        self.btn_stickers.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stickers.setStyleSheet(
+            "QToolButton { background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 6px; }"
+            "QToolButton:hover { background: #FEF9E7; border-color: #F39C12; }"
+        )
+        self.btn_stickers.clicked.connect(self._toggle_sticker_picker)
+
+        left_tools.addWidget(self.btn_attach)
+        left_tools.addWidget(self.btn_stickers)
+
+        self._sticker_popup = _DismissablePopupFrame(self)
+        self._sticker_popup.setObjectName("StickerPopup")
+        self._sticker_popup.setStyleSheet(
+            "QFrame#StickerPopup { background: #FFFFFF; border: 1.5px solid #198744; border-radius: 10px; }"
+        )
+        sp_lay = QVBoxLayout(self._sticker_popup)
+        sp_lay.setContentsMargins(2, 2, 2, 2)
+        self._sticker_picker = StickerPickerBody(self._sticker_popup)
+        self._sticker_picker.sticker_picked.connect(self._send_sticker)
+        sp_lay.addWidget(self._sticker_picker)
 
         self.input_edit = _ChatInputEdit()
         self.input_edit.send_requested.connect(self._send_text)
@@ -257,18 +305,19 @@ class ChatDialog(QDialog):
         self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_send.clicked.connect(self._send_text)
 
-        comp.addWidget(self.btn_attach)
+        comp.addLayout(left_tools)
         comp.addWidget(self.input_edit, 1)
         comp.addWidget(self.btn_send)
         root.addLayout(comp)
 
     def _refresh_sound_btn(self) -> None:
         enabled = bool(self.config.get("chat_sound_enabled", True))
-        self.btn_sound.setText("🔔" if enabled else "🔕")
+        self.btn_sound.setText("")
+        self.btn_sound.setIcon(make_bell_icon(enabled=enabled, size=18))
         self.btn_sound.setToolTip(
-            "Звук уведомлений включён (нажмите, чтобы выключить)"
+            "Звук уведомлений: ВКЛ (нажмите, чтобы выключить)"
             if enabled
-            else "Звук уведомлений выключен (нажмите, чтобы включить)"
+            else "Звук уведомлений: ВЫКЛ (нажмите, чтобы включить)"
         )
 
     def _toggle_sound(self) -> None:
@@ -417,12 +466,23 @@ class ChatDialog(QDialog):
             b_lay.addLayout(f_card)
 
         if text:
-            t_lbl = QLabel(escape(text).replace("\n", "<br>"))
-            t_lbl.setWordWrap(True)
-            t_lbl.setTextFormat(Qt.TextFormat.RichText)
-            t_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            t_lbl.setStyleSheet("font-size: 9.6pt; color: #1C2833; background: transparent; border: none;")
-            b_lay.addWidget(t_lbl)
+            sticker_id = parse_sticker_token(text)
+            if sticker_id:
+                st_widget = AnimatedStickerWidget(sticker_id, size=68, clickable=False)
+                b_lay.addWidget(st_widget, 0, Qt.AlignmentFlag.AlignCenter)
+                st_cap = QLabel(STICKER_LABELS.get(sticker_id, ""))
+                st_cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                st_cap.setStyleSheet(
+                    "font-size: 8.6pt; font-weight: 700; color: #145A32; background: transparent; border: none;"
+                )
+                b_lay.addWidget(st_cap)
+            else:
+                t_lbl = QLabel(escape(text).replace("\n", "<br>"))
+                t_lbl.setWordWrap(True)
+                t_lbl.setTextFormat(Qt.TextFormat.RichText)
+                t_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                t_lbl.setStyleSheet("font-size: 9.6pt; color: #1C2833; background: transparent; border: none;")
+                b_lay.addWidget(t_lbl)
 
         ts_lbl = QLabel(str(msg.get("timestamp_str") or ""))
         ts_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -509,15 +569,76 @@ class ChatDialog(QDialog):
         }
         self.send_payload_requested.emit(payload)
 
-    def _confirm_clear(self) -> None:
+    def _toggle_sticker_picker(self) -> None:
+        if self._sticker_popup.isVisible():
+            self._sticker_popup.hide()
+            return
+        self._sticker_popup.adjustSize()
+        pw = max(300, self._sticker_popup.sizeHint().width())
+        ph = max(230, self._sticker_popup.sizeHint().height())
+        pos = self.btn_stickers.mapToGlobal(QPoint(0, -ph - 6))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + pw > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - pw - 4))
+            if pos.y() < avail.top():
+                pos.setY(self.btn_stickers.mapToGlobal(QPoint(0, self.btn_stickers.height() + 4)).y())
+        self._sticker_popup.setGeometry(pos.x(), pos.y(), pw, ph)
+        self._sticker_popup.show()
+        self._sticker_popup.raise_()
+
+    def _send_sticker(self, sticker_id: str) -> None:
+        self._sticker_popup.hide()
+        if not self._is_online:
+            self.show_send_error("Сотрудник сейчас не в сети — стикер нельзя доставить.")
+            return
+        self.err_lbl.setVisible(False)
+        self._emit_outgoing(kind="text", text=make_sticker_token(sticker_id))
+
+    def _confirm_clear_files(self) -> None:
+        peer_name = str(self.peer.get("name") or "сотрудником")
+        rows = self.cache_db.get_chat_received_files(self.peer_uid)
+        existing = []
+        total_bytes = 0
+        for r in rows:
+            fp = str(r.get("file_path") or "").strip()
+            if fp and os.path.isfile(fp):
+                try:
+                    sz = os.path.getsize(fp)
+                except Exception:
+                    sz = int(r.get("file_size") or 0)
+                existing.append((int(r["id"]), fp, sz))
+                total_bytes += sz
+
+        if not existing:
+            QMessageBox.information(
+                self,
+                "Очистка пересланных файлов",
+                f"В чате с «{peer_name}» нет сохранённых принятых файлов на диске.\n"
+                f"История переписки полностью сохранена.",
+            )
+            return
+
         ans = QMessageBox.question(
             self,
-            "Очистить историю",
-            f"Удалить локальную историю переписки с {self.peer.get('name', 'сотрудником')}?",
+            "Очистить пересланные файлы",
+            f"Удалить с диска принятые файлы из чата с «{peer_name}» ({len(existing)} шт., {_fmt_size(total_bytes)})?\n\n"
+            f"Вся история переписки в чате полностью сохранится.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if ans == QMessageBox.StandardButton.Yes:
-            self.cache_db.clear_chat_history(self.peer_uid)
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        deleted_ids: List[int] = []
+        for mid, fp, _sz in existing:
+            try:
+                os.remove(fp)
+                deleted_ids.append(mid)
+            except Exception:
+                pass
+        if deleted_ids:
+            self.cache_db.clear_chat_file_paths(deleted_ids)
             self.reload_history()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

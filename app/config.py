@@ -17,6 +17,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "current_master": "Костя",
     "masters": ["Костя", "Дэн"],
     "toners": ["ХБ", "Handan", "SC", "3190", "Cactus"],
+    "part_brands": ["Ориг.", "CET", "Hi-Black"],
     "repair_parts": [
         "Барабан",
         "Ролик заряда",
@@ -161,6 +162,10 @@ class AppConfig:
         changed = False
         if cleaned_rparts != rparts:
             self.data["repair_parts"] = cleaned_rparts
+            changed = True
+
+        if not self.data.get("part_brands"):
+            self.data["part_brands"] = ["Ориг.", "CET", "Hi-Black"]
             changed = True
 
         cur_cred = str(self.data.get("credentials_path", "credentials.json"))

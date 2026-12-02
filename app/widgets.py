@@ -8,6 +8,7 @@ from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QCursor,
     QFont,
     QFontMetrics,
     QIcon,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCalendarWidget,
     QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -388,6 +390,54 @@ def make_badged_app_icon(base_icon: QIcon) -> QIcon:
         p.end()
         out.addPixmap(canvas)
     return out
+
+
+def make_paperclip_icon(size: int = 18) -> QIcon:
+    """Crisp vector paperclip icon for chat attachment button (no Win7 emoji box)."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.translate(S * 0.5, S * 0.5)
+    p.rotate(-35.0)
+    pen = QPen(QColor("#2C3E50"), 2.6)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    path = QPainterPath()
+    path.moveTo(-4, -9)
+    path.lineTo(-4, 7)
+    path.arcTo(QRectF(-4, 3, 8, 8), 180, 180)
+    path.lineTo(4, -9)
+    path.arcTo(QRectF(-6.5, -14, 10.5, 10), 0, 180)
+    path.lineTo(-6.5, 5)
+    p.drawPath(path)
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_smiley_icon(size: int = 18) -> QIcon:
+    """Crisp vector smiley face icon for animated work stickers button."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor("#F9E79F"))
+    p.setPen(QPen(QColor("#B7950B"), 2.2))
+    p.drawEllipse(QRectF(3, 3, S - 6, S - 6))
+    p.setBrush(QColor("#7D6608"))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(QPointF(S * 0.36, S * 0.40), 2.3, 2.5)
+    p.drawEllipse(QPointF(S * 0.64, S * 0.40), 2.3, 2.5)
+    pen = QPen(QColor("#7D6608"), 2.3)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawArc(QRectF(S * 0.27, S * 0.34, S * 0.46, S * 0.38), 210 * 16, 120 * 16)
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
 def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
@@ -921,17 +971,73 @@ class ThemedCalendarWidget(QCalendarWidget):
 
 
 class _DismissablePopupFrame(QFrame):
-    """Popup frame that cleanly closes on outside click or Esc and prevents re-open bounce."""
+    """
+    Popup frame that closes immediately on outside click or Esc without swallowing outside clicks.
+    When allow_child_popups=True (e.g. QComboBox inside PrinterWorksPopupButton), uses Tool window
+    + global app eventFilter so inner dropdowns never prematurely close the outer panel.
+    """
 
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+    def __init__(self, parent: Optional[QWidget] = None, allow_child_popups: bool = False):
+        self._allow_child_popups = bool(allow_child_popups)
+        flags = (
+            (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+            if self._allow_child_popups
+            else (Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        )
+        super().__init__(parent, flags)
         self.closed_at: float = 0.0
-        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self._app_filter_installed: bool = False
+        if not self._allow_child_popups:
+            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.destroyed.connect(self._remove_app_filter)
+
+    def _install_app_filter(self) -> None:
+        if self._allow_child_popups and not self._app_filter_installed:
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.installEventFilter(self)
+                self._app_filter_installed = True
+
+    def _remove_app_filter(self, *_args) -> None:
+        if self._app_filter_installed:
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                try:
+                    app_inst.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._app_filter_installed = False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._install_app_filter()
 
     def hideEvent(self, event) -> None:
+        self._remove_app_filter()
         self.closed_at = time.monotonic()
         super().hideEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if self._allow_child_popups and self.isVisible():
+            etype = event.type()
+            if etype == QEvent.Type.ApplicationDeactivate:
+                self.hide()
+                return False
+            if etype in (QEvent.Type.MouseButtonPress, QEvent.Type.NonClientAreaMouseButtonPress):
+                gp = QCursor.pos()
+                if self.frameGeometry().contains(gp):
+                    return False
+                # Ignore clicks inside an open child QComboBox / QMenu popup
+                active_pop = QApplication.activePopupWidget()
+                if active_pop is not None and active_pop.frameGeometry().contains(gp):
+                    return False
+                w_at = QApplication.widgetAt(gp)
+                if w_at is not None and (w_at is self or self.isAncestorOf(w_at)):
+                    return False
+                self.hide()
+                return False
+        return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -1601,11 +1707,13 @@ class LiveSearchBox(QWidget):
             """
         )
 
+        self._global_filter_on: bool = False
         self.line_edit.textEdited.connect(self._on_user_edited)
         self.line_edit.textChanged.connect(self.textChanged.emit)
         self.drop_btn.clicked.connect(self._toggle_full_popup)
         self.popup.itemPressed.connect(self._on_popup_item_clicked)
         self.line_edit.installEventFilter(self)
+        self.destroyed.connect(self._uninstall_global_filter)
 
         self.setFocusProxy(self.line_edit)
 
@@ -1637,7 +1745,7 @@ class LiveSearchBox(QWidget):
 
     def _toggle_full_popup(self) -> None:
         if self.popup.isVisible():
-            self.popup.hide()
+            self.hide_popup()
             return
         self.line_edit.setFocus()
         self._populate_and_show(query="", show_all=True)
@@ -1710,15 +1818,34 @@ class LiveSearchBox(QWidget):
         self.popup.setGeometry(pos.x(), pos.y(), pop_w, pop_h)
         self.popup.show()
         self.popup.raise_()
+        self._install_global_filter()
+
+    def _install_global_filter(self) -> None:
+        if not self._global_filter_on:
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.installEventFilter(self)
+                self._global_filter_on = True
+
+    def _uninstall_global_filter(self, *_args) -> None:
+        if self._global_filter_on:
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                try:
+                    app_inst.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._global_filter_on = False
 
     def _on_popup_item_clicked(self, item: QListWidgetItem) -> None:
         if item:
             val = item.text()
             self.line_edit.setText(val)
-            self.popup.hide()
+            self.hide_popup()
             self.itemSelected.emit(val)
 
     def hide_popup(self) -> None:
+        self._uninstall_global_filter()
         if self.popup.isVisible():
             self.popup.hide()
 
@@ -1727,8 +1854,25 @@ class LiveSearchBox(QWidget):
         super().hideEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if self.popup.isVisible():
+            if etype in (QEvent.Type.ApplicationDeactivate, QEvent.Type.WindowDeactivate):
+                if obj is self.window() or etype == QEvent.Type.ApplicationDeactivate:
+                    self.hide_popup()
+                    return False
+            elif etype in (QEvent.Type.MouseButtonPress, QEvent.Type.NonClientAreaMouseButtonPress):
+                gp = QCursor.pos()
+                in_popup = self.popup.frameGeometry().contains(gp)
+                tl = self.mapToGlobal(QPoint(0, 0))
+                in_self = QRect(tl.x(), tl.y(), self.width(), self.height()).contains(gp)
+                if not in_popup and not in_self:
+                    self.hide_popup()
+                    return False  # Never swallow the click — pass straight through to the clicked control!
+            elif etype in (QEvent.Type.Move, QEvent.Type.Resize) and obj is self.window():
+                self.hide_popup()
+                return False
+
         if obj is self.line_edit:
-            etype = event.type()
             if etype == QEvent.Type.MouseButtonRelease and self._open_on_empty_click:
                 if not self.line_edit.text().strip() and not self.popup.isVisible():
                     self._populate_and_show(query="", show_all=True)
@@ -1757,7 +1901,7 @@ class LiveSearchBox(QWidget):
                         self._on_popup_item_clicked(cur)
                         return True
                 if key == Qt.Key.Key_Escape and self.popup.isVisible():
-                    self.popup.hide()
+                    self.hide_popup()
                     return True
             elif etype == QEvent.Type.FocusOut:
                 QTimer.singleShot(140, self._hide_if_unfocused)
@@ -1765,7 +1909,7 @@ class LiveSearchBox(QWidget):
 
     def _hide_if_unfocused(self) -> None:
         if not self.line_edit.hasFocus() and not self.popup.underMouse():
-            self.popup.hide()
+            self.hide_popup()
 
 
 class ArrowTabNavigator(QObject):
@@ -1968,11 +2112,12 @@ def setup_persistent_header(
 
 class PrinterWorksPopupButton(QWidget):
     """
-    Variant B popup for PrintersTab:
-    - Clean aligned list of standard repair works with quick filter
-    - Inline price input right next to each checked work + muted guide price from Catalog
+    Standard repair works popup for PrintersTab:
+    - Aligned list of works with quick filter
+    - Component manufacturer dropdown (—, Ориг., CET, Hi-Black, editable in Catalog) before price
+    - Inline price input (clean 'цена' placeholder, no '?' and no 'Ориентир' column)
     - Live formula & total sum preview
-    - Produces formatted work strings with prices in parentheses: 'ТО (1200), замена печки (3500)'
+    - Formats selected works cleanly: 'Термоплёнка CET (2500)'
     """
 
     add_work_requested = Signal()
@@ -1983,6 +2128,7 @@ class PrinterWorksPopupButton(QWidget):
         self._base_title = title
         self._accent_hex = accent_hex
         self._rows: List[Dict[str, Any]] = []
+        self._brands: List[str] = ["Ориг.", "CET", "Hi-Black"]
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -2004,7 +2150,7 @@ class PrinterWorksPopupButton(QWidget):
         self.setFixedHeight(28)
         self.setFocusProxy(self.main_btn)
 
-        self._popup = _DismissablePopupFrame(self)
+        self._popup = _DismissablePopupFrame(self, allow_child_popups=True)
         self._popup.setObjectName("PrinterWorksPopup")
         self._popup.setStyleSheet(
             f"""
@@ -2027,20 +2173,21 @@ class PrinterWorksPopupButton(QWidget):
         p_lay.addWidget(self._filter_edit)
 
         hdr_row = QHBoxLayout()
-        hdr_row.setContentsMargins(6, 0, 12, 0)
+        hdr_row.setContentsMargins(8, 0, 16, 0)
+        hdr_row.setSpacing(8)
         h1 = QLabel("Выполненная работа")
         h1.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #566573;")
+        h_brand = QLabel("Производитель")
+        h_brand.setFixedWidth(104)
+        h_brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h_brand.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #566573;")
         h2 = QLabel("Цена (₽)")
-        h2.setFixedWidth(86)
+        h2.setFixedWidth(84)
         h2.setAlignment(Qt.AlignmentFlag.AlignCenter)
         h2.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #566573;")
-        h3 = QLabel("Ориентир")
-        h3.setFixedWidth(74)
-        h3.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        h3.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #7F8C8D;")
         hdr_row.addWidget(h1, 1)
+        hdr_row.addWidget(h_brand)
         hdr_row.addWidget(h2)
-        hdr_row.addWidget(h3)
         p_lay.addLayout(hdr_row)
 
         self._scroll = QScrollArea()
@@ -2065,7 +2212,7 @@ class PrinterWorksPopupButton(QWidget):
         )
         sb_lay = QHBoxLayout(sum_box)
         sb_lay.setContentsMargins(10, 6, 10, 6)
-        self._formula_lbl = QLabel("Выберите работы и при необходимости укажите цены")
+        self._formula_lbl = QLabel("Отметьте работы, при необходимости выберите производителя и укажите цены")
         self._formula_lbl.setStyleSheet("color: #566573; font-size: 8.8pt; border: none; background: transparent;")
         self._total_lbl = QLabel("")
         self._total_lbl.setStyleSheet("color: #145A32; font-size: 10pt; font-weight: 700; border: none; background: transparent;")
@@ -2098,13 +2245,25 @@ class PrinterWorksPopupButton(QWidget):
         self,
         works: List[str],
         default_prices: Optional[Dict[str, int]] = None,
+        brands: Optional[List[str]] = None,
         keep_checked: bool = True,
     ) -> None:
-        prev_checked: Dict[str, str] = {}
+        if brands is not None:
+            clean_brands: List[str] = []
+            seen_b = set()
+            for b in brands:
+                bs = str(b or "").strip()
+                if bs and bs.lower() not in seen_b:
+                    seen_b.add(bs.lower())
+                    clean_brands.append(bs)
+            self._brands = clean_brands or ["Ориг.", "CET", "Hi-Black"]
+
+        prev_checked: Dict[str, Tuple[str, str]] = {}
         if keep_checked:
             for r in self._rows:
                 if r["cb"].isChecked():
-                    prev_checked[r["name"].lower()] = r["price_edit"].text().strip()
+                    b_val = str(r["brand_combo"].currentData() or "")
+                    prev_checked[r["name"].lower()] = (r["price_edit"].text().strip(), b_val)
 
         while self._list_lay.count():
             item = self._list_lay.takeAt(0)
@@ -2131,36 +2290,41 @@ class PrinterWorksPopupButton(QWidget):
             cb = QCheckBox(clean)
             cb.setFixedHeight(26)
 
-            pe = QLineEdit()
-            pe.setFixedSize(86, 26)
-            pe.setAlignment(Qt.AlignmentFlag.AlignRight)
-            pe.setPlaceholderText("цена / ?")
+            bc = QComboBox()
+            bc.setFixedSize(104, 26)
+            bc.addItem("—", "")
+            for b in self._brands:
+                bc.addItem(b, b)
 
-            hint_txt = f"{def_p:,} ₽".replace(",", " ") if def_p > 0 else "по факту"
-            hl = QLabel(hint_txt)
-            hl.setFixedWidth(74)
-            hl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            hl.setStyleSheet("color: #7F8C8D; font-size: 8.5pt; border: none; background: transparent;")
+            pe = QLineEdit()
+            pe.setFixedSize(84, 26)
+            pe.setAlignment(Qt.AlignmentFlag.AlignRight)
+            pe.setPlaceholderText("цена")
 
             rl.addWidget(cb, 1)
+            rl.addWidget(bc)
             rl.addWidget(pe)
-            rl.addWidget(hl)
 
             entry = {
                 "name": clean,
                 "frame": row_frame,
                 "cb": cb,
+                "brand_combo": bc,
                 "price_edit": pe,
-                "hint_lbl": hl,
                 "default_price": def_p,
             }
             if clean.lower() in prev_checked:
+                prev_p, prev_b = prev_checked[clean.lower()]
                 cb.setChecked(True)
-                pe.setText(prev_checked[clean.lower()])
+                pe.setText(prev_p)
+                b_idx = bc.findData(prev_b)
+                bc.setCurrentIndex(b_idx if b_idx >= 0 else 0)
             else:
+                bc.setEnabled(False)
                 pe.setEnabled(False)
 
             cb.toggled.connect(lambda checked, e=entry: self._on_row_toggled(e, checked))
+            bc.currentIndexChanged.connect(lambda _i, e=entry: self._on_price_edited(e))
             pe.textChanged.connect(lambda _t, e=entry: self._on_price_edited(e))
             self._style_row_card(entry)
             self._rows.append(entry)
@@ -2182,7 +2346,9 @@ class PrinterWorksPopupButton(QWidget):
 
     def _on_row_toggled(self, entry: Dict[str, Any], checked: bool) -> None:
         pe: QLineEdit = entry["price_edit"]
+        bc: QComboBox = entry["brand_combo"]
         pe.setEnabled(checked)
+        bc.setEnabled(checked)
         if checked and not pe.text().strip() and int(entry["default_price"]) > 0:
             pe.blockSignals(True)
             pe.setText(str(entry["default_price"]))
@@ -2200,28 +2366,30 @@ class PrinterWorksPopupButton(QWidget):
         for r in self._rows:
             r["frame"].setVisible((not q) or (q in r["name"].lower()) or r["cb"].isChecked())
 
-    def selected_items(self) -> List[Tuple[str, str]]:
-        out: List[Tuple[str, str]] = []
+    def selected_items(self) -> List[Tuple[str, str, str]]:
+        out: List[Tuple[str, str, str]] = []
         for r in self._rows:
             if r["cb"].isChecked():
-                out.append((r["name"], r["price_edit"].text().strip()))
+                b_val = str(r["brand_combo"].currentData() or "").strip()
+                out.append((r["name"], b_val, r["price_edit"].text().strip()))
         return out
 
     def formatted_work_parts(self) -> List[str]:
         parts: List[str] = []
-        for name, p_str in self.selected_items():
+        for name, brand, p_str in self.selected_items():
             clean_p = re.sub(r"\s+", "", p_str or "")
+            label = f"{name} {brand}" if brand else name
             if clean_p:
-                parts.append(f"{name} ({clean_p})")
+                parts.append(f"{label} ({clean_p})")
             else:
-                parts.append(name)
+                parts.append(label)
         return parts
 
     def selected_cost_expression_and_sum(self) -> Tuple[str, int, bool]:
         tokens: List[str] = []
         total = 0
         has_unknown = False
-        for _name, p_str in self.selected_items():
+        for _name, _brand, p_str in self.selected_items():
             s = (p_str or "").strip()
             if not s:
                 continue
@@ -2252,6 +2420,10 @@ class PrinterWorksPopupButton(QWidget):
             r["cb"].blockSignals(True)
             r["cb"].setChecked(False)
             r["cb"].blockSignals(False)
+            r["brand_combo"].blockSignals(True)
+            r["brand_combo"].setCurrentIndex(0)
+            r["brand_combo"].setEnabled(False)
+            r["brand_combo"].blockSignals(False)
             r["price_edit"].blockSignals(True)
             r["price_edit"].clear()
             r["price_edit"].setEnabled(False)
@@ -2272,7 +2444,7 @@ class PrinterWorksPopupButton(QWidget):
             self._formula_lbl.setText(f"Выбрано работ: {cnt} (цены можно вписать справа)")
             self._total_lbl.setText("")
         else:
-            self._formula_lbl.setText("Отметьте работы и впишите цены справа")
+            self._formula_lbl.setText("Отметьте работы, выберите производителя и впишите цены")
             self._total_lbl.setText("")
 
         if cnt > 0:
@@ -2288,7 +2460,7 @@ class PrinterWorksPopupButton(QWidget):
         else:
             self.main_btn.setText(self._base_title)
             self.main_btn.setStyleSheet("")
-            self.setToolTip("Выбрать типовые работы и указать цены по каждой позиции")
+            self.setToolTip("Выбрать типовые работы, производителя и указать цены")
 
     def _on_add_work(self) -> None:
         self._popup.hide()
@@ -2305,7 +2477,7 @@ class PrinterWorksPopupButton(QWidget):
         if (time.monotonic() - self._popup.closed_at) < 0.25:
             return
         self._filter_edit.clear()
-        popup_w = 500
+        popup_w = 510
         popup_h = min(460, max(230, len(self._rows) * 38 + 150))
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
@@ -2317,3 +2489,4 @@ class PrinterWorksPopupButton(QWidget):
                 pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - popup_h - 4))
         self._popup.setGeometry(pos.x(), pos.y(), popup_w, popup_h)
         self._popup.show()
+        self._popup.raise_()

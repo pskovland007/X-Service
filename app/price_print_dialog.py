@@ -862,18 +862,48 @@ class PricePrintDialog(QDialog):
         self.pages_info_lbl = QLabel("Страниц A4: 1  •  Точный предпросмотр (1-в-1 с PDF и печатью)")
         self.pages_info_lbl.setStyleSheet("color: #145A32; font-weight: 600; font-size: 9.2pt;")
 
-        btn_fit_w = QPushButton("По ширине")
-        btn_fit_w.setFixedHeight(26)
-        btn_fit_p = QPushButton("Вся страница")
-        btn_fit_p.setFixedHeight(26)
+        self.btn_prev_page = QPushButton("◀")
+        self.btn_prev_page.setFixedSize(28, 26)
+        self.btn_prev_page.setToolTip("Предыдущая страница")
+        self.cur_page_lbl = QLabel("1 / 1")
+        self.cur_page_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cur_page_lbl.setMinimumWidth(46)
+        self.cur_page_lbl.setStyleSheet("font-weight: 700; color: #1C2833; font-size: 9pt;")
+        self.btn_next_page = QPushButton("▶")
+        self.btn_next_page.setFixedSize(28, 26)
+        self.btn_next_page.setToolTip("Следующая страница")
+
+        self._zoom_mode: str = "width"
+        self.btn_fit_w = QPushButton("По ширине")
+        self.btn_fit_w.setCheckable(True)
+        self.btn_fit_w.setFixedHeight(26)
+        self.btn_fit_p = QPushButton("Вся страница")
+        self.btn_fit_p.setCheckable(True)
+        self.btn_fit_p.setFixedHeight(26)
+        self.btn_grid = QPushButton("Сетка")
+        self.btn_grid.setCheckable(True)
+        self.btn_grid.setFixedHeight(26)
+        self.btn_grid.setToolTip("Показать все страницы миниатюрами")
+
+        self._view_mode_group = QButtonGroup(self)
+        self._view_mode_group.setExclusive(True)
+        for bm in (self.btn_fit_w, self.btn_fit_p, self.btn_grid):
+            self._view_mode_group.addButton(bm)
+        self.btn_fit_w.setChecked(True)
+
         btn_z_out = QPushButton("−")
         btn_z_out.setFixedSize(28, 26)
         btn_z_in = QPushButton("+")
         btn_z_in.setFixedSize(28, 26)
 
         pbar.addWidget(self.pages_info_lbl, 1)
-        pbar.addWidget(btn_fit_w)
-        pbar.addWidget(btn_fit_p)
+        pbar.addWidget(self.btn_prev_page)
+        pbar.addWidget(self.cur_page_lbl)
+        pbar.addWidget(self.btn_next_page)
+        pbar.addSpacing(6)
+        pbar.addWidget(self.btn_fit_w)
+        pbar.addWidget(self.btn_fit_p)
+        pbar.addWidget(self.btn_grid)
         pbar.addWidget(btn_z_out)
         pbar.addWidget(btn_z_in)
         root.addLayout(pbar)
@@ -883,13 +913,17 @@ class PricePrintDialog(QDialog):
         _configure_a4_printer(self._preview_printer)
 
         self.preview_widget = QPrintPreviewWidget(self._preview_printer, self)
-        self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.AllPagesView)
+        self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.SinglePageView)
         self.preview_widget.paintRequested.connect(self._on_paint_requested)
+        self.preview_widget.previewChanged.connect(self._update_page_nav_state)
         self.preview_widget.setStyleSheet("QPrintPreviewWidget { border: 1px solid #BDC3C7; border-radius: 6px; }")
         root.addWidget(self.preview_widget, 1)
 
-        btn_fit_w.clicked.connect(self.preview_widget.fitToWidth)
-        btn_fit_p.clicked.connect(self.preview_widget.fitInView)
+        self.btn_prev_page.clicked.connect(lambda: self._step_page(-1))
+        self.btn_next_page.clicked.connect(lambda: self._step_page(1))
+        self.btn_fit_w.clicked.connect(self._set_mode_fit_width)
+        self.btn_fit_p.clicked.connect(self._set_mode_fit_page)
+        self.btn_grid.clicked.connect(self._set_mode_grid)
         btn_z_out.clicked.connect(lambda: self.preview_widget.zoomOut(1.15))
         btn_z_in.clicked.connect(lambda: self.preview_widget.zoomIn(1.15))
 
@@ -918,7 +952,54 @@ class PricePrintDialog(QDialog):
         self._scope_radios[init_code].setChecked(True)
         self._rebuild_brand_checks()
         self._refresh_preview_now()
-        QTimer.singleShot(80, self.preview_widget.fitToWidth)
+        QTimer.singleShot(80, self._set_mode_fit_width)
+
+    def _set_mode_fit_width(self) -> None:
+        self._zoom_mode = "width"
+        self.btn_fit_w.setChecked(True)
+        self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.SinglePageView)
+        self.preview_widget.fitToWidth()
+        self._update_page_nav_state()
+
+    def _set_mode_fit_page(self) -> None:
+        self._zoom_mode = "page"
+        self.btn_fit_p.setChecked(True)
+        self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.SinglePageView)
+        self.preview_widget.fitInView()
+        self._update_page_nav_state()
+
+    def _set_mode_grid(self) -> None:
+        self._zoom_mode = "grid"
+        self.btn_grid.setChecked(True)
+        self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.AllPagesView)
+        self.preview_widget.fitInView()
+        self._update_page_nav_state()
+
+    def _reapply_zoom_mode(self) -> None:
+        if self._zoom_mode == "page":
+            self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.SinglePageView)
+            self.preview_widget.fitInView()
+        elif self._zoom_mode == "grid":
+            self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.AllPagesView)
+            self.preview_widget.fitInView()
+        else:
+            self.preview_widget.setViewMode(QPrintPreviewWidget.ViewMode.SinglePageView)
+            self.preview_widget.fitToWidth()
+        self._update_page_nav_state()
+
+    def _step_page(self, delta: int) -> None:
+        total = max(1, int(self.preview_widget.pageCount() or 1))
+        cur = max(1, int(self.preview_widget.currentPage() or 1))
+        nxt = max(1, min(total, cur + delta))
+        self.preview_widget.setCurrentPage(nxt)
+        self._update_page_nav_state()
+
+    def _update_page_nav_state(self) -> None:
+        total = max(1, int(self.preview_widget.pageCount() or (self._renderer.page_count if self._renderer else 1)))
+        cur = max(1, min(total, int(self.preview_widget.currentPage() or 1)))
+        self.cur_page_lbl.setText(f"{cur} / {total}")
+        self.btn_prev_page.setEnabled(cur > 1)
+        self.btn_next_page.setEnabled(cur < total)
 
     def _toggle_contacts_box(self, checked: bool) -> None:
         self.contacts_box.setVisible(checked)
@@ -1011,6 +1092,7 @@ class PricePrintDialog(QDialog):
             f"Страниц A4: {n_pages}  •  Позиций: {n_items}  •  Точный предпросмотр (1-в-1 с PDF и печатью)"
         )
         self.preview_widget.updatePreview()
+        QTimer.singleShot(40, self._reapply_zoom_mode)
 
     def _on_paint_requested(self, printer: QPrinter) -> None:
         if self._renderer is None:

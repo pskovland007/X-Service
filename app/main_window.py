@@ -6,7 +6,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QEvent, QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -35,6 +35,7 @@ from app.backup import DailyBackupThread
 from app.avatars import render_avatar_icon
 from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
 from app.chat_dialog import ChatDialog
+from app.chat_stickers import sticker_preview_text
 from app.lan_chat import DEFAULT_CHAT_PORT, LanChatService
 from app.lan_presence import LanPresenceService
 from app.profile_dialog import ProfileDialog
@@ -464,6 +465,39 @@ class _CleanTabBar(QTabBar):
         return QSize(self._fixed_tab_w, self._fixed_tab_h)
 
 
+class _TabStripWidget(QWidget):
+    """Draws the crisp 1px pane top border everywhere EXCEPT right under the active tab (seamless single-piece look)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._active_bar: Optional[QTabBar] = None
+        self._active_bg: str = "#FFFFFF"
+
+    def set_active_tab_context(self, bar: Optional[QTabBar], bg_hex: str) -> None:
+        self._active_bar = bar
+        self._active_bg = bg_hex or "#FFFFFF"
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        y = self.height() - 1
+        w = self.width()
+        p.setPen(QPen(QColor("#BDC3C7"), 1))
+        p.drawLine(0, y, w, y)
+
+        bar = self._active_bar
+        if bar is not None and bar.isVisible() and bar.currentIndex() >= 0:
+            tr = bar.tabRect(bar.currentIndex())
+            if tr.isValid() and tr.width() > 2:
+                x1 = bar.x() + tr.left() + 1
+                x2 = bar.x() + tr.right() - 1
+                if x2 > x1:
+                    p.setPen(QPen(QColor(self._active_bg), 1))
+                    p.drawLine(x1, y, x2, y)
+        p.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets: SheetsClient):
         super().__init__()
@@ -679,11 +713,7 @@ class MainWindow(QMainWindow):
 
         lbl_title = QLabel(f"{APP_NAME}")
         lbl_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #145A32;")
-        lbl_ver = QLabel(f"v{APP_VERSION}")
-        lbl_ver.setStyleSheet("font-size: 11px; color: #566573; padding-top: 3px;")
         hdr_lay.addWidget(lbl_title)
-        hdr_lay.addWidget(lbl_ver)
-        hdr_lay.addSpacing(8)
 
         self.btn_conn_status = QPushButton("● Онлайн")
         self.btn_conn_status.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -747,9 +777,9 @@ class MainWindow(QMainWindow):
         tabs_shell_lay.setContentsMargins(0, 0, 0, 0)
         tabs_shell_lay.setSpacing(0)
 
-        tab_strip = QWidget()
-        tab_strip.setObjectName("SplitTabStrip")
-        tab_strip_lay = QHBoxLayout(tab_strip)
+        self.tab_strip = _TabStripWidget()
+        self.tab_strip.setObjectName("SplitTabStrip")
+        tab_strip_lay = QHBoxLayout(self.tab_strip)
         tab_strip_lay.setContentsMargins(0, 0, 0, 0)
         tab_strip_lay.setSpacing(0)
 
@@ -779,12 +809,14 @@ class MainWindow(QMainWindow):
         tab_strip_lay.addWidget(self.left_tab_bar, 0, Qt.AlignmentFlag.AlignBottom)
         tab_strip_lay.addStretch(1)
         tab_strip_lay.addWidget(self.right_tab_bar, 0, Qt.AlignmentFlag.AlignBottom)
-        tabs_shell_lay.addWidget(tab_strip)
+        tabs_shell_lay.addWidget(self.tab_strip)
 
         self.tabs_pane = QFrame()
         self.tabs_pane.setObjectName("TabsContentPane")
         self.tabs_pane.setStyleSheet(
-            "QFrame#TabsContentPane { background: #FFFFFF; border: 1px solid #BDC3C7; border-radius: 3px; }"
+            "QFrame#TabsContentPane { background: #FFFFFF; border-left: 1px solid #BDC3C7; "
+            "border-right: 1px solid #BDC3C7; border-bottom: 1px solid #BDC3C7; border-top: none; "
+            "border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; }"
         )
         pane_lay = QVBoxLayout(self.tabs_pane)
         pane_lay.setContentsMargins(0, 0, 0, 0)
@@ -1047,7 +1079,11 @@ class MainWindow(QMainWindow):
             self._push_lists_async()
 
     @staticmethod
-    def _build_tab_bar_qss(ui_scale_pct: int = 100) -> str:
+    def _build_tab_bar_qss(
+        ui_scale_pct: int = 100,
+        active_bg: str = "#FFFFFF",
+        active_accent: str = "#198744",
+    ) -> str:
         s = clamp_ui_scale_pct(ui_scale_pct) / 100.0
         pt = round(9.0 * s, 1)
         pv = max(2, int(round(3 * s)))
@@ -1067,6 +1103,7 @@ class MainWindow(QMainWindow):
                 border-top-right-radius: 5px;
                 padding: {pv}px {ph}px;
                 margin-right: 2px;
+                margin-bottom: 1px;
                 font-size: {pt}pt;
                 min-width: {tab_w - ph * 2 - 2}px;
                 max-width: {tab_w - ph * 2 - 2}px;
@@ -1076,14 +1113,16 @@ class MainWindow(QMainWindow):
                 background: #F4F8F6;
             }}
             QTabBar[inactiveBar="false"]::tab:selected {{
-                background: #FFFFFF;
+                background: {active_bg};
                 color: #145A32;
                 font-weight: 700;
-                border-top: 2px solid #198744;
+                border-top: 2px solid {active_accent};
                 border-left: 1px solid #BDC3C7;
                 border-right: 1px solid #BDC3C7;
-                border-bottom: 1px solid #FFFFFF;
+                border-bottom: none;
+                margin-bottom: 0px;
                 padding-top: {max(1, pv - 1)}px;
+                padding-bottom: {pv + 1}px;
             }}
             QTabBar[inactiveBar="true"]::tab:selected {{
                 background: #E8EEEC;
@@ -1091,6 +1130,7 @@ class MainWindow(QMainWindow):
                 font-weight: 400;
                 border: 1px solid #BDC3C7;
                 border-bottom: none;
+                margin-bottom: 1px;
             }}
             QTabBar[inactiveBar="true"]::tab:selected:hover {{
                 background: #F4F8F6;
@@ -1182,6 +1222,31 @@ class MainWindow(QMainWindow):
         if (time.monotonic() - last_ts) >= 60.0:
             self._start_sync(target_file_id=sid, silent=True, include_shared=False)
 
+    def _widget_tab_bg_and_accent(self, w: Optional[QWidget]) -> Tuple[str, str]:
+        if isinstance(w, EmployeeTab):
+            p = getattr(w, "palette_cfg", {}) or {}
+            return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#198744")
+        if w is self.printers_tab and self.printers_tab is not None:
+            p = getattr(self.printers_tab, "palette_cfg", {}) or {}
+            return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#2874A6")
+        if w is self.printers_search_tab:
+            p = getattr(self.printers_search_tab, "_palette_cfg", {}) or {}
+            return str(p.get("bg") or "#EEF4F8"), str(p.get("accent") or "#2874A6")
+        if w is self.search_page:
+            tc = self.config.get_tab_theme("search_cartridges", default_theme="mint")
+            p = get_theme_palette(tc["theme"], tc["custom_color"])
+            return str(p.get("bg") or "#F4F8F6"), str(p.get("accent") or "#198744")
+        return "#FFFFFF", "#198744"
+
+    def _sync_seamless_active_tab_visual(self, w: Optional[QWidget] = None) -> None:
+        cur_w = w if w is not None else (self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None)
+        bg_hex, acc_hex = self._widget_tab_bg_and_accent(cur_w)
+        ui_pct = int(self.config.get("ui_scale_pct", 100) or 100)
+        qss = self._build_tab_bar_qss(ui_pct, active_bg=bg_hex, active_accent=acc_hex)
+        active_bar = self.left_tab_bar if self._active_side == "left" else self.right_tab_bar
+        active_bar.setStyleSheet(qss)
+        self.tab_strip.set_active_tab_context(active_bar, bg_hex)
+
     def _set_tab_bars_active_side(self, side: str) -> None:
         self._active_side = "right" if side == "right" else "left"
         self.left_tab_bar.setProperty("inactiveBar", self._active_side != "left")
@@ -1216,6 +1281,7 @@ class MainWindow(QMainWindow):
             self._set_tab_bars_active_side("right")
 
         self.pages_stack.setCurrentWidget(w)
+        self._sync_seamless_active_tab_visual(w)
         key = self._tab_key_for_widget(w)
         if key in self._dirty_tabs:
             self._refresh_widget_from_cache(w)
@@ -1740,7 +1806,6 @@ class MainWindow(QMainWindow):
             win.send_payload_requested.connect(self._on_chat_send_requested)
             win.marked_read.connect(lambda _u: self._refresh_online_avatars())
             win.sound_toggled.connect(self._sync_chat_sound_buttons)
-            self._enhance_chat_dialog_buttons(win, uid, str(p_copy.get("name") or "Сотрудник"))
             self._chat_windows[uid] = win
         else:
             win.update_peer_info(peer, online=online)
@@ -1838,7 +1903,7 @@ class MainWindow(QMainWindow):
 
         if not is_actively_viewing:
             self._play_chat_sound()
-            preview = saved_msg["text"][:45] if saved_msg["text"] else f"файл: {saved_msg['file_name']}"
+            preview = sticker_preview_text(saved_msg["text"])[:45] if saved_msg["text"] else f"файл: {saved_msg['file_name']}"
             self.statusBar().showMessage(f"Новое сообщение от {peer_name}: {preview}", 7000)
             try:
                 QApplication.alert(self, 0)

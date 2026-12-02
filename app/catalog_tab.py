@@ -44,6 +44,7 @@ class CatalogTab(QWidget):
         ("parts", "Расходные материалы"),
         ("toners", "Тонеры"),
         ("printer_works", "Работы (Принтеры)"),
+        ("part_brands", "Производители"),
         ("typo_services", "Работы (Типография)"),
         ("orgs", "Клиенты"),
     ]
@@ -603,6 +604,7 @@ class CatalogTab(QWidget):
             "parts": len(self.config.get("repair_parts") or []) + len(self.config.get("inkjet_parts") or []),
             "toners": len(self.config.get("toners") or []),
             "printer_works": len(self.config.get("printer_works") or []),
+            "part_brands": len(self.config.get("part_brands") or []),
             "typo_services": self.cache_db.count_typo_services(),
             "orgs": len(self.cache_db.get_all_orgs(by_frequency=False)),
         }

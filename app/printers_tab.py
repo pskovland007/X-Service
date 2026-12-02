@@ -165,6 +165,7 @@ def build_printers_print_html(rows: List[Dict[str, Any]], title: str = "Журн
         tr_list.append(
             f"<tr>"
             f"<td style='{td}'><b>{escape(client)}</b></td>"
+            f"<td style='{td}white-space:nowrap;'>{escape(str(r.get('receipt') or ''))}</td>"
             f"<td style='{td}'>{escape(str(r.get('device') or ''))}</td>"
             f"<td style='{td}font-family:Consolas,monospace;font-size:8pt;'>{escape(str(r.get('serial') or ''))}</td>"
             f"<td style='{td}text-align:right;'>{escape(str(r.get('counter') or ''))}</td>"
@@ -186,6 +187,7 @@ def build_printers_print_html(rows: List[Dict[str, Any]], title: str = "Журн
     <thead>
       <tr>
         <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Клиент</th>
+        <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Квитанция</th>
         <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Техника</th>
         <th style="text-align:left;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">S/n</th>
         <th style="text-align:right;padding:5px 6px;font-size:8.2pt;background:#1B4F72;color:#FFFFFF;">Счётчик</th>
@@ -354,6 +356,7 @@ class PrinterInfoDialog(QDialog):
             cost_disp = "—"
 
         form.addRow("Клиент:", self._val_lbl(f"<b>{escape(client)}</b>"))
+        form.addRow("Квитанция:", self._val_lbl(f"<b>{escape(str(self.record.get('receipt') or '—'))}</b>"))
         form.addRow("Принтер / Техника:", self._val_lbl(f"<b>{escape(str(self.record.get('device') or '—'))}</b>"))
         form.addRow(
             "S/n и Счётчик:",
@@ -370,7 +373,6 @@ class PrinterInfoDialog(QDialog):
                 f"{escape(normalize_date_str(str(self.record.get('date_str') or '—')))}"
             ),
         )
-        form.addRow("Время (ч):", self._val_lbl(escape(str(self.record.get("work_time") or "—"))))
         form.addRow("Стоимость:", self._val_lbl(cost_disp))
         lay.addWidget(card)
         lay.addStretch(1)
@@ -425,6 +427,11 @@ class PrinterInfoDialog(QDialog):
         cl = str(self.record.get("client") or "")
         self.ed_client.setText(FL_DISPLAY if is_individual_client(cl) else cl)
 
+        self.ed_receipt = QLineEdit(str(self.record.get("receipt") or ""))
+        self.ed_receipt.setFixedHeight(28)
+        self.ed_receipt.setMaximumWidth(160)
+        self.ed_receipt.setPlaceholderText("№ квитанции (а00...)")
+
         self.ed_device = LiveSearchBox(placeholder="Модель принтера / МФУ / ПК...", select_all_on_focus=True)
         self.ed_device.set_items(self.cache_db.get_all_devices(by_frequency=True), keep_text=False)
         self.ed_device.setText(str(self.record.get("device") or ""))
@@ -441,21 +448,18 @@ class PrinterInfoDialog(QDialog):
         self.ed_date = QLineEdit(normalize_date_str(str(self.record.get("date_str") or "")))
         self.ed_date.setFixedHeight(28)
         self.ed_date.setMaximumWidth(120)
-        self.ed_time = QLineEdit(str(self.record.get("work_time") or ""))
-        self.ed_time.setFixedHeight(28)
-        self.ed_time.setMaximumWidth(100)
         self.ed_cost = QLineEdit(str(self.record.get("cost") or ""))
         self.ed_cost.setFixedHeight(28)
         self.ed_cost.setPlaceholderText("Например: 1200 или 1200+1500")
 
         form.addRow("Клиент:", self.ed_client)
+        form.addRow("Квитанция:", self.ed_receipt)
         form.addRow("Техника:", self.ed_device)
         form.addRow("S/n:", self.ed_serial)
         form.addRow("Счётчик:", self.ed_counter)
         form.addRow("Вып. работа:", self.ed_work)
         form.addRow("Мастер:", self.ed_master)
         form.addRow("Дата:", self.ed_date)
-        form.addRow("Время (ч):", self.ed_time)
         form.addRow("Стоимость:", self.ed_cost)
         lay.addWidget(card)
         lay.addStretch(1)
@@ -498,20 +502,21 @@ class PrinterInfoDialog(QDialog):
             return
         updated = dict(self.record)
         updated["client"] = FL_DISPLAY if is_individual_client(client) else client
+        updated["receipt"] = self.ed_receipt.text().strip()
         updated["device"] = device
         updated["serial"] = self.ed_serial.text().strip()
         updated["counter"] = self.ed_counter.text().strip()
         updated["work"] = work
         updated["master"] = self.ed_master.text().strip()
         updated["date_str"] = normalize_date_str(self.ed_date.text().strip())
-        updated["work_time"] = self.ed_time.text().strip()
+        updated["work_time"] = ""
         updated["cost"] = self.ed_cost.text().strip()
         self.record_edited.emit(updated)
         self.accept()
 
 
 class PrintersTableModel(QAbstractTableModel):
-    BASE_HEADERS = ["Клиент", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Дата", "Время", "Итого"]
+    BASE_HEADERS = ["Клиент", "Квитанция", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Дата", "Итого"]
     SEARCH_HEADERS = ["Лист"] + BASE_HEADERS
 
     def __init__(self, prefs: Dict[str, Any], show_sheet_col: bool = False, parent=None):
@@ -619,19 +624,21 @@ class PrintersTableModel(QAbstractTableModel):
                 cl = str(rec.get("client") or "").strip()
                 return FL_DISPLAY if is_individual_client(cl) else cl
             if bcol == 1:
-                return rec.get("device", "")
+                return rec.get("receipt", "")
             if bcol == 2:
-                return rec.get("serial", "")
+                return rec.get("device", "")
             if bcol == 3:
-                return rec.get("counter", "")
+                return rec.get("serial", "")
             if bcol == 4:
-                return rec.get("work", "")
+                return rec.get("counter", "")
             if bcol == 5:
-                return rec.get("master", "")
+                return rec.get("work", "")
             if bcol == 6:
-                return normalize_date_str(str(rec.get("date_str") or ""))
+                return rec.get("master", "")
             if bcol == 7:
-                return rec.get("work_time", "")
+                if (not self._show_sheet_col) and r_idx > 0 and not bool(m.get("is_new_day", False)):
+                    return ""
+                return normalize_date_str(str(rec.get("date_str") or ""))
             if bcol == 8:
                 disp, _unk = format_printer_total_display(str(rec.get("work") or ""), str(rec.get("cost") or ""))
                 return disp
@@ -643,7 +650,7 @@ class PrintersTableModel(QAbstractTableModel):
             bcol = col - c_off
             family = (
                 "Consolas"
-                if (bcol == 2 and self._prefs.get("mono_number", False))
+                if (bcol == 3 and self._prefs.get("mono_number", False))
                 else str(self._prefs.get("font_family", "Segoe UI"))
             )
             f = QFont(family)
@@ -686,7 +693,7 @@ class PrintersTableModel(QAbstractTableModel):
                     return f"Расшифровка: {c_raw}  →  Итого: {format_rub_int(tot)}" + (" (требует уточнения)" if is_unk else "")
                 if tot > 0:
                     return f"Итого: {format_rub_int(tot)}"
-            if bcol == 4:
+            if bcol == 5:
                 return str(rec.get("work") or "") or None
         return None
 
@@ -725,7 +732,7 @@ class PrintersTab(QWidget):
             table_cfg.get("theme", "sky"),
             table_cfg.get("custom_color", ""),
         )
-        self._col_widths_key = "printers_table_v1"
+        self._col_widths_key = "printers_table_v2"
         self._table_prefs: Dict[str, Any] = config.get_table_prefs("printers", is_search=False)
         if "8" not in (self._table_prefs.get("alignments") or {}):
             aln = dict(self._table_prefs.get("alignments") or {})
@@ -791,11 +798,18 @@ class PrintersTab(QWidget):
         lbl_cl.setFixedWidth(64)
         lbl_cl.setStyleSheet("font-weight: 600;")
         self.client_box = LiveSearchBox(
-            placeholder="Организация, квитанция а00... или Физ. лицо...",
+            placeholder="Организация или Физ. лицо...",
             pinned_items=[FL_DISPLAY],
             select_all_on_focus=True,
             open_on_empty_click=True,
         )
+
+        lbl_rcp = QLabel("Квитанция:")
+        lbl_rcp.setStyleSheet("font-weight: 600;")
+        self.receipt_edit = QLineEdit()
+        self.receipt_edit.setFixedHeight(28)
+        self.receipt_edit.setFixedWidth(105)
+        self.receipt_edit.setPlaceholderText("№ а00...")
 
         lbl_dev = QLabel("Техника:")
         lbl_dev.setStyleSheet("font-weight: 600;")
@@ -803,13 +817,13 @@ class PrintersTab(QWidget):
             placeholder="Модель (Kyocera M2040dn, Epson L805, Системный блок...)",
             select_all_on_focus=True,
         )
-        self.device_box.setMinimumWidth(210)
+        self.device_box.setMinimumWidth(190)
 
         lbl_sn = QLabel("S/n:")
         lbl_sn.setStyleSheet("font-weight: 600;")
         self.serial_edit = QLineEdit()
         self.serial_edit.setFixedHeight(28)
-        self.serial_edit.setFixedWidth(145)
+        self.serial_edit.setFixedWidth(135)
         self.serial_edit.setPlaceholderText("Серийный №")
         self.serial_edit.editingFinished.connect(self._lookup_serial)
         self.serial_edit.returnPressed.connect(self._lookup_serial)
@@ -818,11 +832,13 @@ class PrintersTab(QWidget):
         lbl_cnt.setStyleSheet("font-weight: 600;")
         self.counter_edit = QLineEdit()
         self.counter_edit.setFixedHeight(28)
-        self.counter_edit.setFixedWidth(96)
+        self.counter_edit.setFixedWidth(86)
         self.counter_edit.setPlaceholderText("Пробег")
 
         r1.addWidget(lbl_cl)
         r1.addWidget(self.client_box, 2)
+        r1.addWidget(lbl_rcp)
+        r1.addWidget(self.receipt_edit)
         r1.addWidget(lbl_dev)
         r1.addWidget(self.device_box, 2)
         r1.addWidget(lbl_sn)
@@ -868,13 +884,6 @@ class PrintersTab(QWidget):
         self.master2_box = UnifiedSelectBox(min_width=98, fixed_width=104, accent_hex=self.palette_cfg["accent"])
         self._populate_master_combos()
 
-        lbl_tm = QLabel("Время (ч):")
-        lbl_tm.setStyleSheet("color: #566573; font-weight: 600;")
-        self.time_edit = QLineEdit()
-        self.time_edit.setFixedHeight(28)
-        self.time_edit.setFixedWidth(62)
-        self.time_edit.setPlaceholderText("0.5 / 1")
-
         lbl_cost = QLabel("Итого:")
         lbl_cost.setStyleSheet("font-weight: 600;")
         self.cost_edit = QLineEdit()
@@ -887,15 +896,6 @@ class PrintersTab(QWidget):
         self.cost_sum_lbl.setStyleSheet("color: #1B4F72; font-weight: 700; font-size: 8.8pt;")
         self.cost_sum_lbl.setVisible(False)
 
-        lbl_date = QLabel("Дата:")
-        lbl_date.setStyleSheet("font-weight: 600;")
-        self.date_edit = UnifiedDatePicker(
-            QDate.currentDate(),
-            header_hex=self.palette_cfg["header"],
-            accent_hex=self.palette_cfg["accent"],
-            sel_hex=self.palette_cfg["selection"],
-        )
-
         self.btn_submit = QPushButton("Добавить")
         self.btn_submit.setObjectName("TabPrimaryBtn")
         self.btn_submit.setFixedHeight(28)
@@ -906,16 +906,11 @@ class PrintersTab(QWidget):
         r3.addWidget(self.master1_box)
         r3.addWidget(lbl_m2)
         r3.addWidget(self.master2_box)
-        r3.addSpacing(4)
-        r3.addWidget(lbl_tm)
-        r3.addWidget(self.time_edit)
-        r3.addSpacing(4)
+        r3.addSpacing(6)
         r3.addWidget(lbl_cost)
         r3.addWidget(self.cost_edit)
         r3.addWidget(self.cost_sum_lbl)
         r3.addStretch(1)
-        r3.addWidget(lbl_date)
-        r3.addWidget(self.date_edit)
         r3.addWidget(self.btn_submit)
         card_lay.addLayout(r3)
 
@@ -993,7 +988,7 @@ class PrintersTab(QWidget):
             prefs=self._table_prefs,
             parent=self.table_view,
             vertical_lines=True,
-            work_price_col=4,
+            work_price_col=6,
         )
         self.table_view.setItemDelegate(self.table_delegate)
         self.table_view.doubleClicked.connect(self._on_row_double_click)
@@ -1005,7 +1000,7 @@ class PrintersTab(QWidget):
             self.table_view.horizontalHeader(),
             self.config,
             table_key=self._col_widths_key,
-            default_widths=[180, 175, 118, 72, 290, 96, 88, 56, 110],
+            default_widths=[165, 92, 170, 115, 70, 290, 92, 86, 105],
         )
 
         self.gear_overlay = TableGearOverlay(self.table_view, header_hex=self.palette_cfg["header"])
@@ -1061,6 +1056,7 @@ class PrintersTab(QWidget):
     def _setup_keyboard_navigation(self) -> None:
         nav_order = [
             self.client_box,
+            self.receipt_edit,
             self.device_box,
             self.serial_edit,
             self.counter_edit,
@@ -1068,9 +1064,7 @@ class PrintersTab(QWidget):
             self.work_extra_edit,
             self.master1_box,
             self.master2_box,
-            self.time_edit,
             self.cost_edit,
-            self.date_edit,
             self.btn_submit,
         ]
         for a, b in zip(nav_order, nav_order[1:]):
@@ -1110,9 +1104,10 @@ class PrintersTab(QWidget):
 
     def _rebuild_printer_works(self) -> None:
         works = list(self.config.get("printer_works") or ["ТО", "Диагностика", "Ремонт термоузла", "Прошивка"])
+        brands = list(self.config.get("part_brands") or ["Ориг.", "CET", "Hi-Black"])
         raw_prices = self.config.get("printer_work_prices") or {}
         def_prices = {k: int((v or {}).get("price") or 0) for k, v in raw_prices.items() if isinstance(v, dict)}
-        self.works_btn.set_works(works, default_prices=def_prices, keep_checked=True)
+        self.works_btn.set_works(works, default_prices=def_prices, brands=brands, keep_checked=True)
 
     def _sync_cost_from_works(self) -> None:
         _expr, p_sum, p_unk = self.works_btn.selected_cost_expression_and_sum()
@@ -1199,6 +1194,7 @@ class PrintersTab(QWidget):
             return
         raw_client = self.client_box.text().strip()
         client = FL_DISPLAY if is_individual_client(raw_client) else raw_client
+        receipt = self.receipt_edit.text().strip()
         device = self.device_box.text().strip()
         serial = self.serial_edit.text().strip()
         counter = self.counter_edit.text().strip()
@@ -1213,8 +1209,8 @@ class PrintersTab(QWidget):
         m2 = str(self.master2_box.currentData() or "").strip()
         master_text = f"{m1}, {m2}" if (m2 and m2.lower() != m1.lower()) else m1
 
-        date_str = self.date_edit.date().toString("dd.MM.yyyy")
-        work_time = self.time_edit.text().strip()
+        date_str = datetime.now().strftime("%d.%m.%Y")
+        work_time = ""
         cost = self.cost_edit.text().strip()
         if not cost:
             auto_tot, auto_unk = compute_printer_row_total(work_text, "")
@@ -1237,6 +1233,7 @@ class PrintersTab(QWidget):
             "file_name": self.table_cfg["name"],
             "sheet_name": target_sheet,
             "client": client,
+            "receipt": receipt,
             "device": device,
             "serial": serial,
             "counter": counter,
@@ -1265,13 +1262,13 @@ class PrintersTab(QWidget):
         self.request_flush_queue.emit()
 
     def _reset_after_add(self) -> None:
+        self.receipt_edit.clear()
         self.device_box.clear()
         self.serial_edit.clear()
         self.counter_edit.clear()
         self.works_btn.clear_selection()
         self.work_extra_edit.clear()
         self.master2_box.setCurrentIndex(0)
-        self.time_edit.clear()
         self.cost_edit.clear()
         self.device_box.setFocus()
 
@@ -1532,7 +1529,7 @@ class PrintersTab(QWidget):
     def _insert_cloned_records(self, source_records: List[Dict[str, Any]], hint: str) -> None:
         if not self._is_active_sheet_selected() or not source_records:
             return
-        today = self.date_edit.date().toString("dd.MM.yyyy")
+        today = datetime.now().strftime("%d.%m.%Y")
         master = self.master1_box.currentText().strip() or str(self.config.get("current_master", "Костя"))
         target_sheet = self._current_sheet_name()
         is_local = self._is_local_test()
@@ -1542,6 +1539,7 @@ class PrintersTab(QWidget):
                 "file_name": self.table_cfg["name"],
                 "sheet_name": target_sheet,
                 "client": src.get("client", ""),
+                "receipt": src.get("receipt", ""),
                 "device": src.get("device", ""),
                 "serial": "",
                 "counter": "",
@@ -1588,12 +1586,12 @@ class PrintersTab(QWidget):
         r = recs[-1]
         cl = str(r.get("client") or "")
         self.client_box.setText(FL_DISPLAY if is_individual_client(cl) else cl)
+        self.receipt_edit.setText(str(r.get("receipt") or ""))
         self.device_box.setText(str(r.get("device") or ""))
         self.serial_edit.clear()
         self.counter_edit.clear()
         self.works_btn.clear_selection()
         self.work_extra_edit.setText(str(r.get("work") or ""))
-        self.time_edit.setText(str(r.get("work_time") or ""))
         self.cost_edit.setText(str(r.get("cost") or ""))
         self.serial_edit.setFocus()
         self.status_message.emit("Подставлено в форму (Ctrl+P): введите S/n и счётчик")
@@ -1740,7 +1738,7 @@ class PrintersTab(QWidget):
         try:
             stretch_on = bool(prefs.get("stretch_to_window", False))
             for c in range(col_count):
-                if stretch_on and c == 4:
+                if stretch_on and c == 6:
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
                 else:
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
@@ -1919,8 +1917,8 @@ class PrintersSearchTab(QWidget):
         setup_persistent_header(
             self.table.horizontalHeader(),
             self.config,
-            table_key="search_printers_table_v1",
-            default_widths=[78, 170, 165, 115, 70, 275, 92, 86, 54, 104],
+            table_key="search_printers_table_v2",
+            default_widths=[76, 155, 88, 160, 110, 68, 275, 88, 84, 100],
         )
 
         self.gear = TableGearOverlay(self.table, header_hex=self._palette_cfg["header"])
@@ -2075,7 +2073,7 @@ class PrintersSearchTab(QWidget):
                 else:
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
             if not stretch_on:
-                saved = self.config.get_column_widths("search_printers_table_v1")
+                saved = self.config.get_column_widths("search_printers_table_v2")
                 if len(saved) == col_count:
                     for c, w in enumerate(saved):
                         hdr.resizeSection(c, max(30, int(w)))
