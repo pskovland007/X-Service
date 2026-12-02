@@ -1,10 +1,11 @@
+import os
 import uuid
 import json
 import sqlite3
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.date_utils import normalize_date_str
 from app.paths import get_db_path
@@ -2841,3 +2842,61 @@ class CacheDB:
                 (like, like, like, like, like),
             ).fetchone()
             return int(row[0] or 0)
+
+    def get_active_typo_order_uids(self) -> Set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT order_uid FROM typo_orders WHERE deleted = 0").fetchall()
+            return {str(r["order_uid"]) for r in rows if str(r["order_uid"] or "").strip()}
+
+    def purge_workstation_private_data(self, app_dir: Optional[Path] = None) -> Dict[str, int]:
+        """
+        Clears workstation-private data when the app folder is cloned to another PC or when
+        the user clicks 'Новый профиль для этого ПК':
+          - Removes received chat files inside app_dir (NEVER touches files outside app_dir!)
+          - Clears chat_messages, work_buffer_items, pending_ops
+          - Removes un-synced local-only rows (pending=1, row_num<=0) and resets pending flag
+        Preserves shared journals, archives, catalogs, price list, typography orders & settings.
+        """
+        deleted_files = 0
+        app_root = ""
+        if app_dir is not None:
+            try:
+                app_root = os.path.normcase(str(Path(app_dir).resolve()))
+            except Exception:
+                app_root = ""
+
+        with self._connect() as conn:
+            if app_root:
+                file_rows = conn.execute(
+                    "SELECT DISTINCT file_path FROM chat_messages WHERE direction = 'in' AND file_path != ''"
+                ).fetchall()
+                for fr in file_rows:
+                    fp = str(fr["file_path"] or "").strip()
+                    if not fp or not os.path.isfile(fp):
+                        continue
+                    try:
+                        target_norm = os.path.normcase(str(Path(fp).resolve()))
+                        if os.path.commonpath([app_root, target_norm]) == app_root:
+                            os.remove(fp)
+                            deleted_files += 1
+                    except Exception:
+                        pass
+
+            chat_cnt = int(conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0] or 0)
+            buf_cnt = int(conn.execute("SELECT COUNT(*) FROM work_buffer_items").fetchone()[0] or 0)
+            ops_cnt = int(conn.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0] or 0)
+
+            conn.execute("DELETE FROM chat_messages")
+            conn.execute("DELETE FROM work_buffer_items")
+            conn.execute("DELETE FROM pending_ops")
+            conn.execute("DELETE FROM records WHERE pending = 1 AND row_num <= 0")
+            conn.execute("UPDATE records SET pending = 0 WHERE pending != 0")
+            conn.execute("DELETE FROM printer_records WHERE pending = 1 AND row_num <= 0")
+            conn.execute("UPDATE printer_records SET pending = 0 WHERE pending != 0")
+
+        return {
+            "chat_messages": chat_cnt,
+            "chat_files": deleted_files,
+            "work_buffer": buf_cnt,
+            "pending_ops": ops_cnt,
+        }

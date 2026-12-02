@@ -755,14 +755,18 @@ class SettingsDialog(QDialog):
             "Новый профиль для этого ПК",
             "Создать отдельный профиль для этого компьютера?\n\n"
             "• Выдаст новый уникальный сетевой ID (коллеги увидят этот ПК в сети)\n"
-            "• Очистит чужой локальный запас номеров (чтобы не было дублей)\n"
-            "• Все подключённые Google Таблицы, ключ и настройки сохранятся\n\n"
+            "• Очистит чужую переписку, принятые файлы чата, чужой буфер «В работе» и чужой запас номеров\n"
+            "• Все подключённые Google Таблицы, ключ, прайс, справочники и настройки сохранятся\n\n"
             "Программа быстро перезапустится и предложит выбрать имя и аватарку.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
         self._apply_draft_to_config(save=False)
+        try:
+            self.cache_db.purge_workstation_private_data(get_app_dir())
+        except Exception:
+            pass
         self.config.reset_workstation_identity(autosave=True)
         self.restart_requested = True
         self.accept()

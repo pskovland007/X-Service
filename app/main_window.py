@@ -1,10 +1,11 @@
 import os
+import threading
 import time
 from datetime import datetime
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -41,7 +42,7 @@ from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
-from app.paths import get_icon_ico, get_icon_png
+from app.paths import get_app_dir, get_icon_ico, get_icon_png
 from app.price_tab import PriceTab
 from app.printers_tab import PrintersSearchTab, PrintersTab
 from app.reports_tab import ReportsTab
@@ -469,6 +470,12 @@ class MainWindow(QMainWindow):
         self.config = config
         self.cache_db = cache_db
         self.sheets = sheets
+
+        if getattr(self.config, "cloned_machine_reset", False):
+            try:
+                self.cache_db.purge_workstation_private_data(get_app_dir())
+            except Exception:
+                pass
         self.employee_tabs: Dict[str, EmployeeTab] = {}
         self.printers_tab: Optional[PrintersTab] = None
         self._workers: List[QThread] = []
@@ -477,6 +484,13 @@ class MainWindow(QMainWindow):
         self._dirty_tabs = set()
         self._last_file_sync_ts: Dict[str, float] = {}
         self._pending_sync_target: str = ""
+        self._pending_sync_targets: List[str] = []
+        self._lan_hint_queue: List[str] = []
+        self._lan_sync_hint_timer = QTimer(self)
+        self._lan_sync_hint_timer.setSingleShot(True)
+        self._lan_sync_hint_timer.setInterval(650)
+        self._lan_sync_hint_timer.timeout.connect(self._flush_lan_sync_hints)
+        self._initial_sync_done: bool = False
         self._active_sel_count: int = 0
         self._active_sel_sum: int = 0
         self._is_online: bool = True
@@ -488,6 +502,17 @@ class MainWindow(QMainWindow):
         self._base_app_icon: QIcon = self._load_base_app_icon()
         self._alert_app_icon: QIcon = make_badged_app_icon(self._base_app_icon)
         self._has_unread_alert: bool = False
+        self._chat_unread_total: int = 0
+        self._typo_unread_count: int = 0
+        self._typo_unread_last_num: int = 0
+        self._typo_unread_last_client: str = ""
+        self._typo_unread_urgent: bool = False
+        self._typo_base_tab_icon: QIcon = QIcon()
+        try:
+            self._known_typo_order_uids = set(self.cache_db.get_active_typo_order_uids())
+        except Exception:
+            self._known_typo_order_uids = set()
+        self._typo_alerted_uids = set()
         self._unread_avatar_buttons: List[QToolButton] = []
         self._unread_pulse_phase: int = 0
         self._unread_pulse_timer = QTimer(self)
@@ -561,7 +586,7 @@ class MainWindow(QMainWindow):
         else:
             if getattr(self.config, "cloned_machine_reset", False):
                 self.statusBar().showMessage(
-                    "Обнаружен новый ПК: создан отдельный сетевой профиль и сброшен чужой запас номеров.",
+                    "Обнаружен новый ПК: создан отдельный профиль, очищены чужая переписка, буфер и запас номеров.",
                     9000,
                 )
             # Brief delay so initial LAN beacons & Google profile sync can populate taken names/avatars
@@ -806,6 +831,17 @@ class MainWindow(QMainWindow):
         self.btn_unread_status.setToolTip("Есть непрочитанные сообщения в чате — нажмите, чтобы открыть")
         self.btn_unread_status.clicked.connect(self._open_first_unread_chat)
         self.statusBar().addPermanentWidget(self.btn_unread_status)
+
+        self.btn_typo_alert_status = QPushButton("")
+        self.btn_typo_alert_status.setObjectName("TypoAlertStatusBtn")
+        self.btn_typo_alert_status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_typo_alert_status.setFixedHeight(22)
+        self.btn_typo_alert_status.setIcon(make_unread_alert_icon(15, pulse_alt=False))
+        self.btn_typo_alert_status.setIconSize(QSize(15, 15))
+        self.btn_typo_alert_status.setVisible(False)
+        self.btn_typo_alert_status.setToolTip("Поступил новый заказ в Типографии — нажмите, чтобы открыть вкладку")
+        self.btn_typo_alert_status.clicked.connect(self._open_typo_from_alert)
+        self.statusBar().addPermanentWidget(self.btn_typo_alert_status)
 
         self.status_stats_label = QLabel("")
         self.statusBar().addPermanentWidget(self.status_stats_label)
@@ -1183,6 +1219,8 @@ class MainWindow(QMainWindow):
         key = self._tab_key_for_widget(w)
         if key in self._dirty_tabs:
             self._refresh_widget_from_cache(w)
+        if w is self.typo_tab and self._typo_unread_count > 0:
+            self._clear_typo_alert()
         if w is self.reports_tab:
             self.reports_tab.focus_password_if_locked()
             self.reports_tab.refresh_if_unlocked()
@@ -1316,6 +1354,7 @@ class MainWindow(QMainWindow):
         # Right side: Typography, Price List, Reports (all toggleable + custom tab colors!)
         if self.config.is_tab_visible("typo"):
             t_ic, _t_pal = _tab_dot("typo", "peach")
+            self._typo_base_tab_icon = t_ic
             _add_right(self.typo_tab, "Типография", icon=t_ic)
 
         if self.config.is_tab_visible("price"):
@@ -1332,6 +1371,7 @@ class MainWindow(QMainWindow):
 
         self.left_tab_bar.blockSignals(False)
         self.right_tab_bar.blockSignals(False)
+        self._update_typo_tab_alert_visual()
         self._handling_tab_move = False
 
         target_key = prev_tab_key or str(self.config.get("last_active_tab", "") or "")
@@ -1641,13 +1681,17 @@ class MainWindow(QMainWindow):
             "Новый профиль для этого ПК",
             "Создать отдельный профиль для этого компьютера?\n\n"
             "• Выдаст новый уникальный сетевой ID (коллеги увидят этот ПК в сети)\n"
-            "• Очистит чужой локальный запас номеров (чтобы не было дублей)\n"
-            "• Все подключённые Google Таблицы, ключ и настройки сохранятся\n\n"
+            "• Очистит чужую переписку, принятые файлы чата, чужой буфер «В работе» и чужой запас номеров\n"
+            "• Все подключённые Google Таблицы, ключ, прайс, справочники и настройки сохранятся\n\n"
             "Программа быстро перезапустится и предложит выбрать имя и аватарку.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
+        try:
+            self.cache_db.purge_workstation_private_data(get_app_dir())
+        except Exception:
+            pass
         self.config.reset_workstation_identity(autosave=True)
         self._restart_for_ui_scale()
 
@@ -1977,6 +2021,101 @@ class MainWindow(QMainWindow):
                 "QPushButton#UnreadStatusBtn:hover { background-color: #FDEBD0; }"
             )
 
+    def _play_typo_new_order_sound(self, urgent: bool = False) -> None:
+        """Distinct ascending chime for new Typography orders (runs in daemon thread so UI never blocks)."""
+        if sys.platform.startswith("win"):
+            def _beep_worker(is_urg: bool = bool(urgent)) -> None:
+                try:
+                    import winsound
+
+                    notes = [(988, 95), (1319, 95), (1568, 170)] if is_urg else [(880, 110), (1175, 165)]
+                    for freq, dur in notes:
+                        winsound.Beep(freq, dur)
+                    return
+                except Exception:
+                    try:
+                        import winsound
+
+                        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                        return
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_beep_worker, daemon=True).start()
+            return
+        QApplication.beep()
+
+    def _style_typo_alert_status_btn(self, phase: int) -> None:
+        self.btn_typo_alert_status.setIcon(make_unread_alert_icon(15, pulse_alt=(phase % 2 == 1)))
+        if phase % 2 == 0:
+            self.btn_typo_alert_status.setStyleSheet(
+                "QPushButton#TypoAlertStatusBtn { background-color: #FDEDEC; color: #922B21; "
+                "border: 1.5px solid #E74C3C; border-radius: 10px; padding: 1px 9px; font-weight: 700; }"
+                "QPushButton#TypoAlertStatusBtn:hover { background-color: #FADBD8; }"
+            )
+        else:
+            self.btn_typo_alert_status.setStyleSheet(
+                "QPushButton#TypoAlertStatusBtn { background-color: #FEF5E7; color: #9A5B06; "
+                "border: 1.5px solid #F39C12; border-radius: 10px; padding: 1px 9px; font-weight: 700; }"
+                "QPushButton#TypoAlertStatusBtn:hover { background-color: #FDEBD0; }"
+            )
+
+    def _update_typo_tab_alert_visual(self) -> None:
+        if self.typo_tab not in self._right_widgets:
+            return
+        t_idx = self._right_widgets.index(self.typo_tab)
+        if not (0 <= t_idx < self.right_tab_bar.count()):
+            return
+        if self._typo_unread_count > 0:
+            self.right_tab_bar.setTabText(t_idx, f"Типография ({self._typo_unread_count})")
+            self.right_tab_bar.setTabIcon(
+                t_idx,
+                make_unread_alert_icon(12, pulse_alt=(self._unread_pulse_phase % 2 == 1)),
+            )
+        else:
+            self.right_tab_bar.setTabText(t_idx, "Типография")
+            if not self._typo_base_tab_icon.isNull():
+                self.right_tab_bar.setTabIcon(t_idx, self._typo_base_tab_icon)
+
+    def _notify_new_typo_order(self, order: Dict[str, Any], sender: str = "Коллега") -> None:
+        num = int(order.get("order_num") or 0)
+        client = str(order.get("client") or "").strip()
+        is_urgent = bool(order.get("urgent"))
+
+        self._play_typo_new_order_sound(urgent=is_urgent)
+        try:
+            QApplication.alert(self, 0)
+        except Exception:
+            pass
+
+        urg_txt = "СРОЧНЫЙ " if is_urgent else ""
+        cl_txt = f" ({client})" if client else ""
+        self.statusBar().showMessage(f"Типография: {urg_txt}новый заказ №{num}{cl_txt} от {sender}", 9000)
+
+        actively_viewing = (
+            self.pages_stack.currentWidget() is self.typo_tab
+            and self.isVisible()
+            and self.isActiveWindow()
+        )
+        if not actively_viewing:
+            self._typo_unread_count += 1
+            self._typo_unread_last_num = num
+            self._typo_unread_last_client = client
+            self._typo_unread_urgent = self._typo_unread_urgent or is_urgent
+            self._update_all_alert_indicators()
+
+    def _clear_typo_alert(self) -> None:
+        self._typo_unread_count = 0
+        self._typo_unread_last_num = 0
+        self._typo_unread_last_client = ""
+        self._typo_unread_urgent = False
+        self._update_all_alert_indicators()
+
+    def _open_typo_from_alert(self) -> None:
+        if self.typo_tab in self._right_widgets:
+            self._activate_tab_widget(self.typo_tab, persist=True)
+        self._clear_typo_alert()
+
     def _on_unread_pulse_tick(self) -> None:
         if not self._has_unread_alert:
             self._unread_pulse_timer.stop()
@@ -1989,18 +2128,42 @@ class MainWindow(QMainWindow):
                 pass
         if self.btn_unread_status.isVisible():
             self._style_unread_status_btn(self._unread_pulse_phase)
+        if self.btn_typo_alert_status.isVisible():
+            self._style_typo_alert_status_btn(self._unread_pulse_phase)
+        if self._typo_unread_count > 0:
+            self._update_typo_tab_alert_visual()
 
-    def _update_unread_indicators(self, unread_map: Dict[str, int]) -> None:
-        total_unread = sum(int(v or 0) for v in (unread_map or {}).values())
-        has_alert = total_unread > 0
-        self._has_unread_alert = has_alert
+    def _update_all_alert_indicators(self) -> None:
+        chat_cnt = int(self._chat_unread_total or 0)
+        typo_cnt = int(self._typo_unread_count or 0)
+        total_alerts = chat_cnt + typo_cnt
+        self._has_unread_alert = total_alerts > 0
 
-        if has_alert:
-            lbl = f"Сообщение ({total_unread})" if total_unread == 1 else f"Сообщения ({total_unread})"
+        if chat_cnt > 0:
+            lbl = f"Сообщение ({chat_cnt})" if chat_cnt == 1 else f"Сообщения ({chat_cnt})"
             self.btn_unread_status.setText(lbl)
             self._style_unread_status_btn(self._unread_pulse_phase)
             self.btn_unread_status.setVisible(True)
-            self.setWindowTitle(f"(! {total_unread}) {APP_NAME} v{APP_VERSION}")
+        else:
+            self.btn_unread_status.setVisible(False)
+
+        if typo_cnt > 0:
+            if typo_cnt == 1 and self._typo_unread_last_num > 0:
+                prefix = "Типография СРОЧНО" if self._typo_unread_urgent else "Типография"
+                t_lbl = f"{prefix}: №{self._typo_unread_last_num}"
+            else:
+                prefix = "Типография СРОЧНО" if self._typo_unread_urgent else "Типография"
+                t_lbl = f"{prefix} (+{typo_cnt})"
+            self.btn_typo_alert_status.setText(t_lbl)
+            self._style_typo_alert_status_btn(self._unread_pulse_phase)
+            self.btn_typo_alert_status.setVisible(True)
+        else:
+            self.btn_typo_alert_status.setVisible(False)
+
+        self._update_typo_tab_alert_visual()
+
+        if total_alerts > 0:
+            self.setWindowTitle(f"(! {total_alerts}) {APP_NAME} v{APP_VERSION}")
             if not self._alert_app_icon.isNull():
                 self.setWindowIcon(self._alert_app_icon)
                 app_inst = QApplication.instance()
@@ -2011,13 +2174,16 @@ class MainWindow(QMainWindow):
         else:
             self._unread_pulse_timer.stop()
             self._unread_pulse_phase = 0
-            self.btn_unread_status.setVisible(False)
             self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
             if not self._base_app_icon.isNull():
                 self.setWindowIcon(self._base_app_icon)
                 app_inst = QApplication.instance()
                 if app_inst is not None:
                     app_inst.setWindowIcon(self._base_app_icon)
+
+    def _update_unread_indicators(self, unread_map: Dict[str, int]) -> None:
+        self._chat_unread_total = sum(int(v or 0) for v in (unread_map or {}).values())
+        self._update_all_alert_indicators()
 
     def _open_first_unread_chat(self) -> None:
         unread_peers = self.cache_db.get_unread_peers_info()
@@ -2214,6 +2380,8 @@ class MainWindow(QMainWindow):
             if only_flush_queue:
                 self._resync_flush_needed = True
             elif target_file_id:
+                if target_file_id not in self._pending_sync_targets:
+                    self._pending_sync_targets.append(target_file_id)
                 self._pending_sync_target = target_file_id
             return
         self._sync_busy = True
@@ -2290,6 +2458,29 @@ class MainWindow(QMainWindow):
 
         if typo_synced:
             self._dirty_tabs.add("typo")
+            try:
+                cur_typo_uids = self.cache_db.get_active_typo_order_uids()
+                if self._initial_sync_done:
+                    my_uid = str(self.config.get_user_id() or "")
+                    brand_new = sorted(cur_typo_uids - self._known_typo_order_uids - self._typo_alerted_uids)
+                    for n_uid in brand_new:
+                        self._typo_alerted_uids.add(n_uid)
+                        ord_rec = self.cache_db.get_typo_order(n_uid)
+                        if ord_rec and str(ord_rec.get("created_by_uid") or "") != my_uid:
+                            self._notify_new_typo_order(
+                                ord_rec,
+                                sender=str(ord_rec.get("created_by_name") or "Коллега"),
+                            )
+                self._known_typo_order_uids |= cur_typo_uids
+            except Exception:
+                pass
+
+        if was_full_sync and online:
+            self._initial_sync_done = True
+
+        # Notify LAN colleagues immediately when THIS PC flushed sheet edits to Google (instant multi-PC sync!)
+        if online and flushed_ids and self._online_peers:
+            self._broadcast_sheet_sync_hint(sorted(flushed_ids))
 
         cur_w = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
         cur_key = self._tab_key_for_widget(cur_w) if cur_w is not None else ""
@@ -2302,6 +2493,10 @@ class MainWindow(QMainWindow):
         if self._resync_flush_needed or (online and self.cache_db.count_pending_ops() > 0):
             self._resync_flush_needed = False
             QTimer.singleShot(180, lambda: self._start_sync(only_flush_queue=True, silent=True))
+        elif self._pending_sync_targets:
+            nxt = self._pending_sync_targets.pop(0)
+            self._pending_sync_target = self._pending_sync_targets[0] if self._pending_sync_targets else ""
+            QTimer.singleShot(180, lambda fid=nxt: self._start_sync(target_file_id=fid, silent=True, include_shared=False))
         elif self._pending_sync_target:
             nxt = self._pending_sync_target
             self._pending_sync_target = ""
@@ -2553,7 +2748,59 @@ class MainWindow(QMainWindow):
     def _on_price_changed(self) -> None:
         self._update_status_indicators()
 
+    def _broadcast_sheet_sync_hint(self, file_ids: List[str]) -> None:
+        clean_ids = [str(fid or "").strip() for fid in (file_ids or []) if str(fid or "").strip()]
+        if not clean_ids or not self._online_peers:
+            return
+        prof = self.config.get_user_profile()
+        payload = {
+            "kind": "sheet_sync_hint",
+            "file_ids": clean_ids,
+            "sender_uid": prof["user_id"],
+            "sender_name": prof["user_name"],
+            "ts": time.time(),
+        }
+        self._lan_chat.broadcast_typo_event_async(self._online_peers, payload)
+
+    def _on_remote_sheet_sync_hint(self, event_data: Dict[str, Any]) -> None:
+        sender_uid = str(event_data.get("sender_uid") or "").strip()
+        if sender_uid and sender_uid == str(self.config.get_user_id() or ""):
+            return
+        if not self._has_google_connection_configured():
+            return
+
+        known_ids = {str(t.get("spreadsheet_id") or "") for t in self.config.get_tables()}
+        prn = self.config.get_printers_table()
+        if prn and str(prn.get("spreadsheet_id") or "") != "LOCAL_PRINTERS_TEST":
+            known_ids.add(str(prn.get("spreadsheet_id") or ""))
+
+        added = False
+        for raw_fid in (event_data.get("file_ids") or []):
+            fid = str(raw_fid or "").strip()
+            if fid and fid in known_ids and fid not in self._lan_hint_queue:
+                self._lan_hint_queue.append(fid)
+                added = True
+        if added:
+            self._lan_sync_hint_timer.start()
+
+    def _flush_lan_sync_hints(self) -> None:
+        if not self._lan_hint_queue:
+            return
+        queued = list(self._lan_hint_queue)
+        self._lan_hint_queue.clear()
+        first = queued[0]
+        for rest in queued[1:]:
+            if rest not in self._pending_sync_targets:
+                self._pending_sync_targets.append(rest)
+        self._start_sync(target_file_id=first, silent=True, include_shared=False)
+
     def _on_typo_orders_changed(self, event_payload: Dict[str, Any]) -> None:
+        if isinstance(event_payload, dict):
+            ord_obj = event_payload.get("order") if isinstance(event_payload.get("order"), dict) else event_payload
+            ouid = str(ord_obj.get("order_uid") or "").strip()
+            if ouid:
+                self._known_typo_order_uids.add(ouid)
+                self._typo_alerted_uids.add(ouid)
         self._lan_chat.broadcast_typo_event_async(self._online_peers, event_payload)
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
@@ -2585,20 +2832,39 @@ class MainWindow(QMainWindow):
         self._lan_chat.download_typo_file_async(candidates, order_uid, file_uid, file_name)
 
     def _on_typo_remote_event(self, event_data: Dict[str, Any]) -> None:
+        if isinstance(event_data, dict) and str(event_data.get("kind") or "") == "sheet_sync_hint":
+            self._on_remote_sheet_sync_hint(event_data)
+            return
+
+        ord_in = event_data.get("order") if isinstance(event_data, dict) and isinstance(event_data.get("order"), dict) else (event_data or {})
+        in_uid = str(ord_in.get("order_uid") or "").strip()
+        existed_before = self.cache_db.get_typo_order(in_uid) if in_uid else None
+
         saved, action_txt = self.typo_tab.on_remote_order_event(event_data)
         if not saved:
             return
+        saved_uid = str(saved.get("order_uid") or in_uid).strip()
         num = int(saved.get("order_num") or 0)
         client = str(saved.get("client") or "")
         st_lbl = TYPO_STATUS_LABELS.get(str(saved.get("status") or "new"), "Новый")
         sender = str(event_data.get("sender_name") or "Коллега")
+
+        if saved_uid:
+            self._known_typo_order_uids.add(saved_uid)
+
         if saved.get("deleted"):
             self.statusBar().showMessage(f"Типография: {sender} удалил заказ №{num}", 6000)
+            return
+
+        is_new_order = (existed_before is None) and (saved_uid not in self._typo_alerted_uids)
+        my_uid = str(self.config.get_user_id() or "")
+        if is_new_order and str(saved.get("created_by_uid") or "") != my_uid:
+            if saved_uid:
+                self._typo_alerted_uids.add(saved_uid)
+            self._notify_new_typo_order(saved, sender=sender)
         else:
             note = action_txt or f"Статус «{st_lbl}»"
             self.statusBar().showMessage(f"Типография: Заказ №{num} ({client}) — {note} ({sender})", 7500)
-            if saved.get("status") == "done" or "Создал" in action_txt:
-                self._play_chat_sound()
 
     def _on_update_timer_tick(self) -> None:
         if not self._pending_update_path and not self._update_busy:
@@ -2646,6 +2912,16 @@ class MainWindow(QMainWindow):
     def _track_worker(self, worker: QThread) -> None:
         self._workers.append(worker)
         worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self.pages_stack.currentWidget() is self.typo_tab
+            and self._typo_unread_count > 0
+        ):
+            self._clear_typo_alert()
 
     def closeEvent(self, event) -> None:
         if getattr(self, "_lan_presence", None) is not None:
