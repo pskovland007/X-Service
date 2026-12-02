@@ -241,6 +241,27 @@ class CacheDB:
                     device_lower TEXT NOT NULL,
                     usage_count INTEGER NOT NULL DEFAULT 1
                 );
+
+                CREATE TABLE IF NOT EXISTS work_buffer_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id TEXT NOT NULL,
+                    file_name TEXT NOT NULL DEFAULT '',
+                    sheet_name TEXT NOT NULL DEFAULT '',
+                    batch_key TEXT NOT NULL,
+                    org TEXT NOT NULL DEFAULT '',
+                    cartridge TEXT NOT NULL DEFAULT '',
+                    number TEXT NOT NULL DEFAULT '',
+                    work TEXT NOT NULL DEFAULT '',
+                    master TEXT NOT NULL DEFAULT '',
+                    date_str TEXT NOT NULL DEFAULT '',
+                    wear INTEGER NOT NULL DEFAULT 0,
+                    comment TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '',
+                    is_inkjet INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_wbuf_file_batch ON work_buffer_items(file_id, batch_key);
+                CREATE INDEX IF NOT EXISTS idx_wbuf_number ON work_buffer_items(number);
                 """
             )
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
@@ -2669,3 +2690,130 @@ class CacheDB:
                     """
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    # ==================== Deferred "В работе" Cartridge Buffer ====================
+    def add_buffer_item(self, item: Dict[str, Any]) -> int:
+        org = str(item.get("org") or "").strip()
+        cart = str(item.get("cartridge") or "").strip()
+        is_ink = 1 if item.get("is_inkjet") else 0
+        now_s = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO work_buffer_items (
+                    file_id, file_name, sheet_name, batch_key, org,
+                    cartridge, number, work, master, date_str,
+                    wear, comment, details_json, is_inkjet, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(item.get("file_id") or ""),
+                    str(item.get("file_name") or ""),
+                    str(item.get("sheet_name") or ""),
+                    str(item.get("batch_key") or org.lower()),
+                    org,
+                    cart,
+                    str(item.get("number") or "").strip(),
+                    str(item.get("work") or "").strip(),
+                    str(item.get("master") or "").strip(),
+                    str(item.get("date_str") or "").strip(),
+                    int(item.get("wear") or 0),
+                    str(item.get("comment") or "").strip(),
+                    str(item.get("details_json") or ""),
+                    is_ink,
+                    now_s,
+                ),
+            )
+            new_id = int(cur.lastrowid)
+            if org and not is_individual_client(org):
+                conn.execute(
+                    """
+                    INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)
+                    ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + 1
+                    """,
+                    (org, org.lower()),
+                )
+            if cart:
+                conn.execute(
+                    """
+                    INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, 1)
+                    ON CONFLICT(model) DO UPDATE SET usage_count = catalog_models.usage_count + 1
+                    """,
+                    (cart, cart.lower(), is_ink),
+                )
+            return new_id
+
+    def get_buffer_batches(self, file_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    batch_key,
+                    MIN(org) AS org,
+                    COUNT(*) AS item_count,
+                    MIN(created_at) AS first_created,
+                    MAX(date_str) AS last_date
+                FROM work_buffer_items
+                WHERE file_id = ?
+                GROUP BY batch_key
+                ORDER BY MIN(id) ASC
+                """,
+                (str(file_id or ""),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_buffer_items(self, file_id: str, batch_key: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM work_buffer_items
+                WHERE file_id = ? AND batch_key = ?
+                ORDER BY id ASC
+                """,
+                (str(file_id or ""), str(batch_key or "")),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_buffer_items_batch(self, item_ids: List[int]) -> int:
+        clean_ids = [int(i) for i in (item_ids or []) if int(i) > 0]
+        if not clean_ids:
+            return 0
+        with self._connect() as conn:
+            for iid in clean_ids:
+                conn.execute("DELETE FROM work_buffer_items WHERE id = ?", (iid,))
+        return len(clean_ids)
+
+    def delete_buffer_batch(self, file_id: str, batch_key: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM work_buffer_items WHERE file_id = ? AND batch_key = ?",
+                (str(file_id or ""), str(batch_key or "")),
+            )
+            return int(cur.rowcount or 0)
+
+    def find_buffer_by_number(self, number: str) -> List[Dict[str, Any]]:
+        num = str(number or "").strip()
+        if not num:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM work_buffer_items WHERE number = ? ORDER BY id DESC LIMIT 10",
+                (num,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_buffer_matches(self, query: str) -> int:
+        q = str(query or "").strip().lower()
+        if not q:
+            return 0
+        like = f"%{q}%"
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM work_buffer_items
+                WHERE LOWER(org) LIKE ? OR LOWER(cartridge) LIKE ? OR LOWER(number) LIKE ?
+                   OR LOWER(work) LIKE ? OR LOWER(comment) LIKE ?
+                """,
+                (like, like, like, like, like),
+            ).fetchone()
+            return int(row[0] or 0)

@@ -277,7 +277,8 @@ class SettingsDialog(QDialog):
 
         # ==================== Page 0: Рабочее место ====================
         tab_work = QWidget()
-        tab_work.setStyleSheet("background: transparent;")
+        tab_work.setObjectName("SetPageWork")
+        tab_work.setStyleSheet("QWidget#SetPageWork { background: transparent; }")
         tw_lay = QVBoxLayout(tab_work)
         tw_lay.setContentsMargins(8, 6, 8, 6)
         tw_lay.setSpacing(10)
@@ -336,7 +337,7 @@ class SettingsDialog(QDialog):
         self.ui_scale_spin.setRange(80, 130)
         self.ui_scale_spin.setSingleStep(5)
         self.ui_scale_spin.setSuffix(" %")
-        self.ui_scale_spin.setFixedWidth(88)
+        self.ui_scale_spin.setFixedWidth(104)
         self.ui_scale_slider.setValue(self._initial_ui_scale)
         self.ui_scale_spin.setValue(self._initial_ui_scale)
         self.ui_scale_slider.valueChanged.connect(self.ui_scale_spin.setValue)
@@ -344,12 +345,13 @@ class SettingsDialog(QDialog):
 
         btn_scale_apply = QPushButton("Применить")
         btn_scale_apply.setObjectName("PrimaryBtn")
-        btn_scale_apply.setFixedWidth(96)
+        btn_scale_apply.setMinimumWidth(104)
+        btn_scale_apply.setFixedHeight(28)
         btn_scale_apply.setToolTip("Сохранить масштаб и быстро перезапустить программу (без зависаний)")
         btn_scale_apply.clicked.connect(self._apply_ui_scale_button)
 
         btn_scale_reset = QPushButton("100%")
-        btn_scale_reset.setFixedWidth(54)
+        btn_scale_reset.setFixedSize(64, 28)
         btn_scale_reset.clicked.connect(self._reset_ui_scale_100)
 
         ui_scale_row.addWidget(self.ui_scale_slider, 1)
@@ -435,7 +437,8 @@ class SettingsDialog(QDialog):
 
         # ==================== Page 1: Вкладки и цвета (ALL tabs!) ====================
         tab_colors_page = QWidget()
-        tab_colors_page.setStyleSheet("background: transparent;")
+        tab_colors_page.setObjectName("SetPageColors")
+        tab_colors_page.setStyleSheet("QWidget#SetPageColors { background: transparent; }")
         tc_lay = QVBoxLayout(tab_colors_page)
         tc_lay.setContentsMargins(8, 6, 8, 6)
         tc_lay.setSpacing(8)
@@ -450,12 +453,16 @@ class SettingsDialog(QDialog):
 
         self.tabs_colors_table = QTableWidget(0, 4)
         self.tabs_colors_table.setHorizontalHeaderLabels(["Показ", "Вкладка", "Цветовая схема", "Свой цвет"])
-        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_tc = self.tabs_colors_table.horizontalHeader()
+        hdr_tc.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hdr_tc.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr_tc.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hdr_tc.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tabs_colors_table.setColumnWidth(0, 66)
+        self.tabs_colors_table.setColumnWidth(2, 224)
+        self.tabs_colors_table.setColumnWidth(3, 88)
         self.tabs_colors_table.verticalHeader().setVisible(False)
-        self.tabs_colors_table.verticalHeader().setDefaultSectionSize(40)
+        self.tabs_colors_table.verticalHeader().setDefaultSectionSize(42)
         self.tabs_colors_table.setAlternatingRowColors(True)
         self.tabs_colors_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.tabs_colors_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -488,7 +495,8 @@ class SettingsDialog(QDialog):
 
         # ==================== Page 2: Google Таблицы и архивы ====================
         tab_google = QWidget()
-        tab_google.setStyleSheet("background: transparent;")
+        tab_google.setObjectName("SetPageGoogle")
+        tab_google.setStyleSheet("QWidget#SetPageGoogle { background: transparent; }")
         t1_layout = QVBoxLayout(tab_google)
         t1_layout.setContentsMargins(8, 6, 8, 6)
         t1_layout.setSpacing(8)
@@ -606,7 +614,8 @@ class SettingsDialog(QDialog):
 
         # ==================== Page 4: Бэкап (Dedicated tab!) ====================
         tab_bkp = QWidget()
-        tab_bkp.setStyleSheet("background: transparent;")
+        tab_bkp.setObjectName("SetPageBackup")
+        tab_bkp.setStyleSheet("QWidget#SetPageBackup { background: transparent; }")
         tb_lay = QVBoxLayout(tab_bkp)
         tb_lay.setContentsMargins(8, 6, 8, 6)
         tb_lay.setSpacing(10)
@@ -1303,7 +1312,8 @@ class SettingsDialog(QDialog):
 
             # Col 0: visibility checkbox centered
             chk_host = QWidget()
-            chk_host.setStyleSheet("background: transparent;")
+            chk_host.setObjectName("TabChkHost")
+            chk_host.setStyleSheet("QWidget#TabChkHost { background: transparent; }")
             ch_l = QHBoxLayout(chk_host)
             ch_l.setContentsMargins(0, 0, 0, 0)
             ch_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1319,11 +1329,12 @@ class SettingsDialog(QDialog):
 
             # Col 2: color theme combo wrapped with vertical padding so row 0 never merges with header!
             combo_host = QWidget()
-            combo_host.setStyleSheet("background: transparent;")
+            combo_host.setObjectName("TabComboHost")
+            combo_host.setStyleSheet("QWidget#TabComboHost { background: transparent; }")
             cm_l = QHBoxLayout(combo_host)
             cm_l.setContentsMargins(6, 5, 6, 5)
             combo = QComboBox()
-            combo.setMinimumWidth(172)
+            combo.setMinimumWidth(206)
             combo.setFixedHeight(28)
             for preset in PASTEL_PRESETS:
                 combo.addItem(make_color_dot_icon(preset["dot"]), preset["name"], preset["id"])
@@ -1336,7 +1347,8 @@ class SettingsDialog(QDialog):
 
             # Col 3: clean circular palette icon button
             pal_host = QWidget()
-            pal_host.setStyleSheet("background: transparent;")
+            pal_host.setObjectName("TabPalHost")
+            pal_host.setStyleSheet("QWidget#TabPalHost { background: transparent; }")
             pl_l = QHBoxLayout(pal_host)
             pl_l.setContentsMargins(8, 4, 8, 4)
             pl_l.setAlignment(Qt.AlignmentFlag.AlignCenter)

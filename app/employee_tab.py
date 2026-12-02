@@ -4,10 +4,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from PySide6.QtCore import QAbstractTableModel, QDate, QEvent, QModelIndex, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -21,6 +23,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -33,6 +37,7 @@ from app.print_dialog import PrintPreviewDialog
 from app.table_prefs import DENSITY_ROW_HEIGHT
 from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
+from app.ui_scale import fit_dialog_to_screen
 from app.widgets import (
     FL_DISPLAY,
     ROLE_CLIENT_GROUP_PARITY,
@@ -45,6 +50,7 @@ from app.widgets import (
     ROLE_WEAR,
     ArrowTabNavigator,
     CalendarJumpButton,
+    FlowLayout,
     InlineNumberPopup,
     LiveSearchBox,
     RepairPopupButton,
@@ -281,6 +287,163 @@ class EmployeeTableModel(QAbstractTableModel):
         return None
 
 
+class BufferBatchDialog(QDialog):
+    """
+    Preview & management dialog for an active 'В работе' deferred cartridge batch.
+    Allows reviewing buffered cartridges, removing mistaken entries, continuing entry,
+    or finalizing the entire batch as one contiguous block into the journal & Google Sheets.
+    """
+
+    def __init__(
+        self,
+        org_name: str,
+        items: List[Dict[str, Any]],
+        file_id: str,
+        batch_key: str,
+        cache_db: CacheDB,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.org_name = org_name
+        self.file_id = file_id
+        self.batch_key = batch_key
+        self.cache_db = cache_db
+        self.items: List[Dict[str, Any]] = list(items)
+        self.result_action: str = ""  # "continue" | "finalize" | "cancel_batch"
+        self.was_modified: bool = False
+
+        self.setWindowTitle(f"В работе — {org_name}")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        hdr = QLabel(
+            f"<b>Отложенная партия: {org_name}</b><br>"
+            f"<span style='color:#566573;font-size:9pt;'>"
+            f"Все присвоенные номера уже закреплены за этими картриджами. "
+            f"Нажмите «Завершить партию», чтобы перенести весь блок целиком в журнал и Google Таблицу."
+            f"</span>"
+        )
+        hdr.setWordWrap(True)
+        root.addWidget(hdr)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["#", "Картридж", "№", "Вып. работа", "Мастер", "Комментарий"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        h_hdr = self.table.horizontalHeader()
+        h_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        h_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        h_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        h_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        h_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        h_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        h_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        root.addWidget(self.table, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self.btn_del_sel = QPushButton("Удалить выбранные")
+        self.btn_del_sel.setFixedHeight(30)
+        self.btn_del_sel.clicked.connect(self._delete_selected_rows)
+
+        self.btn_cancel_batch = QPushButton("Отменить партию")
+        self.btn_cancel_batch.setFixedHeight(30)
+        self.btn_cancel_batch.setStyleSheet(
+            "QPushButton { background-color: #FDEDEC; color: #922B21; border: 1px solid #F1948A; }"
+            "QPushButton:hover { background-color: #FADBD8; }"
+        )
+        self.btn_cancel_batch.clicked.connect(self._cancel_entire_batch)
+
+        self.btn_continue = QPushButton("+ Продолжить набор")
+        self.btn_continue.setFixedHeight(30)
+        self.btn_continue.clicked.connect(self._on_continue)
+
+        self.btn_finalize = QPushButton("")
+        self.btn_finalize.setObjectName("PrimaryBtn")
+        self.btn_finalize.setFixedHeight(30)
+        self.btn_finalize.clicked.connect(self._on_finalize)
+
+        btn_row.addWidget(self.btn_del_sel)
+        btn_row.addWidget(self.btn_cancel_batch)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_continue)
+        btn_row.addWidget(self.btn_finalize)
+        root.addLayout(btn_row)
+
+        self._reload_rows()
+        fit_dialog_to_screen(self, 780, 440, parent=parent, min_w=580, min_h=320)
+
+    def _reload_rows(self) -> None:
+        self.items = self.cache_db.get_buffer_items(self.file_id, self.batch_key)
+        self.table.setRowCount(len(self.items))
+        for i, it in enumerate(self.items):
+            self.table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
+            self.table.setItem(i, 1, QTableWidgetItem(str(it.get("cartridge") or "")))
+            self.table.setItem(i, 2, QTableWidgetItem(str(it.get("number") or "—")))
+            self.table.setItem(i, 3, QTableWidgetItem(str(it.get("work") or "")))
+            self.table.setItem(i, 4, QTableWidgetItem(str(it.get("master") or "")))
+            self.table.setItem(i, 5, QTableWidgetItem(str(it.get("comment") or "")))
+        cnt = len(self.items)
+        self.btn_finalize.setText(f"Завершить партию в журнал ({cnt} шт.)")
+        self.btn_finalize.setEnabled(cnt > 0)
+        self.btn_del_sel.setEnabled(cnt > 0)
+
+    def _delete_selected_rows(self) -> None:
+        sel = self.table.selectionModel()
+        if not sel:
+            return
+        rows = sorted({i.row() for i in sel.selectedRows()})
+        if not rows:
+            QMessageBox.information(self, "Удаление", "Выделите одну или несколько строк в списке.")
+            return
+        ids = [int(self.items[r]["id"]) for r in rows if 0 <= r < len(self.items)]
+        if not ids:
+            return
+        if QMessageBox.question(
+            self,
+            "Удалить из буфера",
+            f"Убрать выбранные картриджи ({len(ids)} шт.) из отложенной партии?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.cache_db.delete_buffer_items_batch(ids)
+        self.was_modified = True
+        self._reload_rows()
+        if not self.items:
+            self.result_action = "cancel_batch"
+            self.accept()
+
+    def _cancel_entire_batch(self) -> None:
+        if QMessageBox.question(
+            self,
+            "Отменить партию",
+            f"Удалить всю отложенную партию «{self.org_name}» ({len(self.items)} шт.) без записи в журнал?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.cache_db.delete_buffer_batch(self.file_id, self.batch_key)
+        self.was_modified = True
+        self.result_action = "cancel_batch"
+        self.accept()
+
+    def _on_continue(self) -> None:
+        self.result_action = "continue"
+        self.accept()
+
+    def _on_finalize(self) -> None:
+        if not self.items:
+            return
+        self.result_action = "finalize"
+        self.accept()
+
+
 class EmployeeTab(QWidget):
     """Tabbed workspace with unified controls, Excel-style Ctrl+D, 1-to-1 Физ. лицо rule, and live ⚙ settings."""
 
@@ -329,6 +492,7 @@ class EmployeeTab(QWidget):
         self.apply_table_prefs(self._table_prefs)
         self.reload_table(scroll_to_bottom=True)
         self.update_reserve_badge()
+        self._refresh_buffer_bar()
 
         app_inst = QApplication.instance()
         if app_inst is not None:
@@ -451,10 +615,21 @@ class EmployeeTab(QWidget):
         )
         self.date_edit.setToolTip("Системная дата (в таблице ставится 1 раз в начале дня)")
 
+        self.btn_submit_buffer = QPushButton("⏳ В работу")
+        self.btn_submit_buffer.setObjectName("AccentSecondaryBtn")
+        self.btn_submit_buffer.setFixedHeight(28)
+        self.btn_submit_buffer.setMinimumWidth(98)
+        self.btn_submit_buffer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_submit_buffer.setToolTip(
+            "Отложить картридж в буфер «В работе» для большой партии клиента — "
+            "потом выгрузите всю партию целиком одним блоком"
+        )
+        self.btn_submit_buffer.clicked.connect(self._submit_to_buffer)
+
         self.btn_submit = QPushButton("Добавить")
         self.btn_submit.setObjectName("TabPrimaryBtn")
         self.btn_submit.setFixedHeight(28)
-        self.btn_submit.setMinimumWidth(114)
+        self.btn_submit.setMinimumWidth(106)
         self.btn_submit.clicked.connect(self._submit_record)
 
         row3.addWidget(lbl_wear)
@@ -465,10 +640,37 @@ class EmployeeTab(QWidget):
         row3.addSpacing(6)
         row3.addWidget(lbl_date)
         row3.addWidget(self.date_edit)
+        row3.addWidget(self.btn_submit_buffer)
         row3.addWidget(self.btn_submit)
         card_lay.addLayout(row3)
 
         root.addWidget(self.form_card)
+
+        # ==================== COMPACT "В РАБОТЕ" BUFFER BAR (hidden when empty!) ====================
+        self.buffer_bar = QFrame()
+        self.buffer_bar.setObjectName("WorkBufferBar")
+        self.buffer_bar.setStyleSheet(
+            """
+            QFrame#WorkBufferBar {
+                background-color: #FEF9E7;
+                border: 1.5px solid #F5B041;
+                border-radius: 7px;
+            }
+            """
+        )
+        bb_lay = QHBoxLayout(self.buffer_bar)
+        bb_lay.setContentsMargins(10, 5, 10, 5)
+        bb_lay.setSpacing(8)
+        bb_title = QLabel("⏳ В работе:")
+        bb_title.setStyleSheet("font-weight: 700; color: #7D6608; background: transparent; border: none;")
+        self.buffer_chips_host = QWidget()
+        self.buffer_chips_host.setObjectName("BufferChipsHost")
+        self.buffer_chips_host.setStyleSheet("QWidget#BufferChipsHost { background: transparent; }")
+        self.buffer_chips_flow = FlowLayout(self.buffer_chips_host, margin=0, h_spacing=6, v_spacing=4)
+        bb_lay.addWidget(bb_title)
+        bb_lay.addWidget(self.buffer_chips_host, 1)
+        self.buffer_bar.setVisible(False)
+        root.addWidget(self.buffer_bar)
 
         # ==================== TOOLBAR ABOVE TABLE ====================
         tb = QHBoxLayout()
@@ -1178,6 +1380,7 @@ class EmployeeTab(QWidget):
         is_active = self._is_active_sheet_selected()
         self.form_card.setVisible(is_active)
         self.readonly_badge.setVisible(not is_active)
+        self._refresh_buffer_bar()
         self.btn_bill.setEnabled(is_active)
         self.btn_unbill.setEnabled(is_active)
 
@@ -1224,6 +1427,14 @@ class EmployeeTab(QWidget):
             return
         num = self.num_edit.text().strip()
         if not num:
+            return
+
+        buf_hits = self.cache_db.find_buffer_by_number(num)
+        if buf_hits:
+            bh = buf_hits[0]
+            self.status_message.emit(
+                f"⏳ Внимание: № {num} уже в буфере «В работе» ({bh.get('org') or '—'} — {bh.get('cartridge') or '—'}, {bh.get('work') or '—'})"
+            )
             return
 
         history = self.cache_db.find_history_by_number(num, limit=10)
@@ -1343,6 +1554,174 @@ class EmployeeTab(QWidget):
         if is_individual_client(org) and self._client_explicitly_chosen:
             return 1
         return 0
+
+    def _refresh_buffer_bar(self) -> None:
+        while self.buffer_chips_flow.count():
+            it = self.buffer_chips_flow.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        if not self._is_active_sheet_selected():
+            self.buffer_bar.setVisible(False)
+            return
+
+        batches = self.cache_db.get_buffer_batches(self.table_cfg["spreadsheet_id"])
+        if not batches:
+            self.buffer_bar.setVisible(False)
+            return
+
+        for b in batches:
+            bkey = str(b.get("batch_key") or "")
+            org = str(b.get("org") or "Клиент")
+            cnt = int(b.get("item_count") or 0)
+            chip = QPushButton(f"{org} ({cnt} шт.)  ▸")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setFixedHeight(26)
+            chip.setStyleSheet(
+                "QPushButton { background-color: #FFFFFF; color: #7D6608; border: 1.5px solid #D68910; "
+                "border-radius: 13px; padding: 1px 12px; font-weight: 600; font-size: 9pt; }"
+                "QPushButton:hover { background-color: #FDEBD0; color: #5D4A04; }"
+            )
+            chip.setToolTip(f"Открыть отложенную партию «{org}» ({cnt} шт.): просмотр, продолжить или завершить в журнал")
+            chip.clicked.connect(lambda _chk=False, k=bkey, o=org: self._open_buffer_batch(k, o))
+            self.buffer_chips_flow.addWidget(chip)
+
+        self.buffer_bar.setVisible(True)
+
+    def _collect_validated_form_entry(self) -> Optional[Dict[str, Any]]:
+        raw_client = self.client_box.text().strip()
+        org = FL_DISPLAY if is_individual_client(raw_client) else raw_client
+        cart = self.cart_box.text().strip()
+        is_inkjet = self._current_is_inkjet
+        num = "" if is_inkjet else self.num_edit.text().strip()
+        master = str(self.config.get("current_master", "Костя")).strip()
+        date_str = self.date_edit.date().toString("dd.MM.yyyy")
+        wear = self.wear_selector.value()
+        comment = self.comment_edit.text().strip()
+        work_text, details = self._build_work_payload()
+
+        if not org:
+            QMessageBox.warning(self, "Проверка", "Укажите клиента (или выберите «Физ. лицо» в списке).")
+            return None
+        if not cart:
+            QMessageBox.warning(self, "Проверка", "Укажите модель картриджа.")
+            return None
+        if not work_text:
+            QMessageBox.warning(self, "Проверка", "Отметьте хотя бы один вид выполненной работы.")
+            return None
+
+        return {
+            "org": org,
+            "cartridge": cart,
+            "number": num,
+            "work": work_text,
+            "master": master,
+            "date_str": date_str,
+            "wear": wear,
+            "comment": comment,
+            "details_json": json.dumps(details, ensure_ascii=False),
+            "is_inkjet": is_inkjet,
+        }
+
+    def _submit_to_buffer(self) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        entry = self._collect_validated_form_entry()
+        if not entry:
+            return
+        org = entry["org"]
+        bkey = _norm_org_key(org)
+        item = dict(entry)
+        item["file_id"] = self.table_cfg["spreadsheet_id"]
+        item["file_name"] = self.table_cfg["name"]
+        item["sheet_name"] = self.active_year
+        item["batch_key"] = bkey
+
+        self.cache_db.add_buffer_item(item)
+        self._duplicate_mode = False
+        self._client_explicitly_chosen = False
+        self._reset_after_add()
+        self.reload_autocomplete()
+        self._refresh_buffer_bar()
+        total_in_batch = len(self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], bkey))
+        self.status_message.emit(
+            f"⏳ Отложено в буфер «{org}» ({total_in_batch} шт.) — можно обслужить другого клиента или продолжить партию"
+        )
+
+    def _open_buffer_batch(self, batch_key: str, org_name: str) -> None:
+        items = self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], batch_key)
+        if not items:
+            self._refresh_buffer_bar()
+            return
+        dlg = BufferBatchDialog(
+            org_name=org_name,
+            items=items,
+            file_id=self.table_cfg["spreadsheet_id"],
+            batch_key=batch_key,
+            cache_db=self.cache_db,
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.result_action == "continue":
+            self.client_box.setText(org_name)
+            self._client_explicitly_chosen = False
+            self.cart_box.setFocus()
+            self.status_message.emit(f"Продолжаем партию «{org_name}» — добавляйте следующие картриджи через «⏳ В работу»")
+        elif dlg.result_action == "finalize":
+            self._finalize_buffer_batch(batch_key, org_name)
+        if dlg.was_modified or dlg.result_action in ("cancel_batch", "finalize"):
+            self._refresh_buffer_bar()
+
+    def _finalize_buffer_batch(self, batch_key: str, org_name: str) -> None:
+        items = self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], batch_key)
+        if not items:
+            return
+        finish_date = self.date_edit.date().toString("dd.MM.yyyy")
+        created_records: List[Dict[str, Any]] = []
+
+        for idx, it in enumerate(items):
+            org = str(it.get("org") or org_name).strip()
+            org_exp = 1 if idx == 0 else 0
+            rec = {
+                "file_id": self.table_cfg["spreadsheet_id"],
+                "file_name": self.table_cfg["name"],
+                "sheet_name": self.active_year,
+                "org": org,
+                "org_explicit": org_exp,
+                "cartridge": str(it.get("cartridge") or ""),
+                "number": str(it.get("number") or ""),
+                "work": str(it.get("work") or ""),
+                "master": str(it.get("master") or str(self.config.get("current_master", "Костя"))),
+                "date_str": finish_date,
+                "wear": int(it.get("wear") or 0),
+                "comment": str(it.get("comment") or ""),
+                "billed": False,
+                "details_json": str(it.get("details_json") or ""),
+                "is_inkjet": bool(it.get("is_inkjet")),
+            }
+            local_id = self.cache_db.insert_local_record(rec, pending=True)
+            self.cache_db.enqueue_op(
+                op_type="add_record",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=self.active_year,
+                local_record_id=local_id,
+                payload=rec,
+            )
+            rec_id_copy = dict(rec)
+            rec_id_copy["id"] = local_id
+            created_records.append(rec_id_copy)
+
+        self.cache_db.delete_buffer_batch(self.table_cfg["spreadsheet_id"], batch_key)
+        self._log_audit_events(created_records, f"Завершил партию ({len(created_records)} шт.)")
+        self._refresh_buffer_bar()
+        self.reload_autocomplete()
+        self.reload_table(scroll_to_bottom=True)
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
+        self.status_message.emit(
+            f"Партия «{org_name}» ({len(created_records)} шт.) перенесена в журнал одним блоком"
+        )
 
     def _submit_record(self) -> None:
         if not self._is_active_sheet_selected():

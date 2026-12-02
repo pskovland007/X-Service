@@ -274,7 +274,8 @@ class CatalogTab(QWidget):
 
         # ---- Per-cartridge consumable selector (visible ONLY in 'Картриджи'!) ----
         self.model_part_host = QWidget()
-        self.model_part_host.setStyleSheet("background: transparent;")
+        self.model_part_host.setObjectName("CatModelPartHost")
+        self.model_part_host.setStyleSheet("QWidget#CatModelPartHost { background: transparent; }")
         mp_lay = QVBoxLayout(self.model_part_host)
         mp_lay.setContentsMargins(0, 2, 0, 0)
         mp_lay.setSpacing(4)
@@ -289,7 +290,8 @@ class CatalogTab(QWidget):
 
         # ---- Price & COGS inputs (visible in 'Картриджи' and 'Работы (Принтеры)' ONLY!) ----
         self.price_host = QWidget()
-        self.price_host.setStyleSheet("background: transparent;")
+        self.price_host.setObjectName("CatPriceHost")
+        self.price_host.setStyleSheet("QWidget#CatPriceHost { background: transparent; }")
         p_lay = QHBoxLayout(self.price_host)
         p_lay.setContentsMargins(0, 0, 0, 0)
         p_lay.setSpacing(8)

@@ -1895,7 +1895,8 @@ class PrinterWorksPopupButton(QWidget):
         self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         self._list_host = QWidget()
-        self._list_host.setStyleSheet("background: transparent;")
+        self._list_host.setObjectName("PrnWorksListHost")
+        self._list_host.setStyleSheet("QWidget#PrnWorksListHost { background: transparent; }")
         self._list_lay = QVBoxLayout(self._list_host)
         self._list_lay.setContentsMargins(0, 0, 4, 0)
         self._list_lay.setSpacing(4)

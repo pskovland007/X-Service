@@ -1393,12 +1393,14 @@ class MainWindow(QMainWindow):
         if rows:
             QTimer.singleShot(25, self.search_table.scrollToBottom)
 
+        buf_cnt = self.cache_db.count_buffer_matches(self.search_edit.text())
+        buf_note = f"  (+ в буфере «В работе»: {buf_cnt})" if buf_cnt > 0 else ""
         if total > len(rows):
             self.statusBar().showMessage(
-                f"Показано последних {len(rows)} из {total:,} найденных записей".replace(",", " ")
+                (f"Показано последних {len(rows)} из {total:,} найденных записей" + buf_note).replace(",", " ")
             )
         else:
-            self.statusBar().showMessage(f"Найдено записей: {total:,}".replace(",", " "))
+            self.statusBar().showMessage((f"Найдено записей: {total:,}" + buf_note).replace(",", " "))
 
     def _update_status_indicators(self) -> None:
         st = self.cache_db.get_stats()

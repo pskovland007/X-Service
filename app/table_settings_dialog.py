@@ -66,7 +66,8 @@ class TableSettingsDialog(QDialog):
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         body = QWidget()
-        body.setStyleSheet("background: transparent;")
+        body.setObjectName("TblSetBody")
+        body.setStyleSheet("QWidget#TblSetBody { background: transparent; }")
         body_lay = QVBoxLayout(body)
         body_lay.setContentsMargins(0, 0, 4, 0)
         body_lay.setSpacing(8)
