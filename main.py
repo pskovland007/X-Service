@@ -2,6 +2,11 @@ import ctypes
 import os
 import sys
 
+# Configure native Qt scaling BEFORE creating QApplication (instant, zero runtime stylesheet lag!)
+from app.ui_scale import apply_ui_scale, build_app_stylesheet, configure_qt_scale_env
+
+_STARTUP_SCALE_PCT = configure_qt_scale_env()
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
@@ -11,7 +16,6 @@ from app.config import AppConfig
 from app.main_window import MainWindow
 from app.paths import get_icon_ico, get_icon_png
 from app.sheets_api import SheetsClient
-from app.ui_scale import apply_ui_scale, build_app_stylesheet
 from app.version import APP_NAME
 
 
@@ -61,7 +65,8 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
 
     config = AppConfig()
-    apply_ui_scale(app, int(config.get("ui_scale_pct", 100) or 100))
+    # Stylesheet stays at clean 100% — Qt scales everything natively via QT_SCALE_FACTOR!
+    apply_ui_scale(app, 100)
 
     app_icon = load_app_icon()
     if not app_icon.isNull():

@@ -26,13 +26,17 @@ from app.config import AppConfig
 class CatalogTab(QWidget):
     """
     Unified 3-panel 'Справочники' editor inside Settings:
-      - Left: Section selector with live item counts
-      - Center: Unified searchable table supporting Ctrl/Shift multi-select
-      - Right: Context-specific editor & bulk action panel (bulk delete, merge duplicates, price/COGS)
+      - Lazy-initialized on first open + fast display cap (400 rows, expandable) for instant UI response
+      - 'Расходные материалы': Name + Category (Laser / Inkjet) only
+      - 'Картриджи': Model + Type + Per-cartridge consumable Price & COGS editor
+      - 'Работы (Принтеры)': Work name + Guide Price & COGS
+      - 'Клиенты': Ctrl/Shift multi-select, bulk delete & merge duplicates
     """
 
     catalog_changed = Signal()
     toners_changed = Signal()
+
+    DEFAULT_DISPLAY_LIMIT = 400
 
     SECTIONS = [
         ("models", "Картриджи"),
@@ -46,22 +50,29 @@ class CatalogTab(QWidget):
         super().__init__(parent)
         self.cache_db = cache_db
         self.config = config
-        self._active_section: str = "orgs"
+        self._active_section: str = "models"
         self._sec_buttons: Dict[str, QPushButton] = {}
         self._sec_badges: Dict[str, QLabel] = {}
         self._current_rows: List[Dict[str, Any]] = []
+        self._initialized_data: bool = False
+        self._show_all_rows: bool = False
 
         self._build_ui()
-        self.refresh_all()
+
+    def ensure_loaded(self) -> None:
+        if not self._initialized_data:
+            self._initialized_data = True
+            self.refresh_all()
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(10)
 
+        # ==================== LEFT PANE: Sections ====================
         left_card = QFrame()
         left_card.setObjectName("CatLeftPane")
-        left_card.setFixedWidth(228)
+        left_card.setFixedWidth(226)
         left_card.setStyleSheet(
             """
             QFrame#CatLeftPane {
@@ -90,7 +101,7 @@ class CatalogTab(QWidget):
             lbl_txt = QLabel(label)
             lbl_txt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             lbl_txt.setStyleSheet("background: transparent; border: none; font-weight: 600;")
-            badge = QLabel("0")
+            badge = QLabel("—")
             badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge.setMinimumWidth(36)
@@ -126,12 +137,13 @@ class CatalogTab(QWidget):
 
         root.addWidget(left_card)
 
+        # ==================== CENTER PANE: Unified Table ====================
         center_lay = QVBoxLayout()
         center_lay.setSpacing(6)
 
         c_top = QHBoxLayout()
         c_top.setSpacing(8)
-        self.sec_title_lbl = QLabel("Клиенты")
+        self.sec_title_lbl = QLabel("Картриджи")
         self.sec_title_lbl.setStyleSheet("font-size: 12pt; font-weight: 700; color: #1C2833;")
         self.sel_pill_lbl = QLabel("")
         self.sel_pill_lbl.setVisible(False)
@@ -150,11 +162,16 @@ class CatalogTab(QWidget):
         self.search_edit.setFixedHeight(28)
         self.search_edit.setPlaceholderText("Поиск по разделу...")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(lambda _t: self._populate_table())
+        self.search_edit.textChanged.connect(self._on_search_changed)
         self.count_lbl = QLabel("0")
         self.count_lbl.setStyleSheet("color: #566573; font-size: 9pt; font-weight: 600;")
+        self.btn_show_all = QPushButton("Показать все")
+        self.btn_show_all.setFixedHeight(26)
+        self.btn_show_all.setVisible(False)
+        self.btn_show_all.clicked.connect(self._expand_all_rows)
         srch_row.addWidget(self.search_edit, 1)
         srch_row.addWidget(self.count_lbl)
+        srch_row.addWidget(self.btn_show_all)
         center_lay.addLayout(srch_row)
 
         self.table = QTableWidget(0, 2)
@@ -164,6 +181,9 @@ class CatalogTab(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         self.table.setStyleSheet(
             """
             QTableWidget {
@@ -185,9 +205,10 @@ class CatalogTab(QWidget):
 
         root.addLayout(center_lay, 1)
 
+        # ==================== RIGHT PANE: Contextual Editor & Actions ====================
         right_card = QFrame()
         right_card.setObjectName("CatRightPane")
-        right_card.setFixedWidth(266)
+        right_card.setFixedWidth(274)
         right_card.setStyleSheet(
             """
             QFrame#CatRightPane {
@@ -199,7 +220,7 @@ class CatalogTab(QWidget):
         )
         r_lay = QVBoxLayout(right_card)
         r_lay.setContentsMargins(12, 10, 12, 10)
-        r_lay.setSpacing(8)
+        r_lay.setSpacing(7)
 
         self.ed_header_lbl = QLabel("ДЕЙСТВИЯ")
         self.ed_header_lbl.setStyleSheet("font-size: 8.8pt; font-weight: 700; color: #1B4F72;")
@@ -207,11 +228,11 @@ class CatalogTab(QWidget):
 
         self.ed_sel_info = QLabel("Выберите строку или несколько (Ctrl / Shift)")
         self.ed_sel_info.setWordWrap(True)
-        self.ed_sel_info.setStyleSheet("font-size: 8.8pt; color: #566573;")
+        self.ed_sel_info.setStyleSheet("font-size: 8.6pt; color: #566573;")
         r_lay.addWidget(self.ed_sel_info)
 
         self.btn_del_sel = QPushButton("Удалить выбранные")
-        self.btn_del_sel.setFixedHeight(32)
+        self.btn_del_sel.setFixedHeight(30)
         self.btn_del_sel.setStyleSheet(
             "QPushButton { background-color: #FDEDEC; color: #922B21; border: 1px solid #F1948A; font-weight: 600; }"
             "QPushButton:hover { background-color: #FADBD8; }"
@@ -220,8 +241,8 @@ class CatalogTab(QWidget):
         self.btn_del_sel.clicked.connect(self._delete_selected)
         r_lay.addWidget(self.btn_del_sel)
 
-        self.btn_ctx_bulk = QPushButton("Объединить дубли...")
-        self.btn_ctx_bulk.setFixedHeight(32)
+        self.btn_ctx_bulk = QPushButton("Переключить Лазер ↔ Стр.")
+        self.btn_ctx_bulk.setFixedHeight(30)
         self.btn_ctx_bulk.setStyleSheet(
             "QPushButton { background-color: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; font-weight: 600; }"
             "QPushButton:hover { background-color: #D6EAF8; }"
@@ -247,9 +268,26 @@ class CatalogTab(QWidget):
         self.lbl_type.setStyleSheet("font-size: 8.8pt; font-weight: 600; color: #34495E;")
         self.ed_type_combo = QComboBox()
         self.ed_type_combo.setFixedHeight(28)
+        self.ed_type_combo.currentIndexChanged.connect(self._on_type_combo_changed)
         r_lay.addWidget(self.lbl_type)
         r_lay.addWidget(self.ed_type_combo)
 
+        # ---- Per-cartridge consumable selector (visible ONLY in 'Картриджи'!) ----
+        self.model_part_host = QWidget()
+        self.model_part_host.setStyleSheet("background: transparent;")
+        mp_lay = QVBoxLayout(self.model_part_host)
+        mp_lay.setContentsMargins(0, 2, 0, 0)
+        mp_lay.setSpacing(4)
+        lbl_mp = QLabel("Расходник / услуга для этой модели:")
+        lbl_mp.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #1B4F72;")
+        self.ed_model_part_combo = QComboBox()
+        self.ed_model_part_combo.setFixedHeight(28)
+        self.ed_model_part_combo.currentTextChanged.connect(self._load_selected_model_part_price)
+        mp_lay.addWidget(lbl_mp)
+        mp_lay.addWidget(self.ed_model_part_combo)
+        r_lay.addWidget(self.model_part_host)
+
+        # ---- Price & COGS inputs (visible in 'Картриджи' and 'Работы (Принтеры)' ONLY!) ----
         self.price_host = QWidget()
         self.price_host.setStyleSheet("background: transparent;")
         p_lay = QHBoxLayout(self.price_host)
@@ -281,6 +319,16 @@ class CatalogTab(QWidget):
         p_lay.addLayout(c1, 1)
         p_lay.addLayout(c2, 1)
         r_lay.addWidget(self.price_host)
+
+        # Summary of configured prices for the currently selected cartridge model
+        self.model_prices_summary = QLabel("")
+        self.model_prices_summary.setWordWrap(True)
+        self.model_prices_summary.setStyleSheet(
+            "font-size: 8.2pt; color: #566573; background: #FFFFFF; "
+            "border: 1px solid #E5E8E8; border-radius: 5px; padding: 5px 7px;"
+        )
+        self.model_prices_summary.setVisible(False)
+        r_lay.addWidget(self.model_prices_summary)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
@@ -328,12 +376,70 @@ class CatalogTab(QWidget):
 
     def _select_section(self, key: str) -> None:
         self._active_section = key
+        self._show_all_rows = False
         self._style_section_buttons()
         self.search_edit.blockSignals(True)
         self.search_edit.clear()
         self.search_edit.blockSignals(False)
         self._configure_right_pane_for_section()
         self._populate_table()
+
+    def _on_search_changed(self, _text: str) -> None:
+        self._show_all_rows = False
+        self._populate_table()
+
+    def _expand_all_rows(self) -> None:
+        self._show_all_rows = True
+        self._populate_table()
+
+    def _populate_model_parts_combo(self, is_inkjet: bool) -> None:
+        cur = self.ed_model_part_combo.currentText()
+        items = ["Заправка"]
+        if is_inkjet:
+            items.extend(list(self.config.get("inkjet_parts") or ["Промывка", "Прокачка", "Чип"]))
+        else:
+            items.append("Чип")
+            for p in list(self.config.get("repair_parts") or []):
+                if p not in items:
+                    items.append(p)
+        self.ed_model_part_combo.blockSignals(True)
+        self.ed_model_part_combo.clear()
+        self.ed_model_part_combo.addItems(items)
+        idx = self.ed_model_part_combo.findText(cur)
+        self.ed_model_part_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.ed_model_part_combo.blockSignals(False)
+
+    def _on_type_combo_changed(self, _idx: int) -> None:
+        if self._active_section == "models":
+            self._populate_model_parts_combo(bool(self.ed_type_combo.currentData()))
+            self._load_selected_model_part_price()
+
+    def _load_selected_model_part_price(self, *_args) -> None:
+        if self._active_section != "models":
+            return
+        model_nm = self.ed_name.text().strip()
+        part_nm = self.ed_model_part_combo.currentText().strip()
+        pmap = self.config.get_model_part_prices(model_nm) if model_nm else {}
+        vals = pmap.get(part_nm) or {"price": 0, "cogs": 0}
+        self.ed_price.setValue(int(vals.get("price") or 0))
+        self.ed_cogs.setValue(int(vals.get("cogs") or 0))
+        self._refresh_model_prices_summary(pmap)
+
+    def _refresh_model_prices_summary(self, pmap: Dict[str, Dict[str, int]]) -> None:
+        if self._active_section != "models":
+            self.model_prices_summary.setVisible(False)
+            return
+        if not pmap:
+            self.model_prices_summary.setText("Цены расходников для этой модели пока не заданы.")
+            self.model_prices_summary.setVisible(True)
+            return
+        lines = []
+        for nm, vals in pmap.items():
+            p = int(vals.get("price") or 0)
+            c = int(vals.get("cogs") or 0)
+            lines.append(f"<b>{nm}:</b> {p} ₽ (себ. {c} ₽)")
+        self.model_prices_summary.setText("<br>".join(lines[:6]) + ("<br>…" if len(lines) > 6 else ""))
+        self.model_prices_summary.setVisible(True)
 
     def _configure_right_pane_for_section(self) -> None:
         sec = self._active_section
@@ -344,10 +450,12 @@ class CatalogTab(QWidget):
         self.ed_name.clear()
         self.ed_price.setValue(0)
         self.ed_cogs.setValue(0)
+        self.model_prices_summary.setVisible(False)
 
         if sec == "orgs":
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
             self.price_host.setVisible(False)
             self.btn_ctx_bulk.setVisible(True)
             self.btn_ctx_bulk.setText("Объединить дубли...")
@@ -356,37 +464,48 @@ class CatalogTab(QWidget):
             self.lbl_type.setVisible(True)
             self.lbl_type.setText("Тип картриджа:")
             self.ed_type_combo.setVisible(True)
+            self.ed_type_combo.blockSignals(True)
             self.ed_type_combo.clear()
             self.ed_type_combo.addItem("Лазерный (с №)", False)
             self.ed_type_combo.addItem("Струйный (без №)", True)
-            self.price_host.setVisible(False)
+            self.ed_type_combo.blockSignals(False)
+            self._populate_model_parts_combo(False)
+            self.model_part_host.setVisible(True)
+            self.price_host.setVisible(True)
             self.btn_ctx_bulk.setVisible(True)
             self.btn_ctx_bulk.setText("Переключить Лазер ↔ Стр.")
             self.ed_name.setPlaceholderText("Например: HP 85A или PG-445...")
         elif sec == "parts":
+            # ONLY Name + Category (Laser / Inkjet), NO Price/COGS!
             self.lbl_type.setVisible(True)
-            self.lbl_type.setText("Категория:")
+            self.lbl_type.setText("Принадлежность:")
             self.ed_type_combo.setVisible(True)
+            self.ed_type_combo.blockSignals(True)
             self.ed_type_combo.clear()
-            self.ed_type_combo.addItem("Лазерные (ремонт)", "repair_parts")
-            self.ed_type_combo.addItem("Струйные (работы)", "inkjet_parts")
-            self.price_host.setVisible(True)
+            self.ed_type_combo.addItem("Лазерный", "repair_parts")
+            self.ed_type_combo.addItem("Струйный", "inkjet_parts")
+            self.ed_type_combo.blockSignals(False)
+            self.model_part_host.setVisible(False)
+            self.price_host.setVisible(False)
             self.btn_ctx_bulk.setVisible(False)
             self.ed_name.setPlaceholderText("Например: Барабан, Ракель...")
         elif sec == "printer_works":
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
             self.price_host.setVisible(True)
             self.btn_ctx_bulk.setVisible(False)
             self.ed_name.setPlaceholderText("Например: ТО, Замена печки...")
         else:
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
             self.price_host.setVisible(False)
             self.btn_ctx_bulk.setVisible(False)
             self.ed_name.setPlaceholderText("Название тонера...")
 
     def refresh_all(self) -> None:
+        self._initialized_data = True
         self._update_section_badges()
         self._configure_right_pane_for_section()
         self._populate_table()
@@ -402,6 +521,17 @@ class CatalogTab(QWidget):
         for k, v in counts.items():
             if k in self._sec_badges:
                 self._sec_badges[k].setText(f"{v:,}".replace(",", " "))
+
+    def _format_model_price_col(self, model_name: str) -> str:
+        pmap = self.config.get_model_part_prices(model_name)
+        if not pmap:
+            return "—"
+        if "Заправка" in pmap:
+            z = pmap["Заправка"]
+            base = f"{z['price']} / {z['cogs']} ₽"
+            extra = len(pmap) - 1
+            return f"{base} (+{extra})" if extra > 0 else base
+        return f"Задано: {len(pmap)}"
 
     def _populate_table(self) -> None:
         sec = self._active_section
@@ -420,21 +550,25 @@ class CatalogTab(QWidget):
             total_cnt = len(all_m)
             for mod, is_ink, cnt in all_m:
                 if not q or q in mod.lower():
-                    rows.append({"name": mod, "is_inkjet": bool(is_ink), "col2": "Струйный" if is_ink else "Лазерный", "col3": str(cnt)})
-            headers = ["Модель картриджа", "Тип", "Записей"]
+                    rows.append({
+                        "name": mod,
+                        "is_inkjet": bool(is_ink),
+                        "col2": "Струйный" if is_ink else "Лазерный",
+                        "col3": self._format_model_price_col(mod),
+                        "col4": str(cnt),
+                    })
+            headers = ["Модель картриджа", "Тип", "Цена / Себест.", "Записей"]
         elif sec == "parts":
             r_parts = list(self.config.get("repair_parts") or [])
             i_parts = list(self.config.get("inkjet_parts") or [])
             total_cnt = len(r_parts) + len(i_parts)
             for nm in r_parts:
                 if not q or q in nm.lower():
-                    pr = self.config.get_item_pricing("part_prices", nm)
-                    rows.append({"name": nm, "list_key": "repair_parts", "col2": "Лазерный", "price": pr["price"], "cogs": pr["cogs"]})
+                    rows.append({"name": nm, "list_key": "repair_parts", "col2": "Лазерный"})
             for nm in i_parts:
                 if not q or q in nm.lower():
-                    pr = self.config.get_item_pricing("part_prices", nm)
-                    rows.append({"name": nm, "list_key": "inkjet_parts", "col2": "Струйный", "price": pr["price"], "cogs": pr["cogs"]})
-            headers = ["Расходник / деталь", "Категория", "Цена (₽)", "Себест. (₽)"]
+                    rows.append({"name": nm, "list_key": "inkjet_parts", "col2": "Струйный"})
+            headers = ["Расходник / деталь", "Тип"]
         elif sec == "printer_works":
             works = list(self.config.get("printer_works") or [])
             total_cnt = len(works)
@@ -451,19 +585,24 @@ class CatalogTab(QWidget):
                     rows.append({"name": nm})
             headers = ["Название тонера"]
 
-        self._current_rows = rows
+        matched_cnt = len(rows)
+        truncated = (not q) and (not self._show_all_rows) and (matched_cnt > self.DEFAULT_DISPLAY_LIMIT)
+        visible_rows = rows[: self.DEFAULT_DISPLAY_LIMIT] if truncated else rows
+
+        self._current_rows = visible_rows
+        self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
         self.table.clear()
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
-        self.table.setRowCount(len(rows))
+        self.table.setRowCount(len(visible_rows))
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for c in range(1, len(headers)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
 
-        for r_i, item in enumerate(rows):
+        for r_i, item in enumerate(visible_rows):
             self.table.setItem(r_i, 0, QTableWidgetItem(item["name"]))
             if sec == "orgs":
                 it1 = QTableWidgetItem(item["col2"])
@@ -473,15 +612,12 @@ class CatalogTab(QWidget):
                 self.table.setItem(r_i, 1, QTableWidgetItem(item["col2"]))
                 it2 = QTableWidgetItem(item["col3"])
                 it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-                self.table.setItem(r_i, 2, it2)
-            elif sec == "parts":
-                self.table.setItem(r_i, 1, QTableWidgetItem(item["col2"]))
-                it2 = QTableWidgetItem(str(item["price"]) if item["price"] > 0 else "—")
-                it3 = QTableWidgetItem(str(item["cogs"]) if item["cogs"] > 0 else "—")
-                it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                it3 = QTableWidgetItem(item["col4"])
                 it3.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
                 self.table.setItem(r_i, 2, it2)
                 self.table.setItem(r_i, 3, it3)
+            elif sec == "parts":
+                self.table.setItem(r_i, 1, QTableWidgetItem(item["col2"]))
             elif sec == "printer_works":
                 it1 = QTableWidgetItem(str(item["price"]) if item["price"] > 0 else "—")
                 it2 = QTableWidgetItem(str(item["cogs"]) if item["cogs"] > 0 else "—")
@@ -491,7 +627,14 @@ class CatalogTab(QWidget):
                 self.table.setItem(r_i, 2, it2)
 
         self.table.blockSignals(False)
-        self.count_lbl.setText(f"{len(rows)} / {total_cnt}")
+        self.table.setUpdatesEnabled(True)
+
+        if truncated:
+            self.count_lbl.setText(f"Топ {len(visible_rows)} из {total_cnt:,}".replace(",", " "))
+            self.btn_show_all.setVisible(True)
+        else:
+            self.count_lbl.setText(f"{matched_cnt:,} / {total_cnt:,}".replace(",", " "))
+            self.btn_show_all.setVisible(False)
         self._on_selection_changed()
 
     def _selected_row_dicts(self) -> List[Dict[str, Any]]:
@@ -529,16 +672,21 @@ class CatalogTab(QWidget):
             row = sel[0]
             self.ed_name.setText(row["name"])
             if sec == "models":
-                self.ed_type_combo.setCurrentIndex(1 if row.get("is_inkjet") else 0)
+                is_ink = bool(row.get("is_inkjet"))
+                self.ed_type_combo.blockSignals(True)
+                self.ed_type_combo.setCurrentIndex(1 if is_ink else 0)
+                self.ed_type_combo.blockSignals(False)
+                self._populate_model_parts_combo(is_ink)
+                self._load_selected_model_part_price()
             elif sec == "parts":
                 idx = self.ed_type_combo.findData(row.get("list_key", "repair_parts"))
                 if idx >= 0:
                     self.ed_type_combo.setCurrentIndex(idx)
-                self.ed_price.setValue(int(row.get("price") or 0))
-                self.ed_cogs.setValue(int(row.get("cogs") or 0))
             elif sec == "printer_works":
                 self.ed_price.setValue(int(row.get("price") or 0))
                 self.ed_cogs.setValue(int(row.get("cogs") or 0))
+        elif sec == "models":
+            self.model_prices_summary.setVisible(False)
 
     def _add_item(self) -> None:
         sec = self._active_section
@@ -552,10 +700,12 @@ class CatalogTab(QWidget):
             self.cache_db.upsert_org(name)
         elif sec == "models":
             self.cache_db.upsert_model(name, bool(self.ed_type_combo.currentData()))
+            part_nm = self.ed_model_part_combo.currentText().strip()
+            if part_nm and (self.ed_price.value() > 0 or self.ed_cogs.value() > 0):
+                self.config.set_model_part_price(name, part_nm, self.ed_price.value(), self.ed_cogs.value())
         elif sec == "parts":
             lk = str(self.ed_type_combo.currentData() or "repair_parts")
             self.config.add_unique_list_item(lk, name)
-            self.config.set_item_pricing("part_prices", name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
         elif sec == "printer_works":
             self.config.add_unique_list_item("printer_works", name)
@@ -588,6 +738,11 @@ class CatalogTab(QWidget):
             self.cache_db.rename_org(old_name, new_name)
         elif sec == "models":
             self.cache_db.rename_model(old_name, new_name, bool(self.ed_type_combo.currentData()))
+            if old_name != new_name:
+                self.config.rename_model_part_prices(old_name, new_name, autosave=False)
+            part_nm = self.ed_model_part_combo.currentText().strip()
+            if part_nm:
+                self.config.set_model_part_price(new_name, part_nm, self.ed_price.value(), self.ed_cogs.value())
         elif sec == "parts":
             old_lk = old_row.get("list_key", "repair_parts")
             new_lk = str(self.ed_type_combo.currentData() or old_lk)
@@ -596,9 +751,6 @@ class CatalogTab(QWidget):
             else:
                 self.config.delete_list_item(old_lk, old_name)
                 self.config.add_unique_list_item(new_lk, new_name)
-            if old_name != new_name:
-                self.config.delete_item_pricing("part_prices", old_name, autosave=False)
-            self.config.set_item_pricing("part_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
         elif sec == "printer_works":
             self.config.rename_list_item("printer_works", old_name, new_name)
@@ -612,6 +764,12 @@ class CatalogTab(QWidget):
 
         self._update_section_badges()
         self._populate_table()
+        # Re-select saved model so user can immediately enter price for the next consumable!
+        if sec == "models":
+            for r_i, r_obj in enumerate(self._current_rows):
+                if r_obj["name"].lower() == new_name.lower():
+                    self.table.selectRow(r_i)
+                    break
         self.catalog_changed.emit()
 
     def _delete_selected(self) -> None:
@@ -637,10 +795,12 @@ class CatalogTab(QWidget):
             self.cache_db.delete_orgs_batch([r["name"] for r in sel])
         elif sec == "models":
             self.cache_db.delete_models_batch([r["name"] for r in sel])
+            for r in sel:
+                self.config.delete_model_part_prices(r["name"], autosave=False)
+            self.config.save()
         elif sec == "parts":
             for r in sel:
                 self.config.delete_list_item(r.get("list_key", "repair_parts"), r["name"])
-                self.config.delete_item_pricing("part_prices", r["name"])
             self.toners_changed.emit()
         elif sec == "printer_works":
             for r in sel:

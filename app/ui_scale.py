@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 import base64
 import tempfile
 from pathlib import Path
@@ -499,3 +503,45 @@ def fit_dialog_to_screen(
     x = avail.x() + max(0, (avail.width() - final_w) // 2)
     y = avail.y() + max(0, (avail.height() - final_h) // 2)
     dlg.move(x, y)
+
+
+def read_saved_ui_scale_pct() -> int:
+    """Lightweight pre-QApplication reader for ui_scale_pct from config.json."""
+    try:
+        from app.paths import get_config_path
+        cfg_path = get_config_path()
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return clamp_ui_scale_pct(int(data.get("ui_scale_pct", 100) or 100))
+    except Exception:
+        pass
+    return 100
+
+
+def configure_qt_scale_env() -> int:
+    """Must be called BEFORE QApplication() — enables crisp native Qt scaling with zero runtime freeze."""
+    pct = read_saved_ui_scale_pct()
+    os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "0"
+    if pct == 100:
+        os.environ.pop("QT_SCALE_FACTOR", None)
+    else:
+        os.environ["QT_SCALE_FACTOR"] = f"{pct / 100.0:.2f}"
+    return pct
+
+
+def relaunch_application() -> bool:
+    """Spawns a clean new instance of X-Service (handles PyInstaller --onefile env cleanly)."""
+    try:
+        env = dict(os.environ)
+        for k in list(env.keys()):
+            if k in ("_MEIPASS2", "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR") or k.startswith("_PYI_"):
+                env.pop(k, None)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable] + list(sys.argv[1:])
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0])] + list(sys.argv[1:])
+        subprocess.Popen(cmd, env=env, close_fds=False)
+        return True
+    except Exception:
+        return False

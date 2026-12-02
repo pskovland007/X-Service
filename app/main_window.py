@@ -51,7 +51,7 @@ from app.sheets_api import SheetsClient
 from app.table_prefs import DENSITY_ROW_HEIGHT
 from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
-from app.ui_scale import apply_ui_scale, clamp_ui_scale_pct
+from app.ui_scale import clamp_ui_scale_pct, relaunch_application
 from app.updater import UpdateCheckerThread, apply_update_and_restart, apply_update_silently_on_exit
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
@@ -680,7 +680,7 @@ class MainWindow(QMainWindow):
         tab_strip_lay.setContentsMargins(0, 0, 0, 0)
         tab_strip_lay.setSpacing(0)
 
-        tab_bar_qss = self._build_tab_bar_qss(int(self.config.get("ui_scale_pct", 100) or 100))
+        tab_bar_qss = self._build_tab_bar_qss(100)
 
         self.left_tab_bar = _CleanTabBar()
         self.left_tab_bar.setMovable(True)
@@ -995,12 +995,15 @@ class MainWindow(QMainWindow):
             }}
         """
 
-    def _apply_ui_scale_live(self, pct: int) -> None:
-        clean = apply_ui_scale(QApplication.instance(), pct)
-        qss = self._build_tab_bar_qss(clean)
-        self.left_tab_bar.setStyleSheet(qss)
-        self.right_tab_bar.setStyleSheet(qss)
-        self._set_tab_bars_active_side(self._active_side)
+    def _restart_for_ui_scale(self) -> None:
+        self._restart_triggered = True
+        try:
+            self.close()
+        except Exception:
+            pass
+        if relaunch_application():
+            QApplication.quit()
+            QTimer.singleShot(400, lambda: os._exit(0))
 
     def _configure_sync_timer(self) -> None:
         mode = str(self.config.get("sync_mode", "lazy") or "lazy")
@@ -1794,10 +1797,11 @@ class MainWindow(QMainWindow):
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
-        dlg.ui_scale_changed.connect(self._apply_ui_scale_live)
         res = dlg.exec()
+        if getattr(dlg, "restart_requested", False):
+            self._restart_for_ui_scale()
+            return
         if res or dlg.catalog_was_modified:
-            self._apply_ui_scale_live(int(self.config.get("ui_scale_pct", 100) or 100))
             self._configure_sync_timer()
             self._populate_masters()
             self._rebuild_tabs()

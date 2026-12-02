@@ -42,9 +42,9 @@ from app.paths import get_app_dir, get_backups_dir
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
 from app.updater import UpdateCheckerThread
-from app.ui_scale import clamp_ui_scale_pct, fit_dialog_to_screen
+from app.ui_scale import clamp_ui_scale_pct, fit_dialog_to_screen, relaunch_application
 from app.version import APP_VERSION
-from app.widgets import FlowLayout, make_color_dot_icon
+from app.widgets import FlowLayout, make_color_dot_icon, make_palette_icon
 
 
 class ArchiveLoadWorker(QThread):
@@ -224,6 +224,7 @@ class SettingsDialog(QDialog):
         self.catalog_was_modified = False
         self._initial_ui_scale = clamp_ui_scale_pct(int(config.get("ui_scale_pct", 100) or 100))
         self._applied_ui_scale = self._initial_ui_scale
+        self.restart_requested = False
         self._nav_buttons: List[QPushButton] = []
 
         self.setWindowTitle("Настройки X-Сервис")
@@ -344,6 +345,7 @@ class SettingsDialog(QDialog):
         btn_scale_apply = QPushButton("Применить")
         btn_scale_apply.setObjectName("PrimaryBtn")
         btn_scale_apply.setFixedWidth(96)
+        btn_scale_apply.setToolTip("Сохранить масштаб и быстро перезапустить программу (без зависаний)")
         btn_scale_apply.clicked.connect(self._apply_ui_scale_button)
 
         btn_scale_reset = QPushButton("100%")
@@ -453,9 +455,33 @@ class SettingsDialog(QDialog):
         self.tabs_colors_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.tabs_colors_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.tabs_colors_table.verticalHeader().setVisible(False)
-        self.tabs_colors_table.verticalHeader().setDefaultSectionSize(36)
+        self.tabs_colors_table.verticalHeader().setDefaultSectionSize(40)
+        self.tabs_colors_table.setAlternatingRowColors(True)
         self.tabs_colors_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.tabs_colors_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tabs_colors_table.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.tabs_colors_table.setStyleSheet(
+            """
+            QTableWidget {
+                background-color: #FFFFFF;
+                alternate-background-color: #F7FAF8;
+                border: 1px solid #CFD8DC;
+                border-radius: 6px;
+                gridline-color: #E3EAE6;
+            }
+            QTableWidget QHeaderView::section {
+                background-color: #145A32;
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 7px 10px;
+                border: none;
+                border-right: 1px solid #1E8449;
+                border-bottom: 2px solid #CFD8DC;
+            }
+            """
+        )
         tc_lay.addWidget(self.tabs_colors_table, 1)
 
         self._pages.addWidget(tab_colors_page)
@@ -647,6 +673,8 @@ class SettingsDialog(QDialog):
         fit_dialog_to_screen(self, 920, 650, parent=parent, min_w=680, min_h=480)
 
     def _switch_nav_page(self, idx: int) -> None:
+        if idx == 3:
+            self.catalog_tab.ensure_loaded()
         self._pages.setCurrentIndex(idx)
         for i, btn in enumerate(self._nav_buttons):
             is_sel = i == idx
@@ -691,12 +719,22 @@ class SettingsDialog(QDialog):
 
     def _apply_ui_scale_button(self) -> None:
         val = clamp_ui_scale_pct(int(self.ui_scale_spin.value()))
+        self._apply_draft_to_config(save=True)
+        self._initial_ui_scale = val
         self._applied_ui_scale = val
-        self.ui_scale_changed.emit(val)
+        ans = QMessageBox.question(
+            self,
+            "Масштаб интерфейса",
+            f"Масштаб {val}% сохранён. Для плавного и чёткого отображения без зависаний\n"
+            f"нужно быстро перезапустить программу (1–2 сек.). Перезапустить сейчас?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.restart_requested = True
+            self.accept()
 
     def _reset_ui_scale_100(self) -> None:
         self.ui_scale_spin.setValue(100)
-        self._apply_ui_scale_button()
 
     def _open_folder(self, folder_path: Any) -> None:
         from pathlib import Path as _P
@@ -877,7 +915,7 @@ class SettingsDialog(QDialog):
             self.tbl_widget.setItem(i, 1, theme_item)
             self.tbl_widget.setItem(i, 2, QTableWidgetItem(item["spreadsheet_id"]))
             self.tbl_widget.setItem(i, 3, QTableWidgetItem("★ Да" if item.get("is_main") else ""))
-        if hasattr(self, 'vis_tabs_flow'):
+        if hasattr(self, 'tabs_colors_table'):
             self._rebuild_tabs_and_colors_table()
 
     def _set_single_main(self, main_index: int) -> None:
@@ -1184,7 +1222,7 @@ class SettingsDialog(QDialog):
             if not applied:
                 self._tab_colors_draft[key] = {"theme": theme_id, "custom_color": custom_hex}
 
-    def _pick_tab_custom_color(self, key: str, combo: QComboBox) -> None:
+    def _pick_tab_custom_color(self, key: str, combo: QComboBox, btn_pick: Optional[QPushButton] = None) -> None:
         cur = self._tab_custom_hex.get(key) or "#3498DB"
         col = QColorDialog.getColor(QColor(cur), self, "Выберите цвет вкладки")
         if col.isValid():
@@ -1194,6 +1232,12 @@ class SettingsDialog(QDialog):
             if c_idx >= 0:
                 combo.setItemIcon(c_idx, make_color_dot_icon(hex_c))
                 combo.setCurrentIndex(c_idx)
+            if btn_pick is not None:
+                btn_pick.setStyleSheet(
+                    f"QPushButton {{ background-color: #FFFFFF; border: 2px solid {hex_c}; "
+                    f"border-radius: 14px; padding: 0px; }}"
+                    f"QPushButton:hover {{ background-color: #EAFAF1; border-color: #198744; }}"
+                )
 
     def _rebuild_tabs_and_colors_table(self) -> None:
         if self._tab_vis_checks or self._tab_color_combos:
@@ -1273,22 +1317,46 @@ class SettingsDialog(QDialog):
             it_lbl = QTableWidgetItem(label)
             self.tabs_colors_table.setItem(r_i, 1, it_lbl)
 
-            # Col 2: color theme combo
+            # Col 2: color theme combo wrapped with vertical padding so row 0 never merges with header!
+            combo_host = QWidget()
+            combo_host.setStyleSheet("background: transparent;")
+            cm_l = QHBoxLayout(combo_host)
+            cm_l.setContentsMargins(6, 5, 6, 5)
             combo = QComboBox()
-            combo.setMinimumWidth(168)
+            combo.setMinimumWidth(172)
+            combo.setFixedHeight(28)
             for preset in PASTEL_PRESETS:
                 combo.addItem(make_color_dot_icon(preset["dot"]), preset["name"], preset["id"])
             combo.addItem(make_color_dot_icon(self._tab_custom_hex[key]), "Свой цвет...", "custom")
             c_idx = combo.findData(cur_theme)
             combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+            cm_l.addWidget(combo)
             self._tab_color_combos[key] = combo
-            self.tabs_colors_table.setCellWidget(r_i, 2, combo)
+            self.tabs_colors_table.setCellWidget(r_i, 2, combo_host)
 
-            # Col 3: pick custom color button
-            btn_pick = QPushButton("Палитра...")
-            btn_pick.setFixedHeight(26)
-            btn_pick.clicked.connect(lambda _c=False, k=key, cm=combo: self._pick_tab_custom_color(k, cm))
-            self.tabs_colors_table.setCellWidget(r_i, 3, btn_pick)
+            # Col 3: clean circular palette icon button
+            pal_host = QWidget()
+            pal_host.setStyleSheet("background: transparent;")
+            pl_l = QHBoxLayout(pal_host)
+            pl_l.setContentsMargins(8, 4, 8, 4)
+            pl_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            btn_pick = QPushButton()
+            btn_pick.setFixedSize(28, 28)
+            btn_pick.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_pick.setIcon(make_palette_icon(18))
+            btn_pick.setIconSize(QSize(18, 18))
+            btn_pick.setToolTip("Выбрать свой цвет вкладки...")
+            ring_col = self._tab_custom_hex[key] if cur_theme == "custom" else "#BDC3C7"
+            btn_pick.setStyleSheet(
+                f"QPushButton {{ background-color: #FFFFFF; border: 1.5px solid {ring_col}; "
+                f"border-radius: 14px; padding: 0px; }}"
+                f"QPushButton:hover {{ background-color: #EAFAF1; border-color: #198744; }}"
+            )
+            btn_pick.clicked.connect(
+                lambda _c=False, k=key, cm=combo, bp=btn_pick: self._pick_tab_custom_color(k, cm, bp)
+            )
+            pl_l.addWidget(btn_pick)
+            self.tabs_colors_table.setCellWidget(r_i, 3, pal_host)
 
     def _apply_draft_to_config(self, save: bool = True) -> None:
         self._sync_tabs_and_colors_draft()
@@ -1310,8 +1378,6 @@ class SettingsDialog(QDialog):
             self.config.save()
 
     def _cancel_and_close(self) -> None:
-        if self._applied_ui_scale != self._initial_ui_scale:
-            self.ui_scale_changed.emit(self._initial_ui_scale)
         self.reject()
 
     def _save_and_close(self) -> None:
@@ -1323,6 +1389,16 @@ class SettingsDialog(QDialog):
                 "Нельзя отключить все вкладки сразу — оставьте включённой хотя бы одну.",
             )
             return
+        new_scale = clamp_ui_scale_pct(int(self.ui_scale_spin.value()))
         self._apply_draft_to_config(save=True)
         self.sheets.reset_client()
+        if new_scale != self._initial_ui_scale:
+            ans = QMessageBox.question(
+                self,
+                "Масштаб интерфейса",
+                f"Новый масштаб ({new_scale}%) применится после перезапуска программы.\nПерезапустить сейчас?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.restart_requested = True
         self.accept()

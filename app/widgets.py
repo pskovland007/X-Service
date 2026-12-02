@@ -199,6 +199,42 @@ def make_color_dot_icon(hex_color: str, size: int = 12) -> QIcon:
     return QIcon(pix)
 
 
+def make_palette_icon(size: int = 18) -> QIcon:
+    """Draws a crisp colorful painter's palette icon for the round custom-color picker button."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    # Outer wooden/cream palette disc
+    p.setBrush(QColor("#F4F6F7"))
+    p.setPen(QPen(QColor("#566573"), 2.0))
+    p.drawEllipse(QRectF(3.0, 4.0, S - 6.0, S - 8.0))
+
+    # Colorful paint dots arranged cleanly around the palette
+    dots = [
+        (S * 0.30, S * 0.36, "#E74C3C"),
+        (S * 0.50, S * 0.25, "#F39C12"),
+        (S * 0.70, S * 0.36, "#27AE60"),
+        (S * 0.72, S * 0.58, "#2980B9"),
+        (S * 0.32, S * 0.62, "#8E44AD"),
+    ]
+    r_dot = S * 0.088
+    p.setPen(Qt.PenStyle.NoPen)
+    for dx, dy, hex_c in dots:
+        p.setBrush(QColor(hex_c))
+        p.drawEllipse(QPointF(dx, dy), r_dot, r_dot)
+
+    # Thumb hole
+    p.setBrush(QColor("#FFFFFF"))
+    p.setPen(QPen(QColor("#7F8C8D"), 1.4))
+    p.drawEllipse(QPointF(S * 0.53, S * 0.68), S * 0.08, S * 0.065)
+
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
 def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
     S = size * 2
     pix = QPixmap(S, S)

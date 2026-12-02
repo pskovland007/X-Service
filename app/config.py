@@ -56,6 +56,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ui_scale_pct": 100,
     "tab_colors": {},
     "part_prices": {},
+    "model_part_prices": {},
     "printer_work_prices": {},
     "active_year": "2027",
     "tables": [],
@@ -474,5 +475,71 @@ class AppConfig:
         if clean in raw:
             raw.pop(clean, None)
             self.data[bucket] = raw
+            if autosave:
+                self.save()
+
+    def get_model_part_prices(self, model_name: str) -> Dict[str, Dict[str, int]]:
+        key = str(model_name or "").strip().lower()
+        if not key:
+            return {}
+        all_m = self.data.get("model_part_prices") or {}
+        if not isinstance(all_m, dict):
+            return {}
+        entry = all_m.get(key)
+        if not isinstance(entry, dict):
+            return {}
+        out: Dict[str, Dict[str, int]] = {}
+        for part_nm, vals in entry.items():
+            if isinstance(vals, dict):
+                p = max(0, int(vals.get("price") or 0))
+                c = max(0, int(vals.get("cogs") or 0))
+                if p > 0 or c > 0:
+                    out[str(part_nm)] = {"price": p, "cogs": c}
+        return out
+
+    def set_model_part_price(
+        self, model_name: str, part_name: str, price: int = 0, cogs: int = 0, autosave: bool = True
+    ) -> None:
+        mkey = str(model_name or "").strip().lower()
+        pkey = str(part_name or "").strip()
+        if not mkey or not pkey:
+            return
+        all_m = dict(self.data.get("model_part_prices") or {})
+        entry = dict(all_m.get(mkey) or {})
+        p = max(0, int(price or 0))
+        c = max(0, int(cogs or 0))
+        if p == 0 and c == 0:
+            entry.pop(pkey, None)
+        else:
+            entry[pkey] = {"price": p, "cogs": c}
+        if entry:
+            all_m[mkey] = entry
+        else:
+            all_m.pop(mkey, None)
+        self.data["model_part_prices"] = all_m
+        if autosave:
+            self.save()
+
+    def rename_model_part_prices(self, old_model: str, new_model: str, autosave: bool = True) -> None:
+        ok = str(old_model or "").strip().lower()
+        nk = str(new_model or "").strip().lower()
+        if not ok or not nk or ok == nk:
+            return
+        all_m = dict(self.data.get("model_part_prices") or {})
+        if ok in all_m:
+            data = all_m.pop(ok)
+            merged = dict(all_m.get(nk) or {})
+            merged.update(data)
+            all_m[nk] = merged
+            self.data["model_part_prices"] = all_m
+            if autosave:
+                self.save()
+
+    def delete_model_part_prices(self, model_name: str, autosave: bool = True) -> None:
+        mkey = str(model_name or "").strip().lower()
+        all_m = dict(self.data.get("model_part_prices") or {})
+        if mkey in all_m:
+            all_m.pop(mkey, None)
+            self.data["model_part_prices"] = all_m
             if autosave:
                 self.save()
