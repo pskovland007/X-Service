@@ -35,6 +35,7 @@ class CatalogTab(QWidget):
 
     catalog_changed = Signal()
     toners_changed = Signal()
+    typo_services_changed = Signal()
 
     DEFAULT_DISPLAY_LIMIT = 400
 
@@ -43,6 +44,7 @@ class CatalogTab(QWidget):
         ("parts", "Расходные материалы"),
         ("toners", "Тонеры"),
         ("printer_works", "Работы (Принтеры)"),
+        ("typo_services", "Работы (Типография)"),
         ("orgs", "Клиенты"),
     ]
 
@@ -322,6 +324,53 @@ class CatalogTab(QWidget):
         p_lay.addLayout(c2, 1)
         r_lay.addWidget(self.price_host)
 
+        # ---- Typography service fields: Category + Unit + Price (NO COGS!) ----
+        self.typo_fields_host = QWidget()
+        self.typo_fields_host.setObjectName("CatTypoFieldsHost")
+        self.typo_fields_host.setStyleSheet("QWidget#CatTypoFieldsHost { background: transparent; }")
+        tf_lay = QVBoxLayout(self.typo_fields_host)
+        tf_lay.setContentsMargins(0, 0, 0, 0)
+        tf_lay.setSpacing(6)
+
+        lbl_tcat = QLabel("Категория:")
+        lbl_tcat.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #34495E;")
+        self.ed_typo_cat = QComboBox()
+        self.ed_typo_cat.setEditable(True)
+        self.ed_typo_cat.setFixedHeight(28)
+        tf_lay.addWidget(lbl_tcat)
+        tf_lay.addWidget(self.ed_typo_cat)
+
+        tu_row = QHBoxLayout()
+        tu_row.setSpacing(8)
+
+        uc1 = QVBoxLayout()
+        uc1.setSpacing(3)
+        lbl_tu = QLabel("Ед. изм.:")
+        lbl_tu.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #34495E;")
+        self.ed_typo_unit = QComboBox()
+        self.ed_typo_unit.setEditable(True)
+        self.ed_typo_unit.setFixedHeight(28)
+        self.ed_typo_unit.addItems(["шт", "стр", "лист", "экз", "компл", "м²", "усл"])
+        uc1.addWidget(lbl_tu)
+        uc1.addWidget(self.ed_typo_unit)
+
+        uc2 = QVBoxLayout()
+        uc2.setSpacing(3)
+        lbl_tp = QLabel("Цена (₽):")
+        lbl_tp.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #145A32;")
+        self.ed_typo_price = QSpinBox()
+        self.ed_typo_price.setRange(0, 500000)
+        self.ed_typo_price.setSingleStep(10)
+        self.ed_typo_price.setFixedHeight(28)
+        uc2.addWidget(lbl_tp)
+        uc2.addWidget(self.ed_typo_price)
+
+        tu_row.addLayout(uc1, 1)
+        tu_row.addLayout(uc2, 1)
+        tf_lay.addLayout(tu_row)
+        self.typo_fields_host.setVisible(False)
+        r_lay.addWidget(self.typo_fields_host)
+
         # Summary of configured prices for the currently selected cartridge model
         self.model_prices_summary = QLabel("")
         self.model_prices_summary.setWordWrap(True)
@@ -443,6 +492,25 @@ class CatalogTab(QWidget):
         self.model_prices_summary.setText("<br>".join(lines[:6]) + ("<br>…" if len(lines) > 6 else ""))
         self.model_prices_summary.setVisible(True)
 
+    def _populate_typo_categories(self) -> None:
+        cur = self.ed_typo_cat.currentText().strip()
+        cats = list(self.cache_db.get_typo_service_categories())
+        for fallback in ("Печать документов", "Копирование", "Визитки", "Ламинация", "Переплёт", "Прочее"):
+            if fallback not in cats:
+                cats.append(fallback)
+        self.ed_typo_cat.blockSignals(True)
+        self.ed_typo_cat.clear()
+        self.ed_typo_cat.addItems(cats)
+        if cur:
+            self.ed_typo_cat.setCurrentText(cur)
+        self.ed_typo_cat.blockSignals(False)
+
+    def _queue_typo_services_sync(self) -> None:
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.replace_pending_typo_services_sync(main_tbl["spreadsheet_id"], main_tbl["name"])
+        self.typo_services_changed.emit()
+
     def _configure_right_pane_for_section(self) -> None:
         sec = self._active_section
         title_map = dict(self.SECTIONS)
@@ -452,7 +520,10 @@ class CatalogTab(QWidget):
         self.ed_name.clear()
         self.ed_price.setValue(0)
         self.ed_cogs.setValue(0)
+        self.ed_typo_price.setValue(0)
+        self.ed_typo_price.setValue(0)
         self.model_prices_summary.setVisible(False)
+        self.typo_fields_host.setVisible(False)
 
         if sec == "orgs":
             self.lbl_type.setVisible(False)
@@ -498,6 +569,16 @@ class CatalogTab(QWidget):
             self.price_host.setVisible(True)
             self.btn_ctx_bulk.setVisible(False)
             self.ed_name.setPlaceholderText("Например: ТО, Замена печки...")
+        elif sec == "typo_services":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
+            self.price_host.setVisible(False)
+            self.typo_fields_host.setVisible(True)
+            self.btn_ctx_bulk.setVisible(False)
+            self._populate_typo_categories()
+            self.ed_typo_unit.setCurrentText("шт")
+            self.ed_name.setPlaceholderText("Например: Ч/Б печать А4, Ламинация А4...")
         else:
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
@@ -513,11 +594,16 @@ class CatalogTab(QWidget):
         self._populate_table()
 
     def _update_section_badges(self) -> None:
+        try:
+            self.cache_db.ensure_default_typo_services_seeded()
+        except Exception:
+            pass
         counts = {
             "models": len(self.cache_db.get_all_models(by_frequency=False)),
             "parts": len(self.config.get("repair_parts") or []) + len(self.config.get("inkjet_parts") or []),
             "toners": len(self.config.get("toners") or []),
             "printer_works": len(self.config.get("printer_works") or []),
+            "typo_services": self.cache_db.count_typo_services(),
             "orgs": len(self.cache_db.get_all_orgs(by_frequency=False)),
         }
         for k, v in counts.items():
@@ -579,6 +665,25 @@ class CatalogTab(QWidget):
                     pr = self.config.get_item_pricing("printer_work_prices", nm)
                     rows.append({"name": nm, "price": pr["price"], "cogs": pr["cogs"]})
             headers = ["Работа (Принтеры)", "Цена (₽)", "Себест. (₽)"]
+        elif sec == "typo_services":
+            try:
+                self.cache_db.ensure_default_typo_services_seeded()
+            except Exception:
+                pass
+            all_svcs = self.cache_db.get_typo_services()
+            total_cnt = len(all_svcs)
+            for sv in all_svcs:
+                nm = str(sv.get("name") or "")
+                cat = str(sv.get("category") or "")
+                if not q or q in nm.lower() or q in cat.lower():
+                    rows.append({
+                        "id": int(sv.get("id") or 0),
+                        "name": nm,
+                        "category": cat,
+                        "unit": str(sv.get("unit") or "шт"),
+                        "price": int(sv.get("price") or 0),
+                    })
+            headers = ["Услуга / работа", "Категория", "Ед.", "Цена (₽)"]
         else:
             toners = list(self.config.get("toners") or [])
             total_cnt = len(toners)
@@ -627,6 +732,14 @@ class CatalogTab(QWidget):
                 it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
                 self.table.setItem(r_i, 1, it1)
                 self.table.setItem(r_i, 2, it2)
+            elif sec == "typo_services":
+                self.table.setItem(r_i, 1, QTableWidgetItem(item["category"]))
+                it2 = QTableWidgetItem(item["unit"])
+                it2.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                it3 = QTableWidgetItem(str(item["price"]) if item["price"] > 0 else "—")
+                it3.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                self.table.setItem(r_i, 2, it2)
+                self.table.setItem(r_i, 3, it3)
 
         self.table.blockSignals(False)
         self.table.setUpdatesEnabled(True)
@@ -687,6 +800,10 @@ class CatalogTab(QWidget):
             elif sec == "printer_works":
                 self.ed_price.setValue(int(row.get("price") or 0))
                 self.ed_cogs.setValue(int(row.get("cogs") or 0))
+            elif sec == "typo_services":
+                self.ed_typo_cat.setCurrentText(str(row.get("category") or "Печать документов"))
+                self.ed_typo_unit.setCurrentText(str(row.get("unit") or "шт"))
+                self.ed_typo_price.setValue(int(row.get("price") or 0))
         elif sec == "models":
             self.model_prices_summary.setVisible(False)
 
@@ -713,6 +830,17 @@ class CatalogTab(QWidget):
             self.config.add_unique_list_item("printer_works", name)
             self.config.set_item_pricing("printer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
+        elif sec == "typo_services":
+            cat = self.ed_typo_cat.currentText().strip() or "Печать документов"
+            unit = self.ed_typo_unit.currentText().strip() or "шт"
+            self.cache_db.upsert_typo_service({
+                "category": cat,
+                "name": name,
+                "unit": unit,
+                "price": int(self.ed_typo_price.value()),
+            })
+            self._populate_typo_categories()
+            self._queue_typo_services_sync()
         else:
             self.config.add_unique_list_item("toners", name)
             self.toners_changed.emit()
@@ -760,6 +888,18 @@ class CatalogTab(QWidget):
                 self.config.delete_item_pricing("printer_work_prices", old_name, autosave=False)
             self.config.set_item_pricing("printer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
+        elif sec == "typo_services":
+            cat = self.ed_typo_cat.currentText().strip() or "Печать документов"
+            unit = self.ed_typo_unit.currentText().strip() or "шт"
+            self.cache_db.upsert_typo_service({
+                "id": int(old_row.get("id") or 0),
+                "category": cat,
+                "name": new_name,
+                "unit": unit,
+                "price": int(self.ed_typo_price.value()),
+            })
+            self._populate_typo_categories()
+            self._queue_typo_services_sync()
         else:
             self.config.rename_list_item("toners", old_name, new_name)
             self.toners_changed.emit()
@@ -809,6 +949,11 @@ class CatalogTab(QWidget):
                 self.config.delete_list_item("printer_works", r["name"])
                 self.config.delete_item_pricing("printer_work_prices", r["name"])
             self.toners_changed.emit()
+        elif sec == "typo_services":
+            for r in sel:
+                self.cache_db.delete_typo_service(int(r.get("id") or 0))
+            self._populate_typo_categories()
+            self._queue_typo_services_sync()
         else:
             for r in sel:
                 self.config.delete_list_item("toners", r["name"])

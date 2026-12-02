@@ -1049,6 +1049,13 @@ class EmployeeTab(QWidget):
 
             menu.addSeparator()
 
+            act_to_buf = QAction("⏳ Отложить партию в буфер «В работе»", menu)
+            act_to_buf.setEnabled(bool(recs))
+            act_to_buf.triggered.connect(self._move_selected_batch_to_buffer)
+            menu.addAction(act_to_buf)
+
+            menu.addSeparator()
+
             act_info = QAction("ℹ Инфо / Редактировать", menu)
             act_info.setEnabled(bool(recs))
             act_info.triggered.connect(self._open_selected_info)
@@ -1671,6 +1678,110 @@ class EmployeeTab(QWidget):
             self._finalize_buffer_batch(batch_key, org_name)
         if dlg.was_modified or dlg.result_action in ("cancel_batch", "finalize"):
             self._refresh_buffer_bar()
+
+    def _move_selected_batch_to_buffer(self) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        sel = self.table_view.selectionModel()
+        if not sel:
+            return
+        selected_indices = sorted({idx.row() for idx in sel.selectedRows()})
+        if not selected_indices:
+            return
+
+        expanded_rows = set()
+        for r_idx in selected_indices:
+            for batch_r in self.table_model.client_batch_row_indices(r_idx):
+                expanded_rows.add(batch_r)
+
+        batch_recs = [r for r in (self.table_model.row_at(i) for i in sorted(expanded_rows)) if r]
+        if not batch_recs:
+            return
+
+        if any(bool(r.get("billed")) for r in batch_recs):
+            QMessageBox.information(
+                self,
+                "Партия уже оплачена",
+                "В выбранной партии есть строки с выставленным счётом (зелёные).\n"
+                "Сначала снимите счёт, либо оставьте эту партию в журнале.",
+            )
+            return
+
+        if any(bool(r.get("is_archive")) for r in batch_recs):
+            QMessageBox.information(self, "Архив", "Архивные строки нельзя перенести в буфер.")
+            return
+
+        org_names = []
+        for r in batch_recs:
+            o = str(r.get("org") or "").strip()
+            disp = FL_DISPLAY if is_individual_client(o) else o
+            if disp and disp not in org_names:
+                org_names.append(disp)
+        title_org = org_names[0] if len(org_names) == 1 else f"{len(org_names)} клиентов"
+
+        ans = QMessageBox.question(
+            self,
+            "Отложить в буфер «В работе»",
+            f"Перенести партию «{title_org}» ({len(batch_recs)} шт.) в буфер «В работе»?\n\n"
+            f"Все присвоенные номера, работы и комментарии сохранятся. "
+            f"Строки временно уберутся из журнала, чтобы вы могли обслужить другого клиента, "
+            f"а затем выгрузить всю партию целиком одним блоком.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        # 1. Copy every record into persistent work_buffer_items in original chronological order
+        for r in batch_recs:
+            org_raw = str(r.get("org") or "").strip()
+            org_clean = FL_DISPLAY if is_individual_client(org_raw) else org_raw
+            self.cache_db.add_buffer_item(
+                {
+                    "file_id": self.table_cfg["spreadsheet_id"],
+                    "file_name": self.table_cfg["name"],
+                    "sheet_name": str(r.get("sheet_name") or self.active_year),
+                    "batch_key": _norm_org_key(org_clean),
+                    "org": org_clean,
+                    "cartridge": str(r.get("cartridge") or ""),
+                    "number": str(r.get("number") or ""),
+                    "work": str(r.get("work") or ""),
+                    "master": str(r.get("master") or str(self.config.get("current_master", "Костя"))),
+                    "date_str": str(r.get("date_str") or self.date_edit.date().toString("dd.MM.yyyy")),
+                    "wear": int(r.get("wear") or 0),
+                    "comment": str(r.get("comment") or ""),
+                    "details_json": str(r.get("details_json") or ""),
+                    "is_inkjet": bool(r.get("is_inkjet")),
+                }
+            )
+
+        # 2. Remove from active table & queue deletion from Google in reverse row_num order
+        for r in sorted(batch_recs, key=lambda x: int(x.get("row_num") or 0), reverse=True):
+            rec_id = int(r.get("id") or 0)
+            if rec_id <= 0:
+                continue
+            snap = self.cache_db.delete_local_record(rec_id)
+            if snap:
+                if snap.get("pending"):
+                    self.cache_db.remove_pending_ops_for_record(rec_id)
+                else:
+                    row_num = int(snap.get("row_num") or 0)
+                    if row_num >= 2:
+                        self.cache_db.enqueue_op(
+                            op_type="delete_record",
+                            file_id=self.table_cfg["spreadsheet_id"],
+                            file_name=self.table_cfg["name"],
+                            sheet_name=str(snap.get("sheet_name") or self.active_year),
+                            local_record_id=rec_id,
+                            payload={"row_num": row_num},
+                        )
+
+        self._refresh_buffer_bar()
+        self.reload_table(scroll_to_bottom=False)
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
+        self.status_message.emit(
+            f"⏳ Партия «{title_org}» ({len(batch_recs)} шт.) перенесена в буфер «В работе»"
+        )
 
     def _finalize_buffer_batch(self, batch_key: str, org_name: str) -> None:
         items = self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], batch_key)

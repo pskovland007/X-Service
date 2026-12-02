@@ -200,6 +200,7 @@ class TableEditDialog(QDialog):
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
+    typo_services_updated = Signal()
     update_install_requested = Signal(str)
     ui_scale_changed = Signal(int)
     update_downloaded = Signal(str, str)
@@ -611,6 +612,7 @@ class SettingsDialog(QDialog):
         self.catalog_tab = CatalogTab(self.cache_db, self.config)
         self.catalog_tab.catalog_changed.connect(self._on_catalog_modified)
         self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
+        self.catalog_tab.typo_services_changed.connect(self.typo_services_updated.emit)
         self._pages.addWidget(self.catalog_tab)
 
         # ==================== Page 4: Бэкап (Dedicated tab!) ====================

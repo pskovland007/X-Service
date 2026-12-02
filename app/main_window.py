@@ -442,11 +442,19 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
 
 
 class _CleanTabBar(QTabBar):
-    """Adds horizontal breathing room to tabSizeHint so Qt5 (Windows 7) never clips bold tab labels."""
+    """Uniform-width, compact tab bar scaled cleanly with ui_scale_pct (Option 2)."""
+
+    def __init__(self, ui_scale_pct: int = 100, parent=None):
+        super().__init__(parent)
+        s = clamp_ui_scale_pct(ui_scale_pct) / 100.0
+        self._fixed_tab_w = max(100, int(round(130 * s)))
+        self._fixed_tab_h = max(22, int(round(25 * s)))
+        icon_sz = max(9, int(round(10 * s)))
+        self.setIconSize(QSize(icon_sz, icon_sz))
+        self.setElideMode(Qt.TextElideMode.ElideRight)
 
     def tabSizeHint(self, index: int) -> QSize:
-        sz = super().tabSizeHint(index)
-        return QSize(sz.width() + 18, max(sz.height(), 30))
+        return QSize(self._fixed_tab_w, self._fixed_tab_h)
 
 
 class MainWindow(QMainWindow):
@@ -680,19 +688,21 @@ class MainWindow(QMainWindow):
         tab_strip_lay.setContentsMargins(0, 0, 0, 0)
         tab_strip_lay.setSpacing(0)
 
-        tab_bar_qss = self._build_tab_bar_qss(int(self.config.get("ui_scale_pct", 100) or 100))
+        ui_pct = int(self.config.get("ui_scale_pct", 100) or 100)
+        tab_bar_qss = self._build_tab_bar_qss(ui_pct)
 
-        self.left_tab_bar = _CleanTabBar()
+        self.left_tab_bar = _CleanTabBar(ui_scale_pct=ui_pct)
         self.left_tab_bar.setMovable(True)
         self.left_tab_bar.setExpanding(False)
         self.left_tab_bar.setDrawBase(False)
+        self.left_tab_bar.setUsesScrollButtons(True)
         self.left_tab_bar.setProperty("inactiveBar", False)
         self.left_tab_bar.setStyleSheet(tab_bar_qss)
         self.left_tab_bar.tabMoved.connect(self._on_tab_moved)
         self.left_tab_bar.tabBarClicked.connect(self._on_left_tab_clicked)
         self.left_tab_bar.currentChanged.connect(self._on_left_tab_changed)
 
-        self.right_tab_bar = _CleanTabBar()
+        self.right_tab_bar = _CleanTabBar(ui_scale_pct=ui_pct)
         self.right_tab_bar.setMovable(False)
         self.right_tab_bar.setExpanding(False)
         self.right_tab_bar.setDrawBase(False)
@@ -952,9 +962,11 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _build_tab_bar_qss(ui_scale_pct: int = 100) -> str:
         s = clamp_ui_scale_pct(ui_scale_pct) / 100.0
-        pt = round(9.6 * s, 1)
-        pv = max(4, int(round(6 * s)))
-        ph = max(8, int(round(14 * s)))
+        pt = round(9.0 * s, 1)
+        pv = max(2, int(round(3 * s)))
+        ph = max(5, int(round(7 * s)))
+        tab_w = max(100, int(round(130 * s)))
+        tab_h = max(22, int(round(25 * s)))
         return f"""
             QTabBar {{
                 background: transparent;
@@ -969,6 +981,9 @@ class MainWindow(QMainWindow):
                 padding: {pv}px {ph}px;
                 margin-right: 2px;
                 font-size: {pt}pt;
+                min-width: {tab_w - ph * 2 - 2}px;
+                max-width: {tab_w - ph * 2 - 2}px;
+                min-height: {tab_h - pv * 2 - 1}px;
             }}
             QTabBar::tab:hover {{
                 background: #F4F8F6;
@@ -981,7 +996,7 @@ class MainWindow(QMainWindow):
                 border-left: 1px solid #BDC3C7;
                 border-right: 1px solid #BDC3C7;
                 border-bottom: 1px solid #FFFFFF;
-                padding-top: {max(3, pv - 1)}px;
+                padding-top: {max(1, pv - 1)}px;
             }}
             QTabBar[inactiveBar="true"]::tab:selected {{
                 background: #E8EEEC;
@@ -1797,6 +1812,7 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
+        dlg.typo_services_updated.connect(self._on_typo_services_updated_from_settings)
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
         res = dlg.exec()
@@ -1822,6 +1838,10 @@ class MainWindow(QMainWindow):
             tab.reload_autocomplete()
         if self.printers_tab is not None:
             self.printers_tab.reload_autocomplete()
+
+    def _on_typo_services_updated_from_settings(self) -> None:
+        self.typo_tab.refresh_all()
+        self._on_typo_services_changed()
 
     def _on_archives_updated_from_settings(self) -> None:
         self._refresh_filter_combos()
