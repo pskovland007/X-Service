@@ -806,11 +806,22 @@ class PriceTab(QWidget):
         self._col_save_timer.setInterval(350)
         self._col_save_timer.timeout.connect(self._save_col_widths_now)
 
-        seeded = self.cache_db.ensure_default_price_seeded()
-        self._ensure_price_excel_backup(force=seeded)
+        self._loaded: bool = False
         self._build_ui()
         self._apply_styles()
+
+    def ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        seeded = self.cache_db.ensure_default_price_seeded()
+        self._ensure_price_excel_backup(force=seeded)
         self.refresh_all()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._loaded:
+            self.ensure_loaded()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -1062,6 +1073,9 @@ class PriceTab(QWidget):
         preserve_state: bool = False,
         expand_key: Optional[Tuple[str, str, str]] = None,
     ) -> None:
+        if not self._loaded:
+            self.ensure_loaded()
+            return
         expanded_keys: Set[Tuple[str, str, str]] = set()
         saved_scroll = 0
         if preserve_state:

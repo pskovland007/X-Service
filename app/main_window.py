@@ -566,12 +566,15 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._apply_search_prefs(self._search_prefs)
         self._rebuild_tabs()
-        self._refresh_filter_combos()
-        self._run_search()
+        if self.pages_stack.currentWidget() is self.search_page:
+            self._refresh_filter_combos()
+            self._run_search()
+        else:
+            self._dirty_tabs.add("search_cartridges")
         self._update_status_indicators()
 
         self._update_busy: bool = False
-        self._start_update_check(manual=False)
+        QTimer.singleShot(3500, lambda: self._start_update_check(manual=False))
         self._upd_timer = QTimer(self)
         self._upd_timer.timeout.connect(self._on_update_timer_tick)
         self._upd_timer.start(30 * 60 * 1000)
@@ -1285,6 +1288,10 @@ class MainWindow(QMainWindow):
         key = self._tab_key_for_widget(w)
         if key in self._dirty_tabs:
             self._refresh_widget_from_cache(w)
+        if w is self.price_tab:
+            self.price_tab.ensure_loaded()
+        if w is self.printers_search_tab:
+            self.printers_search_tab.ensure_loaded()
         if w is self.typo_tab and self._typo_unread_count > 0:
             self._clear_typo_alert()
         if w is self.reports_tab:

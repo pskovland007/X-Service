@@ -52,6 +52,8 @@ from app.widgets import (
     ROLE_IS_BILLED,
     ROLE_IS_END_CLIENT,
     ROLE_IS_NEW_CLIENT,
+    ROLE_DAY_HEADER,
+    ROLE_DAY_HEADER_COUNT,
     ROLE_IS_NEW_DAY,
     ROLE_PENDING,
     ROLE_WEAR,
@@ -515,14 +517,61 @@ class PrinterInfoDialog(QDialog):
         self.accept()
 
 
+_RU_MONTHS_GEN = (
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+_RU_WEEKDAYS = (
+    "",
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+
+
+def format_russian_day_banner(date_str: str) -> str:
+    """Formats '02.12.2026' -> 'Сегодня, 2 декабря 2026 (среда)' for Variant 1 day-header rows."""
+    norm = normalize_date_str(date_str)
+    qd = parse_flexible_date(norm)
+    if not qd or not qd.isValid():
+        return norm or "Без даты"
+    m_name = _RU_MONTHS_GEN[qd.month()] if 1 <= qd.month() <= 12 else str(qd.month())
+    wd = _RU_WEEKDAYS[qd.dayOfWeek()] if 1 <= qd.dayOfWeek() <= 7 else ""
+    today = QDate.currentDate()
+    base = f"{qd.day()} {m_name} {qd.year()}"
+    if wd:
+        base = f"{base} ({wd})"
+    if qd == today:
+        return f"Сегодня, {base}"
+    if qd == today.addDays(-1):
+        return f"Вчера, {base}"
+    return base
+
+
 class PrintersTableModel(QAbstractTableModel):
-    BASE_HEADERS = ["Клиент", "Квитанция", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Дата", "Итого"]
+    BASE_HEADERS = ["Клиент", "Квитанция", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Итого"]
     SEARCH_HEADERS = ["Лист"] + BASE_HEADERS
 
     def __init__(self, prefs: Dict[str, Any], show_sheet_col: bool = False, parent=None):
         super().__init__(parent)
         self._show_sheet_col = bool(show_sheet_col)
         self.HEADERS = self.SEARCH_HEADERS if self._show_sheet_col else self.BASE_HEADERS
+        self._raw_rows: List[Dict[str, Any]] = []
         self._rows: List[Dict[str, Any]] = []
         self._meta: List[Dict[str, Any]] = []
         self._prefs: Dict[str, Any] = prefs
@@ -534,48 +583,84 @@ class PrintersTableModel(QAbstractTableModel):
 
     def set_rows(self, rows: List[Dict[str, Any]]) -> None:
         self.beginResetModel()
-        self._rows = rows
-        self._recompute_meta()
+        self._raw_rows = list(rows or [])
+        self._build_display_rows()
         self.endResetModel()
 
-    def _recompute_meta(self) -> None:
+    def _build_display_rows(self) -> None:
+        display: List[Dict[str, Any]] = []
         meta: List[Dict[str, Any]] = []
-        parity = 0
-        prev_day = ""
-        prev_sheet = ""
-        for i, rec in enumerate(self._rows):
-            sh = str(rec.get("sheet_name") or "")
-            d_key = date_sort_key(str(rec.get("date_str") or ""))
-            is_new_day = (i > 0) and (
-                (self._show_sheet_col and sh != prev_sheet) or (bool(d_key and prev_day and d_key != prev_day))
-            )
-            if is_new_day:
-                parity = 0
-            elif i > 0:
-                parity = 1 - parity
-            meta.append(
+
+        # Group consecutive records by (sheet_name if search else '', normalized day key)
+        groups: List[Tuple[str, str, List[Dict[str, Any]]]] = []
+        for rec in self._raw_rows:
+            sh = str(rec.get("sheet_name") or "") if self._show_sheet_col else ""
+            raw_d = normalize_date_str(str(rec.get("date_str") or ""))
+            d_key = date_sort_key(raw_d) if raw_d else ""
+            g_key = f"{sh}|{d_key}"
+            if groups and groups[-1][0] == g_key:
+                groups[-1][2].append(rec)
+            else:
+                groups.append((g_key, raw_d, [rec]))
+
+        for _g_key, d_str, grp_recs in groups:
+            banner_lbl = format_russian_day_banner(d_str)
+            if self._show_sheet_col:
+                sh_lbl = str(grp_recs[0].get("sheet_name") or "").strip()
+                if sh_lbl:
+                    banner_lbl = f"{banner_lbl}  •  Лист «{sh_lbl}»"
+            display.append(
                 {
-                    "is_new_day": is_new_day,
-                    "is_new_client": True,
-                    "is_end_client": True,
-                    "parity": parity,
+                    "_is_day_header": True,
+                    "date_str": d_str,
+                    "header_label": banner_lbl,
+                    "day_count": len(grp_recs),
                 }
             )
-            prev_day = d_key
-            prev_sheet = sh
+            meta.append(
+                {
+                    "is_day_header": True,
+                    "is_new_day": False,
+                    "is_new_client": False,
+                    "is_end_client": False,
+                    "parity": 0,
+                }
+            )
+            for idx_in_day, rec in enumerate(grp_recs):
+                display.append(rec)
+                meta.append(
+                    {
+                        "is_day_header": False,
+                        "is_new_day": False,
+                        "is_new_client": idx_in_day > 0,
+                        "is_end_client": True,
+                        "parity": idx_in_day % 2,
+                    }
+                )
+
+        self._rows = display
         self._meta = meta
 
-    def is_new_day_row(self, row: int) -> bool:
+    def is_day_header_row(self, row: int) -> bool:
         if 0 <= row < len(self._meta):
-            return bool(self._meta[row]["is_new_day"])
+            return bool(self._meta[row].get("is_day_header", False))
+        return False
+
+    def is_new_day_row(self, row: int) -> bool:
         return False
 
     def all_rows(self) -> List[Dict[str, Any]]:
-        return list(self._rows)
+        return list(self._raw_rows)
+
+    def last_data_row(self) -> Optional[Dict[str, Any]]:
+        return self._raw_rows[-1] if self._raw_rows else None
 
     def row_at(self, row: int) -> Optional[Dict[str, Any]]:
         if 0 <= row < len(self._rows):
-            return self._rows[row]
+            r = self._rows[row]
+            if r.get("_is_day_header"):
+                return None
+            return r
         return None
 
     def find_first_row_for_qdate(self, target: QDate) -> int:
@@ -596,6 +681,14 @@ class PrintersTableModel(QAbstractTableModel):
                     best_idx = i
         return best_idx
 
+    def flags(self, index: QModelIndex):
+        _item_flag = getattr(Qt, "ItemFlag", Qt)
+        if not index.isValid():
+            return _item_flag.NoItemFlags
+        if self.is_day_header_row(index.row()):
+            return _item_flag.ItemIsEnabled
+        return super().flags(index)
+
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self._rows)
 
@@ -613,6 +706,14 @@ class PrintersTableModel(QAbstractTableModel):
         r_idx = index.row()
         rec = self._rows[r_idx]
         m = self._meta[r_idx] if r_idx < len(self._meta) else {}
+
+        if rec.get("_is_day_header"):
+            if role == ROLE_DAY_HEADER:
+                return str(rec.get("header_label") or "")
+            if role == ROLE_DAY_HEADER_COUNT:
+                return int(rec.get("day_count") or 0)
+            return None
+
         col = index.column()
         c_off = 1 if self._show_sheet_col else 0
 
@@ -636,10 +737,6 @@ class PrintersTableModel(QAbstractTableModel):
             if bcol == 6:
                 return rec.get("master", "")
             if bcol == 7:
-                if (not self._show_sheet_col) and r_idx > 0 and not bool(m.get("is_new_day", False)):
-                    return ""
-                return normalize_date_str(str(rec.get("date_str") or ""))
-            if bcol == 8:
                 disp, _unk = format_printer_total_display(str(rec.get("work") or ""), str(rec.get("cost") or ""))
                 return disp
             return ""
@@ -655,12 +752,14 @@ class PrintersTableModel(QAbstractTableModel):
             )
             f = QFont(family)
             f.setPointSizeF(pt)
-            if bcol == 8:
+            if bcol == 7:
                 f.setBold(True)
             return f
 
+        if role == ROLE_DAY_HEADER:
+            return ""
         if role == ROLE_IS_NEW_DAY:
-            return bool(m.get("is_new_day", False))
+            return False
         if role == ROLE_IS_NEW_CLIENT:
             return bool(m.get("is_new_client", True))
         if role == ROLE_IS_END_CLIENT:
@@ -680,13 +779,13 @@ class PrintersTableModel(QAbstractTableModel):
             bcol = col - c_off
             if rec.get("pending"):
                 return QBrush(QColor("#7D6608"))
-            if bcol == 8:
+            if bcol == 7:
                 _d, is_unk = format_printer_total_display(str(rec.get("work") or ""), str(rec.get("cost") or ""))
                 return QBrush(QColor("#B9770E" if is_unk else "#145A32"))
 
         if role == Qt.ItemDataRole.ToolTipRole:
             bcol = col - c_off
-            if bcol == 8:
+            if bcol == 7:
                 c_raw = str(rec.get("cost") or "").strip()
                 tot, is_unk = compute_printer_row_total(str(rec.get("work") or ""), c_raw)
                 if c_raw and ("+" in c_raw or "?" in c_raw):
@@ -732,11 +831,11 @@ class PrintersTab(QWidget):
             table_cfg.get("theme", "sky"),
             table_cfg.get("custom_color", ""),
         )
-        self._col_widths_key = "printers_table_v2"
+        self._col_widths_key = "printers_table_v3"
         self._table_prefs: Dict[str, Any] = config.get_table_prefs("printers", is_search=False)
-        if "8" not in (self._table_prefs.get("alignments") or {}):
+        if "7" not in (self._table_prefs.get("alignments") or {}):
             aln = dict(self._table_prefs.get("alignments") or {})
-            aln["8"] = "right"
+            aln["7"] = "right"
             self._table_prefs["alignments"] = aln
         self._undo_stack: List[Dict[str, Any]] = []
         self._custom_gap_rows = set()
@@ -1000,7 +1099,7 @@ class PrintersTab(QWidget):
             self.table_view.horizontalHeader(),
             self.config,
             table_key=self._col_widths_key,
-            default_widths=[165, 92, 170, 115, 70, 290, 92, 86, 105],
+            default_widths=[170, 92, 175, 118, 72, 310, 96, 108],
         )
 
         self.gear_overlay = TableGearOverlay(self.table_view, header_hex=self.palette_cfg["header"])
@@ -1318,7 +1417,10 @@ class PrintersTab(QWidget):
             from PySide6.QtCore import QItemSelectionModel
             sm = self.table_view.selectionModel()
             if sm is not None:
-                for r_i, r_obj in enumerate(rows):
+                for r_i in range(self.table_model.rowCount()):
+                    r_obj = self.table_model.row_at(r_i)
+                    if not r_obj:
+                        continue
                     rid = r_obj.get("id")
                     if rid in prev_sel_ids:
                         sm.select(
@@ -1571,7 +1673,7 @@ class PrintersTab(QWidget):
             return
         recs = self._selected_records()
         if not recs:
-            last = self.table_model.row_at(self.table_model.rowCount() - 1)
+            last = self.table_model.last_data_row()
             if not last:
                 return
             recs = [last]
@@ -1609,7 +1711,7 @@ class PrintersTab(QWidget):
         menu = QMenu(self)
         if is_active:
             a_dup = QAction("Дублировать вниз (Ctrl+D)", menu)
-            a_dup.setEnabled(bool(recs) or self.table_model.rowCount() > 0)
+            a_dup.setEnabled(bool(recs) or self.table_model.last_data_row() is not None)
             a_dup.triggered.connect(self._ctrl_d_duplicate)
             menu.addAction(a_dup)
 
@@ -1738,7 +1840,7 @@ class PrintersTab(QWidget):
         try:
             stretch_on = bool(prefs.get("stretch_to_window", False))
             for c in range(col_count):
-                if stretch_on and c == 6:
+                if stretch_on and c == 5:
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
                 else:
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
@@ -1763,20 +1865,27 @@ class PrintersTab(QWidget):
         row_h = max(22, int(round(base * scale)))
         if self._table_prefs.get("word_wrap", False):
             row_h = max(row_h, int(round(row_h * 1.25)))
+        hdr_h = max(25, int(round(27 * scale)))
 
         vh = self.table_view.verticalHeader()
         vh.setDefaultSectionSize(row_h)
 
-        day_gap_enabled = bool(self._table_prefs.get("day_gap", True))
-        gap_px = StyledTableDelegate.DAY_GAP_PX if day_gap_enabled else 0
+        self.table_view.clearSpans()
+        col_cnt = self.table_model.columnCount()
+        hidden = set(int(c) for c in (self._table_prefs.get("hidden_columns") or []))
+        vis_cols = [c for c in range(col_cnt) if c not in hidden]
+        first_vis = vis_cols[0] if vis_cols else 0
+        span_len = max(1, col_cnt - first_vis)
+
         row_cnt = self.table_model.rowCount()
-        new_gap_rows = {r for r in range(row_cnt) if gap_px and self.table_model.is_new_day_row(r)}
-        for r in self._custom_gap_rows - new_gap_rows:
+        new_hdr_rows = {r for r in range(row_cnt) if self.table_model.is_day_header_row(r)}
+        for r in self._custom_gap_rows - new_hdr_rows:
             if r < row_cnt:
                 self.table_view.setRowHeight(r, row_h)
-        for r in new_gap_rows:
-            self.table_view.setRowHeight(r, row_h + gap_px)
-        self._custom_gap_rows = new_gap_rows
+        for r in new_hdr_rows:
+            self.table_view.setSpan(r, first_vis, 1, span_len)
+            self.table_view.setRowHeight(r, hdr_h)
+        self._custom_gap_rows = new_hdr_rows
 
     def flush_ui_state(self) -> None:
         hdr = self.table_view.horizontalHeader()
@@ -1818,10 +1927,25 @@ class PrintersSearchTab(QWidget):
         self._debounce.setInterval(180)
         self._debounce.timeout.connect(self.run_search)
 
+        if "8" not in (self._prefs.get("alignments") or {}):
+            aln = dict(self._prefs.get("alignments") or {})
+            aln["8"] = "right"
+            self._prefs["alignments"] = aln
+        self._initial_loaded: bool = False
         self._build_ui()
         self.apply_prefs(self._prefs)
+
+    def ensure_loaded(self) -> None:
+        if self._initial_loaded:
+            return
+        self._initial_loaded = True
         self.refresh_filters()
         self.run_search()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._initial_loaded:
+            self.ensure_loaded()
 
     def _build_ui(self) -> None:
         self.setObjectName("PrintersSearchPage")
@@ -1908,7 +2032,7 @@ class PrintersSearchTab(QWidget):
             prefs=self._prefs,
             parent=self.table,
             vertical_lines=True,
-            work_price_col=5,
+            work_price_col=6,
         )
         self.table.setItemDelegate(self.delegate)
         self.table.doubleClicked.connect(self._on_double_click)
@@ -1917,8 +2041,8 @@ class PrintersSearchTab(QWidget):
         setup_persistent_header(
             self.table.horizontalHeader(),
             self.config,
-            table_key="search_printers_table_v2",
-            default_widths=[76, 155, 88, 160, 110, 68, 275, 88, 84, 100],
+            table_key="search_printers_table_v3",
+            default_widths=[76, 160, 88, 165, 112, 68, 295, 92, 102],
         )
 
         self.gear = TableGearOverlay(self.table, header_hex=self._palette_cfg["header"])
@@ -1948,6 +2072,7 @@ class PrintersSearchTab(QWidget):
         self.master_combo.blockSignals(False)
 
     def search_serial(self, serial: str) -> None:
+        self.ensure_loaded()
         self.sheet_combo.setCurrentIndex(0)
         self.master_combo.setCurrentIndex(0)
         self.search_edit.setText(serial)
@@ -2073,7 +2198,7 @@ class PrintersSearchTab(QWidget):
                 else:
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
             if not stretch_on:
-                saved = self.config.get_column_widths("search_printers_table_v2")
+                saved = self.config.get_column_widths("search_printers_table_v3")
                 if len(saved) == col_count:
                     for c, w in enumerate(saved):
                         hdr.resizeSection(c, max(30, int(w)))
@@ -2093,16 +2218,25 @@ class PrintersSearchTab(QWidget):
         row_h = max(22, int(round(base * scale)))
         if self._prefs.get("word_wrap", False):
             row_h = max(row_h, int(round(row_h * 1.25)))
+        hdr_h = max(25, int(round(27 * scale)))
+
         self.table.verticalHeader().setDefaultSectionSize(row_h)
-        gap_px = StyledTableDelegate.DAY_GAP_PX if self._prefs.get("day_gap", True) else 0
+        self.table.clearSpans()
+        col_cnt = self.model.columnCount()
+        hidden = set(int(c) for c in (self._prefs.get("hidden_columns") or []))
+        vis_cols = [c for c in range(col_cnt) if c not in hidden]
+        first_vis = vis_cols[0] if vis_cols else 0
+        span_len = max(1, col_cnt - first_vis)
+
         row_cnt = self.model.rowCount()
-        new_gap_rows = {r for r in range(row_cnt) if gap_px and self.model.is_new_day_row(r)}
-        for r in self._custom_gap_rows - new_gap_rows:
+        new_hdr_rows = {r for r in range(row_cnt) if self.model.is_day_header_row(r)}
+        for r in self._custom_gap_rows - new_hdr_rows:
             if r < row_cnt:
                 self.table.setRowHeight(r, row_h)
-        for r in new_gap_rows:
-            self.table.setRowHeight(r, row_h + gap_px)
-        self._custom_gap_rows = new_gap_rows
+        for r in new_hdr_rows:
+            self.table.setSpan(r, first_vis, 1, span_len)
+            self.table.setRowHeight(r, hdr_h)
+        self._custom_gap_rows = new_hdr_rows
 
     def flush_ui_state(self) -> None:
         fn = getattr(self.table.horizontalHeader(), "_flush_column_widths", None)

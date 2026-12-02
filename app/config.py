@@ -3,10 +3,11 @@ import json
 import os
 import re
 import socket
+import sys
 import uuid
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.paths import get_app_dir, get_config_path
 from app.table_prefs import merge_table_prefs
@@ -77,6 +78,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "user_avatar": "cap_master",
     "profile_configured": False,
     "chat_sound_enabled": True,
+    "autostart_windows": False,
     "last_backup_date": "",
     # Branded A4 Price List Print defaults (all editable in Print dialog!)
     "price_print_org": "ЭКСЕЛЕНТ-ПСКОВ",
@@ -118,6 +120,58 @@ def make_portable_path(raw_path: str) -> str:
     except Exception:
         return text
 
+
+
+
+AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "X-Service"
+
+
+def get_autostart_command() -> str:
+    """Returns the command line registered in HKCU\...\Run for Windows autostart."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    try:
+        script_path = Path(sys.argv[0]).resolve()
+        return f'"{Path(sys.executable).resolve()}" "{script_path}"'
+    except Exception:
+        return f'"{sys.executable}"'
+
+
+def is_windows_autostart_enabled() -> bool:
+    """Checks whether X-Service is currently enabled in HKCU Windows Run registry (no admin required)."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_READ) as key:
+            val, _reg_type = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return bool(str(val or "").strip())
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def set_windows_autostart(enabled: bool) -> Tuple[bool, str]:
+    """Enables or disables X-Service autostart in HKCU\...\Run (works on Win 7 & Win 11 without UAC)."""
+    if os.name != "nt":
+        return False, "Автозапуск поддерживается только в Windows."
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, get_autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
 
 
 def get_local_machine_id() -> str:

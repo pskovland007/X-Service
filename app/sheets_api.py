@@ -6,8 +6,28 @@ import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import gspread
-from google.oauth2.service_account import Credentials
+# Heavy Google SDK modules (gspread, google-auth, requests, ssl) are lazy-loaded on first API call
+# so X-Service opens instantly on Windows 7 without waiting for network libraries!
+_GSPREAD_MOD = None
+_CREDENTIALS_CLS = None
+
+
+def _get_gspread():
+    global _GSPREAD_MOD
+    if _GSPREAD_MOD is None:
+        import gspread as _gs
+
+        _GSPREAD_MOD = _gs
+    return _GSPREAD_MOD
+
+
+def _get_credentials_cls():
+    global _CREDENTIALS_CLS
+    if _CREDENTIALS_CLS is None:
+        from google.oauth2.service_account import Credentials as _Creds
+
+        _CREDENTIALS_CLS = _Creds
+    return _CREDENTIALS_CLS
 
 from app.cache_db import CacheDB
 from app.config import AppConfig
@@ -325,10 +345,10 @@ class SheetsClient:
         self.config = config
         self.last_changed_file_ids = set()
         self.last_flushed_file_ids = set()
-        self._gc: Optional[gspread.Client] = None
+        self._gc: Optional[Any] = None
         self._cred_path_used: Optional[str] = None
 
-    def _get_client(self) -> gspread.Client:
+    def _get_client(self) -> Any:
         cred_path = self.config.resolve_credentials_path()
         if not cred_path.exists():
             raise FileNotFoundError(
@@ -336,8 +356,8 @@ class SheetsClient:
                 "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
             )
         if self._gc is None or self._cred_path_used != str(cred_path):
-            creds = Credentials.from_service_account_file(str(cred_path), scopes=SCOPES)
-            self._gc = gspread.authorize(creds)
+            creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
+            self._gc = _get_gspread().authorize(creds)
             self._cred_path_used = str(cred_path)
         return self._gc
 
@@ -345,11 +365,11 @@ class SheetsClient:
         self._gc = None
         self._cred_path_used = None
 
-    def open_spreadsheet(self, spreadsheet_id: str) -> gspread.Spreadsheet:
+    def open_spreadsheet(self, spreadsheet_id: str) -> Any:
         gc = self._get_client()
         try:
             return _retry_on_quota(lambda: gc.open_by_key(spreadsheet_id))
-        except gspread.exceptions.APIError as exc:
+        except _get_gspread().exceptions.APIError as exc:
             email = self.config.read_service_account_email()
             if exc.response is not None and exc.response.status_code in (403, 404):
                 raise PermissionError(
@@ -366,10 +386,10 @@ class SheetsClient:
         except Exception as exc:
             return False, str(exc)
 
-    def ensure_active_sheet(self, sh: gspread.Spreadsheet, active_year: str) -> gspread.Worksheet:
+    def ensure_active_sheet(self, sh: Any, active_year: str) -> Any:
         try:
             ws = sh.worksheet(active_year)
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = sh.add_worksheet(title=active_year, rows=1000, cols=6)
             ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
             return ws
@@ -379,22 +399,22 @@ class SheetsClient:
             ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
         return ws
 
-    def ensure_details_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+    def ensure_details_sheet(self, sh: Any) -> Any:
         try:
             ws = sh.worksheet(DETAILS_SHEET_NAME)
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = sh.add_worksheet(title=DETAILS_SHEET_NAME, rows=1000, cols=len(DETAILS_HEADERS))
             ws.update(range_name="A1:J1", values=[DETAILS_HEADERS], value_input_option="USER_ENTERED")
         return ws
 
     def _read_details_map(
-        self, sh: gspread.Spreadsheet, sheet_name: str
+        self, sh: Any, sheet_name: str
     ) -> Tuple[Dict[int, Dict[str, Any]], Dict[Tuple[str, str, str], Dict[str, Any]]]:
         by_row: Dict[int, Dict[str, Any]] = {}
         by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         try:
             ws = sh.worksheet(DETAILS_SHEET_NAME)
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             return by_row, by_key
 
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
@@ -430,7 +450,7 @@ class SheetsClient:
 
     def _read_column_a_green_rows_range(
         self,
-        sh: gspread.Spreadsheet,
+        sh: Any,
         sheet_name: str,
         start_row: int,
         end_row: int,
@@ -472,7 +492,7 @@ class SheetsClient:
                 time.sleep(0.35)
         return green_rows
 
-    def _read_column_a_green_rows(self, sh: gspread.Spreadsheet, sheet_name: str, row_count: int) -> set:
+    def _read_column_a_green_rows(self, sh: Any, sheet_name: str, row_count: int) -> set:
         if row_count <= 0:
             return set()
         return self._read_column_a_green_rows_range(sh, sheet_name, 2, row_count + 1)
@@ -714,10 +734,10 @@ class SheetsClient:
 
         return total_loaded, summary_lines
 
-    def _ensure_settings_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+    def _ensure_settings_sheet(self, sh: Any) -> Any:
         try:
             ws = sh.worksheet("Настройки")
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = sh.add_worksheet(title="Настройки", rows=50, cols=4)
             default_rows = [
                 ["Ключ", "Значение"],
@@ -730,10 +750,10 @@ class SheetsClient:
             ws.update(range_name="A1:B6", values=default_rows, value_input_option="USER_ENTERED")
         return ws
 
-    def _ensure_counter_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+    def _ensure_counter_sheet(self, sh: Any) -> Any:
         try:
             ws = sh.worksheet(COUNTER_SHEET_NAME)
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = sh.add_worksheet(title=COUNTER_SHEET_NAME, rows=500, cols=5)
             ws.update(
                 range_name="A1:E1",
@@ -742,7 +762,7 @@ class SheetsClient:
             )
         return ws
 
-    def _read_settings_map(self, ws: gspread.Worksheet) -> Dict[str, Tuple[int, str]]:
+    def _read_settings_map(self, ws: Any) -> Dict[str, Tuple[int, str]]:
         values = _retry_on_quota(lambda: ws.get("A1:B50", value_render_option="FORMATTED_VALUE")) or []
         result: Dict[str, Tuple[int, str]] = {}
         for idx, row in enumerate(values, start=1):
@@ -857,7 +877,7 @@ class SheetsClient:
                 else:
                     ws.append_row([key, payload], value_input_option="USER_ENTERED")
 
-    def _find_last_effective_org_and_date(self, ws: gspread.Worksheet) -> Tuple[str, str]:
+    def _find_last_effective_org_and_date(self, ws: Any) -> Tuple[str, str]:
         values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
         last_org = ""
         last_date = ""
@@ -920,7 +940,7 @@ class SheetsClient:
 
     def _upsert_details_row(
         self,
-        sh: gspread.Spreadsheet,
+        sh: Any,
         sheet_name: str,
         row_num: int,
         record: Dict[str, Any],
@@ -1087,10 +1107,10 @@ class SheetsClient:
         sh.batch_update({"requests": requests_body})
 
     # ---- Price Sheet Sync (`Прайс` in Main Spreadsheet) ----
-    def ensure_price_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+    def ensure_price_sheet(self, sh: Any) -> Any:
         try:
             ws = sh.worksheet(PRICE_SHEET_NAME)
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = sh.add_worksheet(title=PRICE_SHEET_NAME, rows=300, cols=len(PRICE_HEADERS))
             ws.update(range_name="A1:S1", values=[PRICE_HEADERS], value_input_option="USER_ENTERED")
         return ws
@@ -1239,7 +1259,7 @@ class SheetsClient:
     def ensure_profiles_sheet(self, sh):
         try:
             return _retry_on_quota(lambda: sh.worksheet(self.PROFILES_SHEET_NAME))
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = _retry_on_quota(
                 lambda: sh.add_worksheet(title=self.PROFILES_SHEET_NAME, rows=100, cols=len(self.PROFILES_HEADERS))
             )
@@ -1291,7 +1311,7 @@ class SheetsClient:
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         try:
             ws = _retry_on_quota(lambda: sh.worksheet(self.PROFILES_SHEET_NAME))
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             return 0
         values = _retry_on_quota(lambda: ws.get("A2:D", value_render_option="FORMATTED_VALUE")) or []
         parsed: List[Dict[str, Any]] = []
@@ -1328,7 +1348,7 @@ class SheetsClient:
         try:
             ws = _retry_on_quota(lambda: sh.worksheet(self.AUDIT_SHEET_NAME))
             return ws
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = _retry_on_quota(
                 lambda: sh.add_worksheet(title=self.AUDIT_SHEET_NAME, rows=1000, cols=len(self.AUDIT_HEADERS))
             )
@@ -1373,7 +1393,7 @@ class SheetsClient:
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         try:
             ws = _retry_on_quota(lambda: sh.worksheet(self.AUDIT_SHEET_NAME))
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             return 0
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
         if not values:
@@ -1432,10 +1452,10 @@ class SheetsClient:
         "Удалён",
     ]
 
-    def ensure_typo_services_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+    def ensure_typo_services_sheet(self, sh: Any) -> Any:
         try:
             return _retry_on_quota(lambda: sh.worksheet(self.TYPO_SERVICES_SHEET_NAME))
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = _retry_on_quota(
                 lambda: sh.add_worksheet(title=self.TYPO_SERVICES_SHEET_NAME, rows=200, cols=len(self.TYPO_SERVICES_HEADERS))
             )
@@ -1506,10 +1526,10 @@ class SheetsClient:
             return cnt
         return cache_db.count_typo_services()
 
-    def ensure_typo_orders_sheet(self, sh: gspread.Spreadsheet) -> gspread.Worksheet:
+    def ensure_typo_orders_sheet(self, sh: Any) -> Any:
         try:
             return _retry_on_quota(lambda: sh.worksheet(self.TYPO_ORDERS_SHEET_NAME))
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = _retry_on_quota(
                 lambda: sh.add_worksheet(title=self.TYPO_ORDERS_SHEET_NAME, rows=500, cols=len(self.TYPO_ORDERS_HEADERS))
             )
@@ -1590,7 +1610,7 @@ class SheetsClient:
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         try:
             ws = _retry_on_quota(lambda: sh.worksheet(self.TYPO_ORDERS_SHEET_NAME))
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             return 0
         values = _retry_on_quota(lambda: ws.get("A2:R", value_render_option="FORMATTED_VALUE")) or []
         if not values:
@@ -1645,10 +1665,10 @@ class SheetsClient:
             return True
         return False
 
-    def ensure_printer_active_sheet(self, sh: gspread.Spreadsheet, active_year: str = "2027") -> gspread.Worksheet:
+    def ensure_printer_active_sheet(self, sh: Any, active_year: str = "2027") -> Any:
         try:
             ws = sh.worksheet(active_year)
-        except gspread.WorksheetNotFound:
+        except _get_gspread().WorksheetNotFound:
             ws = sh.add_worksheet(title=active_year, rows=1000, cols=len(PRINTER_ACTIVE_HEADERS))
             _retry_on_quota(
                 lambda: ws.update(
@@ -1676,7 +1696,7 @@ class SheetsClient:
             return True
         return False
 
-    def _find_last_printer_date(self, ws: gspread.Worksheet, date_col_idx: int) -> str:
+    def _find_last_printer_date(self, ws: Any, date_col_idx: int) -> str:
         col_letter = chr(ord("A") + date_col_idx)
         vals = _retry_on_quota(lambda: ws.get(f"{col_letter}2:{col_letter}", value_render_option="FORMATTED_VALUE")) or []
         last_d = ""

@@ -79,6 +79,13 @@ def main() -> int:
     if not app_icon.isNull():
         window.setWindowIcon(app_icon)
     window.show()
+    try:
+        import pyi_splash
+
+        pyi_splash.close()
+    except Exception:
+        pass
+    app.processEvents()
     return app.exec()
 
 

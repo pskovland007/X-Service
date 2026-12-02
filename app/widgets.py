@@ -65,6 +65,8 @@ ROLE_IS_NEW_CLIENT = Qt.ItemDataRole.UserRole + 24
 ROLE_IS_END_CLIENT = Qt.ItemDataRole.UserRole + 25
 ROLE_CLIENT_GROUP_PARITY = Qt.ItemDataRole.UserRole + 26
 ROLE_IS_BILLED = Qt.ItemDataRole.UserRole + 27
+ROLE_DAY_HEADER = Qt.ItemDataRole.UserRole + 28
+ROLE_DAY_HEADER_COUNT = Qt.ItemDataRole.UserRole + 29
 
 
 def parse_flexible_date(date_str: str) -> Optional[QDate]:
@@ -551,7 +553,87 @@ class StyledTableDelegate(QStyledItemDelegate):
             return self.DAY_GAP_PX
         return 0
 
+    def _paint_day_header_row(self, painter: QPainter, option: QStyleOptionViewItem, index, label: str) -> None:
+        r = option.rect
+        border_col = QColor(self.palette_cfg.get("border", "#BDD4E3"))
+        accent_col = QColor(self.palette_cfg.get("accent", "#2874A6"))
+        header_col = QColor(self.palette_cfg.get("header", "#1B4F72"))
+        card_col = QColor(self.palette_cfg.get("card", "#EBF4FA"))
+        # Slightly deeper subtle tint than card so day banner stands out cleanly
+        bg_col = QColor(
+            max(0, card_col.red() - 10),
+            max(0, card_col.green() - 8),
+            max(0, card_col.blue() - 5),
+        )
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(r, bg_col)
+
+        # Left vertical accent bar (4px)
+        painter.fillRect(QRect(r.left(), r.top(), 4, r.height()), accent_col)
+
+        # Crisp top, bottom, and right framing borders
+        painter.setPen(QPen(border_col, 1.1))
+        if index.row() > 0:
+            painter.drawLine(r.left(), r.top(), r.right(), r.top())
+        painter.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+        painter.drawLine(r.right(), r.top(), r.right(), r.bottom())
+
+        # Crisp vector calendar icon (Win 7 & Win 11 safe, zero emoji boxes!)
+        ico_sz = 13
+        ix = r.left() + 12
+        iy = r.top() + (r.height() - ico_sz) // 2
+        painter.setPen(QPen(header_col, 1.3))
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawRoundedRect(QRectF(ix, iy + 1.5, ico_sz, ico_sz - 1.5), 2.0, 2.0)
+        painter.setBrush(accent_col)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRect(QRectF(ix + 0.5, iy + 2.0, ico_sz - 1.0, 3.6))
+        painter.setPen(QPen(header_col, 1.5))
+        painter.drawLine(QPointF(ix + 3.5, iy), QPointF(ix + 3.5, iy + 3.0))
+        painter.drawLine(QPointF(ix + ico_sz - 3.5, iy), QPointF(ix + ico_sz - 3.5, iy + 3.0))
+
+        # Bold date label
+        scale = max(0.85, min(1.4, float(self.prefs.get("scale_pct", 100)) / 100.0))
+        f = QFont(str(self.prefs.get("font_family", "Segoe UI")))
+        f.setPointSizeF(max(8.2, round(9.4 * scale, 1)))
+        f.setBold(True)
+        painter.setFont(f)
+        painter.setPen(header_col)
+
+        day_cnt = int(index.data(ROLE_DAY_HEADER_COUNT) or 0)
+        right_reserve = 72 if day_cnt > 0 else 12
+        text_rect = QRect(ix + ico_sz + 8, r.top(), max(40, r.width() - (ix - r.left()) - ico_sz - 8 - right_reserve), r.height())
+        fm = QFontMetrics(f)
+        elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, text_rect.width())
+        painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
+
+        # Subtle count pill on the right
+        if day_cnt > 0:
+            cnt_txt = f"{day_cnt} шт."
+            f_cnt = QFont(f)
+            f_cnt.setPointSizeF(max(7.6, round(8.4 * scale, 1)))
+            f_cnt.setBold(False)
+            painter.setFont(f_cnt)
+            fm_c = QFontMetrics(f_cnt)
+            pill_w = fm_c.horizontalAdvance(cnt_txt) + 14
+            pill_h = min(r.height() - 6, 18)
+            pill_rect = QRectF(r.right() - pill_w - 10, r.top() + (r.height() - pill_h) / 2.0, pill_w, pill_h)
+            painter.setPen(QPen(border_col, 1.0))
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+            painter.setPen(QColor("#566573"))
+            painter.drawText(pill_rect, int(Qt.AlignmentFlag.AlignCenter), cnt_txt)
+
+        painter.restore()
+
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        day_hdr = str(index.data(ROLE_DAY_HEADER) or "").strip()
+        if day_hdr:
+            self._paint_day_header_row(painter, option, index, day_hdr)
+            return
+
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         col = index.column()

@@ -37,7 +37,13 @@ from PySide6.QtWidgets import (
 from app.backup import create_daily_backup_xlsx
 from app.cache_db import CacheDB
 from app.catalog_tab import CatalogTab
-from app.config import AppConfig, extract_spreadsheet_id, make_portable_path
+from app.config import (
+    AppConfig,
+    extract_spreadsheet_id,
+    is_windows_autostart_enabled,
+    make_portable_path,
+    set_windows_autostart,
+)
 from app.paths import get_app_dir, get_backups_dir
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
@@ -417,6 +423,17 @@ class SettingsDialog(QDialog):
         pwd_row.addWidget(chk_show_pwd)
         pwd_row.addStretch()
         form.addRow("Пароль на прайс:", pwd_row)
+
+        self.chk_autostart = QCheckBox("Запускать Х-Сервис автоматически при входе в Windows")
+        self.chk_autostart.setToolTip(
+            "Программа будет сама открываться при включении компьютера (удобно для быстрого старта на Windows 7 и 11)"
+        )
+        if os.name == "nt":
+            self.chk_autostart.setChecked(is_windows_autostart_enabled())
+        else:
+            self.chk_autostart.setChecked(bool(config.get("autostart_windows", False)))
+            self.chk_autostart.setEnabled(False)
+        form.addRow("Автозапуск:", self.chk_autostart)
 
         tw_lay.addWidget(work_box)
 
@@ -1442,8 +1459,18 @@ class SettingsDialog(QDialog):
         self.config.set("ui_scale_pct", clamp_ui_scale_pct(int(self.ui_scale_spin.value())), autosave=False)
         self.config.set("counter_start", int(self.counter_spin.value()), autosave=False)
         self.config.set("price_password", self.pwd_edit.text().strip() or "1234", autosave=False)
+        want_autostart = bool(self.chk_autostart.isChecked())
+        self.config.set("autostart_windows", want_autostart, autosave=False)
         if save:
             self.config.save()
+            if os.name == "nt":
+                ok_auto, err_auto = set_windows_autostart(want_autostart)
+                if not ok_auto and err_auto:
+                    QMessageBox.warning(
+                        self,
+                        "Автозапуск Windows",
+                        f"Не удалось изменить параметр автозапуска:\n{err_auto}",
+                    )
 
     def _cancel_and_close(self) -> None:
         self.reject()
