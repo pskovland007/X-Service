@@ -330,6 +330,7 @@ class SettingsDialog(QDialog):
         ui_scale_row = QHBoxLayout()
         ui_scale_row.setSpacing(8)
         self.ui_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ui_scale_slider.setMinimumHeight(28)
         self.ui_scale_slider.setRange(80, 130)
         self.ui_scale_slider.setSingleStep(5)
         self.ui_scale_slider.setPageStep(10)
@@ -675,7 +676,7 @@ class SettingsDialog(QDialog):
         root.addWidget(buttons)
 
         self._refresh_email_label()
-        self._refresh_table_list()
+        self._refresh_table_list(rebuild_colors=False)
         self._refresh_printers_label()
         self._rebuild_tabs_and_colors_table()
         self._switch_nav_page(0)
@@ -685,6 +686,9 @@ class SettingsDialog(QDialog):
         if idx == 3:
             self.catalog_tab.ensure_loaded()
         self._pages.setCurrentIndex(idx)
+        if idx == 1:
+            self.tabs_colors_table.updateGeometries()
+            self.tabs_colors_table.viewport().update()
         for i, btn in enumerate(self._nav_buttons):
             is_sel = i == idx
             btn.setChecked(is_sel)
@@ -915,7 +919,7 @@ class SettingsDialog(QDialog):
         else:
             QMessageBox.warning(self, "Нет ключа", "Сначала выберите корректный credentials.json.")
 
-    def _refresh_table_list(self) -> None:
+    def _refresh_table_list(self, rebuild_colors: bool = True) -> None:
         self.tbl_widget.setRowCount(len(self.tables_draft))
         for i, item in enumerate(self.tables_draft):
             pal = get_theme_palette(item.get("theme", "mint"), item.get("custom_color", ""))
@@ -924,7 +928,7 @@ class SettingsDialog(QDialog):
             self.tbl_widget.setItem(i, 1, theme_item)
             self.tbl_widget.setItem(i, 2, QTableWidgetItem(item["spreadsheet_id"]))
             self.tbl_widget.setItem(i, 3, QTableWidgetItem("★ Да" if item.get("is_main") else ""))
-        if hasattr(self, 'tabs_colors_table'):
+        if rebuild_colors and hasattr(self, "tabs_colors_table"):
             self._rebuild_tabs_and_colors_table()
 
     def _set_single_main(self, main_index: int) -> None:
@@ -1254,6 +1258,17 @@ class SettingsDialog(QDialog):
 
         self._tab_vis_checks.clear()
         self._tab_color_combos.clear()
+
+        for old_r in range(self.tabs_colors_table.rowCount()):
+            for old_c in range(self.tabs_colors_table.columnCount()):
+                old_w = self.tabs_colors_table.cellWidget(old_r, old_c)
+                if old_w is not None:
+                    self.tabs_colors_table.removeCellWidget(old_r, old_c)
+                    old_w.hide()
+                    old_w.setParent(None)
+                    old_w.deleteLater()
+        self.tabs_colors_table.clearContents()
+        self.tabs_colors_table.setRowCount(0)
 
         entries: List[Dict[str, str]] = [
             {

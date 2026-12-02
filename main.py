@@ -65,8 +65,8 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
 
     config = AppConfig()
-    # Stylesheet stays at clean 100% — Qt scales everything natively via QT_SCALE_FACTOR!
-    apply_ui_scale(app, 100)
+    # Apply saved UI scale once BEFORE creating MainWindow (instant, zero freeze, Win7 & Win11 safe!)
+    apply_ui_scale(app, int(config.get("ui_scale_pct", 100) or 100))
 
     app_icon = load_app_icon()
     if not app_icon.isNull():

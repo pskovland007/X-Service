@@ -680,7 +680,7 @@ class MainWindow(QMainWindow):
         tab_strip_lay.setContentsMargins(0, 0, 0, 0)
         tab_strip_lay.setSpacing(0)
 
-        tab_bar_qss = self._build_tab_bar_qss(100)
+        tab_bar_qss = self._build_tab_bar_qss(int(self.config.get("ui_scale_pct", 100) or 100))
 
         self.left_tab_bar = _CleanTabBar()
         self.left_tab_bar.setMovable(True)

@@ -87,6 +87,7 @@ class TableSettingsDialog(QDialog):
         scale_row.setContentsMargins(0, 0, 0, 0)
         scale_row.setSpacing(8)
         self.scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.scale_slider.setMinimumHeight(28)
         self.scale_slider.setRange(85, 140)
         self.scale_slider.setSingleStep(5)
         self.scale_slider.setPageStep(10)

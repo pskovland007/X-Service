@@ -104,6 +104,7 @@ def build_app_stylesheet(ui_scale_pct: int = 100) -> str:
     arrow_up = get_arrow_up_png().resolve().as_posix()
     check_white = _ensure_check_icon_posix()
     chk_sz = max(14, int(round(16 * s)))
+    slider_h = max(26, int(round(28 * s)))
     return f"""
 QMainWindow, QDialog {{
     background-color: #F4F6F7;
@@ -419,31 +420,35 @@ QCheckBox::indicator:disabled {{
     border: 1.5px solid #D5DBDB;
     background-color: #F2F4F4;
 }}
+QSlider:horizontal {{
+    min-height: {slider_h}px;
+    background: transparent;
+}}
 QSlider::groove:horizontal {{
-    border: 1px solid #CFD8DC;
+    border: none;
     height: 6px;
-    background: #E5E8E8;
+    background: #DCE4E8;
     border-radius: 3px;
 }}
 QSlider::sub-page:horizontal {{
+    border: none;
     background: #198744;
-    border: 1px solid #198744;
     height: 6px;
     border-radius: 3px;
 }}
 QSlider::add-page:horizontal {{
-    background: #E5E8E8;
-    border: 1px solid #CFD8DC;
+    border: none;
+    background: #DCE4E8;
     height: 6px;
     border-radius: 3px;
 }}
 QSlider::handle:horizontal {{
     background: #FFFFFF;
     border: 2px solid #198744;
-    width: 15px;
-    height: 15px;
-    margin: -6px 0;
-    border-radius: 8px;
+    width: 14px;
+    height: 14px;
+    margin: -6px 0px;
+    border-radius: 9px;
 }}
 QSlider::handle:horizontal:hover {{
     background: #EAFAF1;
@@ -451,6 +456,7 @@ QSlider::handle:horizontal:hover {{
 }}
 QSlider::handle:horizontal:pressed {{
     background: #198744;
+    border: 2px solid #145A32;
 }}
 {GLOBAL_ROUNDED_SCROLLBAR_QSS}
 """
@@ -520,14 +526,13 @@ def read_saved_ui_scale_pct() -> int:
 
 
 def configure_qt_scale_env() -> int:
-    """Must be called BEFORE QApplication() — enables crisp native Qt scaling with zero runtime freeze."""
-    pct = read_saved_ui_scale_pct()
-    os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "0"
-    if pct == 100:
-        os.environ.pop("QT_SCALE_FACTOR", None)
-    else:
-        os.environ["QT_SCALE_FACTOR"] = f"{pct / 100.0:.2f}"
-    return pct
+    """
+    Clears any inherited QT_SCALE_FACTOR (which clips widgets on Qt5/Win7 when < 1.0)
+    and returns the saved ui_scale_pct to be applied once at startup via QSS.
+    """
+    os.environ.pop("QT_SCALE_FACTOR", None)
+    os.environ.pop("QT_AUTO_SCREEN_SCALE_FACTOR", None)
+    return read_saved_ui_scale_pct()
 
 
 def relaunch_application() -> bool:
