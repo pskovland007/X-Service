@@ -28,7 +28,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller pillow
 
       - name: Read app version
         id: ver
@@ -37,6 +37,11 @@ jobs:
           $v = python -c "import app.version as v; print(v.APP_VERSION)"
           echo "version=$v" >> $env:GITHUB_OUTPUT
           echo "Building version: $v"
+
+      - name: Ensure multi-resolution Windows ICO
+        shell: pwsh
+        run: |
+          python -c "from pathlib import Path; from PIL import Image; p=Path('assets/icon.png'); ico=Path('assets/icon.ico'); p.exists() and Image.open(p).convert('RGBA').save(ico, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 
       - name: Build X-Service.exe
         shell: pwsh
