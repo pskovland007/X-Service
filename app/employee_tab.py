@@ -292,6 +292,7 @@ class EmployeeTab(QWidget):
     table_prefs_changed = Signal(dict)
     status_message = Signal(str)
     data_changed = Signal()
+    selection_summary_changed = Signal(int, int)
 
     def __init__(
         self,
@@ -502,16 +503,18 @@ class EmployeeTab(QWidget):
         tb.addWidget(self.filter_edit, 1)
 
         self.chk_unbilled = QCheckBox("Без счёта")
+        self.chk_unbilled.setFixedHeight(28)
         self.chk_unbilled.toggled.connect(lambda _: self.reload_table(scroll_to_bottom=False))
 
         self.chk_only_comments = QCheckBox("")
-        self.chk_only_comments.setIcon(make_alert_icon(17))
-        self.chk_only_comments.setIconSize(QSize(18, 18))
+        self.chk_only_comments.setFixedHeight(28)
+        self.chk_only_comments.setIcon(make_alert_icon(16))
+        self.chk_only_comments.setIconSize(QSize(16, 16))
         self.chk_only_comments.setToolTip("Показать только записи с комментарием (!)")
         self.chk_only_comments.toggled.connect(lambda _: self.reload_table(scroll_to_bottom=False))
 
-        tb.addWidget(self.chk_unbilled)
-        tb.addWidget(self.chk_only_comments)
+        tb.addWidget(self.chk_unbilled, 0, Qt.AlignmentFlag.AlignVCenter)
+        tb.addWidget(self.chk_only_comments, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_info = QPushButton("ℹ Инфо")
         self.btn_info.setFixedHeight(28)
@@ -569,6 +572,7 @@ class EmployeeTab(QWidget):
         self.table_view.setItemDelegate(self.table_delegate)
         self.table_view.clicked.connect(self._on_cell_clicked)
         self.table_view.doubleClicked.connect(self._on_row_double_click)
+        self.table_view.selectionModel().selectionChanged.connect(lambda *_: self.selection_summary_changed.emit(len(self._selected_records()), 0))
         self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table_view.customContextMenuRequested.connect(self._show_table_context_menu)
 
@@ -1198,7 +1202,7 @@ class EmployeeTab(QWidget):
             )
             return None
         self.update_reserve_badge()
-        if len(self.config.get_reserved_numbers()) < 5:
+        if len(self.config.get_reserved_numbers()) < 10:
             self.request_reserve_numbers.emit()
         return num
 

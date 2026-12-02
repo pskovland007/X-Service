@@ -1,3 +1,4 @@
+import re
 import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -21,14 +22,17 @@ from PySide6.QtWidgets import (
     QCalendarWidget,
     QCheckBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
@@ -268,6 +272,8 @@ class StyledTableDelegate(QStyledItemDelegate):
 
     DAY_GAP_PX = 9
 
+    _PRICE_PAREN_RE = re.compile(r"(\(\s*(?:\d[\d\s]*|\?)\s*\))")
+
     def __init__(
         self,
         client_col: int,
@@ -276,6 +282,8 @@ class StyledTableDelegate(QStyledItemDelegate):
         palette_cfg: Dict[str, str],
         prefs: Dict[str, Any],
         parent=None,
+        vertical_lines: bool = False,
+        work_price_col: int = -1,
     ):
         super().__init__(parent)
         self.client_col = client_col
@@ -283,6 +291,8 @@ class StyledTableDelegate(QStyledItemDelegate):
         self.wear_col = wear_col
         self.palette_cfg = palette_cfg
         self.prefs = prefs
+        self.vertical_lines = bool(vertical_lines)
+        self.work_price_col = int(work_price_col)
         self._first_visible_col: int = 0
         self._last_visible_col: int = wear_col
 
@@ -358,14 +368,15 @@ class StyledTableDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rail_rect, 1.5, 1.5)
 
         # 4. Grid lines + Client separator + Crisp outer right/bottom sheet borders
-        faint_grid = QColor("#EDF0F2")
-        if grid_style == "both":
+        faint_grid = QColor("#E4EBF0") if self.vertical_lines else QColor("#EDF0F2")
+        draw_v = (grid_style == "both") or (self.vertical_lines and grid_style != "none")
+        draw_h = grid_style in ("both", "horizontal")
+        if draw_v or draw_h:
             painter.setPen(QPen(faint_grid, 1.0))
-            painter.drawLine(content_rect.right(), content_rect.top(), content_rect.right(), content_rect.bottom())
-            painter.drawLine(content_rect.left(), content_rect.bottom(), content_rect.right(), content_rect.bottom())
-        elif grid_style == "horizontal":
-            painter.setPen(QPen(faint_grid, 1.0))
-            painter.drawLine(content_rect.left(), content_rect.bottom(), content_rect.right(), content_rect.bottom())
+            if draw_v:
+                painter.drawLine(content_rect.right(), content_rect.top(), content_rect.right(), content_rect.bottom())
+            if draw_h:
+                painter.drawLine(content_rect.left(), content_rect.bottom(), content_rect.right(), content_rect.bottom())
 
         if client_sep == "line" and is_new_client and day_gap == 0 and index.row() > 0:
             painter.setPen(QPen(border_col, 1.2))
@@ -458,6 +469,38 @@ class StyledTableDelegate(QStyledItemDelegate):
                 by = content_rect.y() + (content_rect.height() - badge_sz) // 2
                 draw_comment_bubble(painter, badge_x, by, size=badge_sz)
 
+        elif self.work_price_col >= 0 and col == self.work_price_col and not self.prefs.get("word_wrap", False):
+            text = str(opt.text or "")
+            txt_rect = content_rect.adjusted(7, 2, -7, -2)
+            fm = QFontMetrics(opt.font)
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(10, txt_rect.width()))
+            parts = self._PRICE_PAREN_RE.split(elided)
+            if len(parts) <= 1:
+                align_flag = self._alignment_flag(col)
+                painter.drawText(txt_rect, int(align_flag | Qt.AlignmentFlag.AlignVCenter), elided)
+            else:
+                bold_font = QFont(opt.font)
+                bold_font.setBold(True)
+                fm_b = QFontMetrics(bold_font)
+                cur_x = txt_rect.left()
+                max_x = txt_rect.right()
+                for seg in parts:
+                    if not seg or cur_x >= max_x:
+                        continue
+                    is_tag = bool(self._PRICE_PAREN_RE.fullmatch(seg))
+                    if is_tag:
+                        painter.setFont(bold_font)
+                        tag_col = QColor("#B9770E") if "?" in seg else QColor(self.palette_cfg.get("header", "#1B4F72"))
+                        painter.setPen(text_color if is_selected else tag_col)
+                        seg_w = fm_b.horizontalAdvance(seg)
+                    else:
+                        painter.setFont(opt.font)
+                        painter.setPen(text_color)
+                        seg_w = fm.horizontalAdvance(seg)
+                    draw_w = min(seg_w + 2, max(1, max_x - cur_x))
+                    seg_rect = QRect(cur_x, txt_rect.top(), draw_w, txt_rect.height())
+                    painter.drawText(seg_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), seg)
+                    cur_x += seg_w
         else:
             text = str(opt.text or "")
             pad_l = 10 if (client_sep == "rail" and col == self.client_col) else 7
@@ -1030,7 +1073,12 @@ class RepairPopupButton(QWidget):
         self._popup_lay.setSpacing(6)
 
         self._grid_host = QWidget()
-        self._flow = FlowLayout(self._grid_host, margin=2, h_spacing=12, v_spacing=6)
+        self._grid = QGridLayout(self._grid_host)
+        self._grid.setContentsMargins(2, 2, 2, 2)
+        self._grid.setHorizontalSpacing(14)
+        self._grid.setVerticalSpacing(6)
+        self._grid.setColumnStretch(0, 1)
+        self._grid.setColumnStretch(1, 1)
         self._popup_lay.addWidget(self._grid_host)
 
         bottom_row = QHBoxLayout()
@@ -1051,22 +1099,25 @@ class RepairPopupButton(QWidget):
 
     def set_parts(self, parts: List[str], keep_checked: bool = True) -> None:
         prev = {cb.text().lower() for cb in self._checkboxes if cb.isChecked()} if keep_checked else set()
-        while self._flow.count():
-            item = self._flow.takeAt(0)
+        while self._grid.count():
+            item = self._grid.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         self._checkboxes.clear()
 
+        idx = 0
         for name in parts:
             clean = str(name or "").strip()
             if not clean:
                 continue
             cb = QCheckBox(clean)
+            cb.setFixedHeight(24)
             if clean.lower() in prev:
                 cb.setChecked(True)
             cb.toggled.connect(self._on_cb_toggled)
             self._checkboxes.append(cb)
-            self._flow.addWidget(cb)
+            self._grid.addWidget(cb, idx // 2, idx % 2)
+            idx += 1
 
         self._update_button_label()
 
@@ -1125,9 +1176,10 @@ class RepairPopupButton(QWidget):
             return
         if (time.monotonic() - self._popup.closed_at) < 0.25:
             return
-        popup_w = 370
+        popup_w = 400
         self._grid_host.setFixedWidth(popup_w - 22)
-        h_needed = self._flow.heightForWidth(popup_w - 22) + 56
+        rows_cnt = max(1, (len(self._checkboxes) + 1) // 2)
+        h_needed = rows_cnt * 30 + 62
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
         if screen:
@@ -1257,9 +1309,10 @@ class InlineNumberPopup(QFrame):
         btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_new.clicked.connect(self._use_new_number)
 
-        btn_ok = QPushButton("✓")
+        btn_ok = QPushButton("ОК")
         btn_ok.setObjectName("PrimaryBtn")
-        btn_ok.setFixedWidth(30)
+        btn_ok.setFixedWidth(46)
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ok.clicked.connect(self._accept_manual)
 
         lay.addWidget(self.edit)
@@ -1538,7 +1591,7 @@ class ArrowTabNavigator(QObject):
     def _inner_target(w: QWidget) -> QWidget:
         if isinstance(w, (LiveSearchBox, UnifiedDatePicker)):
             return w.line_edit
-        if isinstance(w, (RepairPopupButton, UnifiedSelectBox)):
+        if isinstance(w, (RepairPopupButton, PrinterWorksPopupButton, UnifiedSelectBox)):
             return w.main_btn
         return w
 
@@ -1720,3 +1773,355 @@ def setup_persistent_header(
     debounce.timeout.connect(_save_now)
     header.sectionResized.connect(_on_section_resized)
     header._flush_column_widths = _flush_now
+
+
+class PrinterWorksPopupButton(QWidget):
+    """
+    Variant B popup for PrintersTab:
+    - Clean aligned list of standard repair works with quick filter
+    - Inline price input right next to each checked work + muted guide price from Catalog
+    - Live formula & total sum preview
+    - Produces formatted work strings with prices in parentheses: 'ТО (1200), замена печки (3500)'
+    """
+
+    add_work_requested = Signal()
+    selection_changed = Signal()
+
+    def __init__(self, title: str = "Типовые работы", accent_hex: str = "#2874A6", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._base_title = title
+        self._accent_hex = accent_hex
+        self._rows: List[Dict[str, Any]] = []
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.main_btn = QPushButton(title)
+        self.main_btn.setObjectName("UnifiedDropLeft")
+        self.main_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.main_btn.setFixedHeight(28)
+
+        self.arrow_btn = QPushButton("▼")
+        self.arrow_btn.setObjectName("LiveSearchBtn")
+        self.arrow_btn.setFixedSize(26, 28)
+        self.arrow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.arrow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay.addWidget(self.main_btn)
+        lay.addWidget(self.arrow_btn)
+        self.setFixedHeight(28)
+        self.setFocusProxy(self.main_btn)
+
+        self._popup = _DismissablePopupFrame(self)
+        self._popup.setObjectName("PrinterWorksPopup")
+        self._popup.setStyleSheet(
+            f"""
+            QFrame#PrinterWorksPopup {{
+                background-color: #FFFFFF;
+                border: 1.5px solid {self._accent_hex};
+                border-radius: 8px;
+            }}
+            """
+        )
+        p_lay = QVBoxLayout(self._popup)
+        p_lay.setContentsMargins(10, 8, 10, 8)
+        p_lay.setSpacing(6)
+
+        self._filter_edit = QLineEdit()
+        self._filter_edit.setFixedHeight(28)
+        self._filter_edit.setPlaceholderText("Быстрый фильтр работ...")
+        self._filter_edit.setClearButtonEnabled(True)
+        self._filter_edit.textChanged.connect(self._apply_filter)
+        p_lay.addWidget(self._filter_edit)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(6, 0, 12, 0)
+        h1 = QLabel("Выполненная работа")
+        h1.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #566573;")
+        h2 = QLabel("Цена (₽)")
+        h2.setFixedWidth(86)
+        h2.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h2.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #566573;")
+        h3 = QLabel("Ориентир")
+        h3.setFixedWidth(74)
+        h3.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        h3.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #7F8C8D;")
+        hdr_row.addWidget(h1, 1)
+        hdr_row.addWidget(h2)
+        hdr_row.addWidget(h3)
+        p_lay.addLayout(hdr_row)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._list_host = QWidget()
+        self._list_host.setStyleSheet("background: transparent;")
+        self._list_lay = QVBoxLayout(self._list_host)
+        self._list_lay.setContentsMargins(0, 0, 4, 0)
+        self._list_lay.setSpacing(4)
+        self._list_lay.addStretch(1)
+        self._scroll.setWidget(self._list_host)
+        p_lay.addWidget(self._scroll, 1)
+
+        sum_box = QFrame()
+        sum_box.setStyleSheet(
+            "QFrame { background-color: #F4F9F6; border: 1px solid #A9DFBF; border-radius: 6px; }"
+        )
+        sb_lay = QHBoxLayout(sum_box)
+        sb_lay.setContentsMargins(10, 6, 10, 6)
+        self._formula_lbl = QLabel("Выберите работы и при необходимости укажите цены")
+        self._formula_lbl.setStyleSheet("color: #566573; font-size: 8.8pt; border: none; background: transparent;")
+        self._total_lbl = QLabel("")
+        self._total_lbl.setStyleSheet("color: #145A32; font-size: 10pt; font-weight: 700; border: none; background: transparent;")
+        sb_lay.addWidget(self._formula_lbl, 1)
+        sb_lay.addWidget(self._total_lbl)
+        p_lay.addWidget(sum_box)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        btn_add = QPushButton("+ Своя работа")
+        btn_add.setFixedHeight(28)
+        btn_add.clicked.connect(self._on_add_work)
+        btn_clr = QPushButton("Сброс")
+        btn_clr.setFixedHeight(28)
+        btn_clr.clicked.connect(self.clear_selection)
+        btn_ok = QPushButton("Применить")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.setFixedHeight(28)
+        btn_ok.clicked.connect(self._on_apply)
+        bottom.addWidget(btn_add)
+        bottom.addStretch()
+        bottom.addWidget(btn_clr)
+        bottom.addWidget(btn_ok)
+        p_lay.addLayout(bottom)
+
+        self.main_btn.clicked.connect(self._toggle_popup)
+        self.arrow_btn.clicked.connect(self._toggle_popup)
+
+    def set_works(
+        self,
+        works: List[str],
+        default_prices: Optional[Dict[str, int]] = None,
+        keep_checked: bool = True,
+    ) -> None:
+        prev_checked: Dict[str, str] = {}
+        if keep_checked:
+            for r in self._rows:
+                if r["cb"].isChecked():
+                    prev_checked[r["name"].lower()] = r["price_edit"].text().strip()
+
+        while self._list_lay.count():
+            item = self._list_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._rows.clear()
+
+        price_map = {str(k).strip().lower(): int(v or 0) for k, v in (default_prices or {}).items()}
+        seen = set()
+        for raw in works:
+            clean = str(raw or "").strip()
+            if not clean or clean.lower() in seen:
+                continue
+            seen.add(clean.lower())
+            def_p = price_map.get(clean.lower(), 0)
+
+            row_frame = QFrame()
+            row_frame.setObjectName("WorkRowCard")
+            row_frame.setFixedHeight(34)
+            rl = QHBoxLayout(row_frame)
+            rl.setContentsMargins(8, 2, 8, 2)
+            rl.setSpacing(8)
+
+            cb = QCheckBox(clean)
+            cb.setFixedHeight(26)
+
+            pe = QLineEdit()
+            pe.setFixedSize(86, 26)
+            pe.setAlignment(Qt.AlignmentFlag.AlignRight)
+            pe.setPlaceholderText("цена / ?")
+
+            hint_txt = f"{def_p:,} ₽".replace(",", " ") if def_p > 0 else "по факту"
+            hl = QLabel(hint_txt)
+            hl.setFixedWidth(74)
+            hl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            hl.setStyleSheet("color: #7F8C8D; font-size: 8.5pt; border: none; background: transparent;")
+
+            rl.addWidget(cb, 1)
+            rl.addWidget(pe)
+            rl.addWidget(hl)
+
+            entry = {
+                "name": clean,
+                "frame": row_frame,
+                "cb": cb,
+                "price_edit": pe,
+                "hint_lbl": hl,
+                "default_price": def_p,
+            }
+            if clean.lower() in prev_checked:
+                cb.setChecked(True)
+                pe.setText(prev_checked[clean.lower()])
+            else:
+                pe.setEnabled(False)
+
+            cb.toggled.connect(lambda checked, e=entry: self._on_row_toggled(e, checked))
+            pe.textChanged.connect(lambda _t, e=entry: self._on_price_edited(e))
+            self._style_row_card(entry)
+            self._rows.append(entry)
+            self._list_lay.addWidget(row_frame)
+
+        self._list_lay.addStretch(1)
+        self._update_summary()
+
+    def _style_row_card(self, entry: Dict[str, Any]) -> None:
+        checked = entry["cb"].isChecked()
+        if checked:
+            entry["frame"].setStyleSheet(
+                "QFrame#WorkRowCard { background-color: #EAFAF1; border: 1.5px solid #198744; border-radius: 6px; }"
+            )
+        else:
+            entry["frame"].setStyleSheet(
+                "QFrame#WorkRowCard { background-color: #FFFFFF; border: 1px solid #DCE4E8; border-radius: 6px; }"
+            )
+
+    def _on_row_toggled(self, entry: Dict[str, Any], checked: bool) -> None:
+        pe: QLineEdit = entry["price_edit"]
+        pe.setEnabled(checked)
+        if checked and not pe.text().strip() and int(entry["default_price"]) > 0:
+            pe.blockSignals(True)
+            pe.setText(str(entry["default_price"]))
+            pe.blockSignals(False)
+        self._style_row_card(entry)
+        self._update_summary()
+        self.selection_changed.emit()
+
+    def _on_price_edited(self, _entry: Dict[str, Any]) -> None:
+        self._update_summary()
+        self.selection_changed.emit()
+
+    def _apply_filter(self, text: str) -> None:
+        q = (text or "").strip().lower()
+        for r in self._rows:
+            r["frame"].setVisible((not q) or (q in r["name"].lower()) or r["cb"].isChecked())
+
+    def selected_items(self) -> List[Tuple[str, str]]:
+        out: List[Tuple[str, str]] = []
+        for r in self._rows:
+            if r["cb"].isChecked():
+                out.append((r["name"], r["price_edit"].text().strip()))
+        return out
+
+    def formatted_work_parts(self) -> List[str]:
+        parts: List[str] = []
+        for name, p_str in self.selected_items():
+            clean_p = re.sub(r"\s+", "", p_str or "")
+            if clean_p:
+                parts.append(f"{name} ({clean_p})")
+            else:
+                parts.append(name)
+        return parts
+
+    def selected_cost_expression_and_sum(self) -> Tuple[str, int, bool]:
+        tokens: List[str] = []
+        total = 0
+        has_unknown = False
+        for _name, p_str in self.selected_items():
+            s = (p_str or "").strip()
+            if not s:
+                continue
+            if "?" in s:
+                has_unknown = True
+                tokens.append("?")
+                continue
+            m = re.search(r"\d+(?:[.,]\d+)?", s)
+            if m:
+                val = int(round(float(m.group(0).replace(",", "."))))
+                if val > 0:
+                    total += val
+                    tokens.append(str(val))
+        return " + ".join(tokens), total, has_unknown
+
+    def check_by_name(self, name: str, price_str: str = "") -> None:
+        low = (name or "").strip().lower()
+        for r in self._rows:
+            if r["name"].lower() == low:
+                r["cb"].setChecked(True)
+                if price_str:
+                    r["price_edit"].setText(price_str)
+                break
+        self._update_summary()
+
+    def clear_selection(self) -> None:
+        for r in self._rows:
+            r["cb"].blockSignals(True)
+            r["cb"].setChecked(False)
+            r["cb"].blockSignals(False)
+            r["price_edit"].blockSignals(True)
+            r["price_edit"].clear()
+            r["price_edit"].setEnabled(False)
+            r["price_edit"].blockSignals(False)
+            self._style_row_card(r)
+        self._update_summary()
+        self.selection_changed.emit()
+
+    def _update_summary(self) -> None:
+        sel = self.selected_items()
+        cnt = len(sel)
+        expr, total, has_unk = self.selected_cost_expression_and_sum()
+        if expr:
+            self._formula_lbl.setText(f"Формула: {expr}")
+            tot_txt = f"{total:,} ₽".replace(",", " ") + (" + ?" if has_unk else "")
+            self._total_lbl.setText(f"Итого: {tot_txt}")
+        elif cnt > 0:
+            self._formula_lbl.setText(f"Выбрано работ: {cnt} (цены можно вписать справа)")
+            self._total_lbl.setText("")
+        else:
+            self._formula_lbl.setText("Отметьте работы и впишите цены справа")
+            self._total_lbl.setText("")
+
+        if cnt > 0:
+            lbl = f"{self._base_title} ({cnt})"
+            if total > 0:
+                lbl = f"{self._base_title} ({cnt} · {total:,} ₽)".replace(",", " ")
+            self.main_btn.setText(lbl)
+            self.main_btn.setStyleSheet(
+                f"QPushButton#UnifiedDropLeft {{ background-color: #EAFAF1; color: #145A32; "
+                f"border: 1.5px solid {self._accent_hex}; font-weight: 700; }}"
+            )
+            self.setToolTip(", ".join(self.formatted_work_parts()))
+        else:
+            self.main_btn.setText(self._base_title)
+            self.main_btn.setStyleSheet("")
+            self.setToolTip("Выбрать типовые работы и указать цены по каждой позиции")
+
+    def _on_add_work(self) -> None:
+        self._popup.hide()
+        self.add_work_requested.emit()
+
+    def _on_apply(self) -> None:
+        self._popup.hide()
+        self.selection_changed.emit()
+
+    def _toggle_popup(self) -> None:
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        if (time.monotonic() - self._popup.closed_at) < 0.25:
+            return
+        self._filter_edit.clear()
+        popup_w = 500
+        popup_h = min(460, max(230, len(self._rows) * 38 + 150))
+        pos = self.mapToGlobal(QPoint(0, self.height() + 3))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + popup_w > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - popup_w - 4))
+            if pos.y() + popup_h > avail.bottom():
+                pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - popup_h - 4))
+        self._popup.setGeometry(pos.x(), pos.y(), popup_w, popup_h)
+        self._popup.show()

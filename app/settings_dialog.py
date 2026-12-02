@@ -1,7 +1,8 @@
+import os
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QSize, Qt, QThread, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabBar,
@@ -36,7 +38,7 @@ from app.backup import create_daily_backup_xlsx
 from app.cache_db import CacheDB
 from app.catalog_tab import CatalogTab
 from app.config import AppConfig, extract_spreadsheet_id, make_portable_path
-from app.paths import get_backups_dir
+from app.paths import get_app_dir, get_backups_dir
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
 from app.updater import UpdateCheckerThread
@@ -195,20 +197,6 @@ class TableEditDialog(QDialog):
         }
 
 
-class _SettingsTabBar(QTabBar):
-    """Prevents Qt5 (Windows 7) from clipping bold tab titles in SettingsDialog."""
-
-    def tabSizeHint(self, index: int) -> QSize:
-        sz = super().tabSizeHint(index)
-        return QSize(sz.width() + 18, max(sz.height(), 30))
-
-
-class _SettingsTabWidget(QTabWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setTabBar(_SettingsTabBar(self))
-
-
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
@@ -224,143 +212,78 @@ class SettingsDialog(QDialog):
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
         self.printers_draft: Optional[Dict[str, Any]] = config.get_printers_table()
         self._hidden_tabs_draft: set = set(config.get_hidden_tabs())
+        self._tab_colors_draft: Dict[str, Dict[str, str]] = {
+            k: dict(v) for k, v in (config.get("tab_colors") or {}).items() if isinstance(v, dict)
+        }
         self._tab_vis_checks: Dict[str, QCheckBox] = {}
+        self._tab_color_combos: Dict[str, QComboBox] = {}
+        self._tab_custom_hex: Dict[str, str] = {}
         self._archive_worker = None
         self._update_worker = None
         self._downloaded_update_path = ""
         self.catalog_was_modified = False
         self._initial_ui_scale = clamp_ui_scale_pct(int(config.get("ui_scale_pct", 100) or 100))
+        self._applied_ui_scale = self._initial_ui_scale
+        self._nav_buttons: List[QPushButton] = []
 
         self.setWindowTitle("Настройки X-Сервис")
 
         root = QVBoxLayout(self)
-        tabs = _SettingsTabWidget()
-        root.addWidget(tabs, 1)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(10)
 
-        # ==================== Tab 1: Google Tables & Archives ====================
-        tab_google = QWidget()
-        t1_layout = QVBoxLayout(tab_google)
-        t1_layout.setSpacing(8)
+        # ==================== Clean Pill Navigation Bar (ZERO weird top line!) ====================
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(6)
+        nav_titles = [
+            "Рабочее место",
+            "Вкладки и цвета",
+            "Google Таблицы",
+            "Справочники",
+            "Бэкап",
+        ]
+        for idx, title in enumerate(nav_titles):
+            btn = QPushButton(title)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(34)
+            btn.clicked.connect(lambda _chk=False, i=idx: self._switch_nav_page(i))
+            self._nav_buttons.append(btn)
+            nav_row.addWidget(btn)
+        nav_row.addStretch(1)
+        root.addLayout(nav_row)
 
-        cred_box = QGroupBox("Ключ доступа Google (credentials.json)")
-        cred_lay = QVBoxLayout(cred_box)
+        # Content card wrapping QStackedWidget
+        content_frame = QFrame()
+        content_frame.setObjectName("SettingsPagesCard")
+        content_frame.setStyleSheet(
+            "QFrame#SettingsPagesCard { background-color: #FFFFFF; border: 1px solid #CFD8DC; border-radius: 8px; }"
+        )
+        cf_lay = QVBoxLayout(content_frame)
+        cf_lay.setContentsMargins(8, 8, 8, 8)
+        self._pages = QStackedWidget()
+        cf_lay.addWidget(self._pages, 1)
+        root.addWidget(content_frame, 1)
 
-        row_cred = QHBoxLayout()
-        self.cred_edit = QLineEdit(str(config.get("credentials_path", "credentials.json")))
-        btn_browse = QPushButton("Выбрать файл...")
-        btn_browse.clicked.connect(self._browse_cred)
-        row_cred.addWidget(self.cred_edit)
-        row_cred.addWidget(btn_browse)
-        cred_lay.addLayout(row_cred)
+        def _wrap_scroll(inner: QWidget) -> QScrollArea:
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.Shape.NoFrame)
+            sc.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            sc.setWidget(inner)
+            return sc
 
-        row_email = QHBoxLayout()
-        self.email_label = QLabel()
-        self.email_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        btn_copy_email = QPushButton("Копировать email робота")
-        btn_copy_email.clicked.connect(self._copy_email)
-        row_email.addWidget(self.email_label, 1)
-        row_email.addWidget(btn_copy_email)
-        cred_lay.addLayout(row_email)
-        t1_layout.addWidget(cred_box)
-
-        tbl_box = QGroupBox("Подключённые Google Таблицы сотрудников (вкладки и цвета)")
-        tbl_lay = QVBoxLayout(tbl_box)
-
-        self.tbl_widget = QTableWidget(0, 4)
-        self.tbl_widget.setHorizontalHeaderLabels(["Вкладка", "Цветовая схема", "ID таблицы", "Главная"])
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_widget.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.tbl_widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        tbl_lay.addWidget(self.tbl_widget)
-
-        btn_row = QHBoxLayout()
-        btn_add = QPushButton("+ Добавить таблицу")
-        btn_edit = QPushButton("Изменить / Цвет")
-        btn_del = QPushButton("Удалить")
-        btn_test = QPushButton("Проверить связь")
-        btn_add.clicked.connect(self._add_table)
-        btn_edit.clicked.connect(self._edit_table)
-        btn_del.clicked.connect(self._del_table)
-        btn_test.clicked.connect(self._test_connections)
-        btn_row.addWidget(btn_add)
-        btn_row.addWidget(btn_edit)
-        btn_row.addWidget(btn_del)
-        btn_row.addStretch()
-        btn_row.addWidget(btn_test)
-        tbl_lay.addLayout(btn_row)
-        t1_layout.addWidget(tbl_box, 1)
-
-        prn_box = QGroupBox("Таблица ремонта техники (Принтеры — архив «только чтение» + лист 2027)")
-        prn_lay = QVBoxLayout(prn_box)
-        prn_lay.setSpacing(6)
-        self.prn_status_lbl = QLabel("")
-        self.prn_status_lbl.setWordWrap(True)
-        prn_lay.addWidget(self.prn_status_lbl)
-
-        prn_btns = QHBoxLayout()
-        prn_btns.setSpacing(6)
-        btn_prn_cfg = QPushButton("Google Таблица...")
-        btn_prn_cfg.clicked.connect(self._edit_printers_table)
-        btn_prn_xlsx = QPushButton("Тест: загрузить Excel")
-        btn_prn_xlsx.setToolTip("Загрузить локальный файл Принтеры.xlsx в тестовый режим без привязки к Google Диску")
-        btn_prn_xlsx.clicked.connect(self._import_local_printers_excel)
-        btn_prn_clear = QPushButton("Отключить")
-        btn_prn_clear.clicked.connect(self._clear_printers_table)
-        btn_prn_test = QPushButton("Проверить связь")
-        btn_prn_test.clicked.connect(self._test_printers_connection)
-        prn_btns.addWidget(btn_prn_cfg)
-        prn_btns.addWidget(btn_prn_xlsx)
-        prn_btns.addWidget(btn_prn_clear)
-        prn_btns.addStretch()
-        prn_btns.addWidget(btn_prn_test)
-        prn_lay.addLayout(prn_btns)
-        t1_layout.addWidget(prn_box)
-
-        arch_box = QGroupBox("Архивы прошлых лет (только чтение + зелёные счета + подсказки)")
-        arch_lay = QVBoxLayout(arch_box)
-        arch_row = QHBoxLayout()
-        self.btn_load_arch = QPushButton("Загрузить архивы из Google")
-        self.btn_load_arch.setObjectName("PrimaryBtn")
-        self.btn_load_arch.clicked.connect(self._start_archive_load)
-        self.chk_force_arch = QCheckBox("Перезагрузить все листы заново (обновит цвета счетов и частоты)")
-        self.arch_progress = QProgressBar()
-        self.arch_progress.setRange(0, 0)
-        self.arch_progress.setFixedWidth(150)
-        self.arch_progress.setVisible(False)
-        arch_row.addWidget(self.btn_load_arch)
-        arch_row.addWidget(self.chk_force_arch)
-        arch_row.addStretch()
-        arch_row.addWidget(self.arch_progress)
-        arch_lay.addLayout(arch_row)
-
-        self.arch_status_lbl = QLabel()
-        self.arch_status_lbl.setWordWrap(True)
-        self.arch_status_lbl.setStyleSheet("color: #566573; font-size: 9pt;")
-        self._update_arch_stats_label()
-        arch_lay.addWidget(self.arch_status_lbl)
-        t1_layout.addWidget(arch_box)
-
-        scroll_t1 = QScrollArea()
-        scroll_t1.setWidgetResizable(True)
-        scroll_t1.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_t1.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        scroll_t1.setWidget(tab_google)
-        tabs.addTab(scroll_t1, "Google Таблицы и архивы")
-
-        # ==================== Tab 2: Справочники (Модели, Клиенты, Тонеры) ====================
-        self.catalog_tab = CatalogTab(self.cache_db, self.config)
-        self.catalog_tab.catalog_changed.connect(self._on_catalog_modified)
-        self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
-        tabs.addTab(self.catalog_tab, "Справочники")
-
-        # ==================== Tab 3: Workstation, Counter, Backup, Password ====================
+        # ==================== Page 0: Рабочее место ====================
         tab_work = QWidget()
-        t3_layout = QVBoxLayout(tab_work)
+        tab_work.setStyleSheet("background: transparent;")
+        tw_lay = QVBoxLayout(tab_work)
+        tw_lay.setContentsMargins(8, 6, 8, 6)
+        tw_lay.setSpacing(10)
 
-        form = QFormLayout()
+        work_box = QGroupBox("Основные параметры рабочего места")
+        form = QFormLayout(work_box)
+        form.setSpacing(9)
 
         master_row = QHBoxLayout()
         self.master_combo = QComboBox()
@@ -401,6 +324,7 @@ class SettingsDialog(QDialog):
         sync_row.addWidget(self.sync_spin)
         form.addRow("Синхронизация:", sync_row)
 
+        # UI Scale — applies ONLY when user clicks 'Применить' or 'Сохранить' (ZERO slider lag!)
         ui_scale_row = QHBoxLayout()
         ui_scale_row.setSpacing(8)
         self.ui_scale_slider = QSlider(Qt.Orientation.Horizontal)
@@ -411,27 +335,38 @@ class SettingsDialog(QDialog):
         self.ui_scale_spin.setRange(80, 130)
         self.ui_scale_spin.setSingleStep(5)
         self.ui_scale_spin.setSuffix(" %")
-        self.ui_scale_spin.setFixedWidth(92)
+        self.ui_scale_spin.setFixedWidth(88)
         self.ui_scale_slider.setValue(self._initial_ui_scale)
         self.ui_scale_spin.setValue(self._initial_ui_scale)
         self.ui_scale_slider.valueChanged.connect(self.ui_scale_spin.setValue)
         self.ui_scale_spin.valueChanged.connect(self.ui_scale_slider.setValue)
-        self.ui_scale_spin.valueChanged.connect(self.ui_scale_changed.emit)
+
+        btn_scale_apply = QPushButton("Применить")
+        btn_scale_apply.setObjectName("PrimaryBtn")
+        btn_scale_apply.setFixedWidth(96)
+        btn_scale_apply.clicked.connect(self._apply_ui_scale_button)
+
         btn_scale_reset = QPushButton("100%")
         btn_scale_reset.setFixedWidth(54)
-        btn_scale_reset.clicked.connect(lambda: self.ui_scale_spin.setValue(100))
+        btn_scale_reset.clicked.connect(self._reset_ui_scale_100)
+
         ui_scale_row.addWidget(self.ui_scale_slider, 1)
         ui_scale_row.addWidget(self.ui_scale_spin)
+        ui_scale_row.addWidget(btn_scale_apply)
         ui_scale_row.addWidget(btn_scale_reset)
         form.addRow("Масштаб интерфейса:", ui_scale_row)
 
-        res_nums = config.get_reserved_numbers()
-        if res_nums:
-            res_text = f"<b>{len(res_nums)} шт.</b> ({res_nums[0]}–{res_nums[-1]}) — готово для работы онлайн и офлайн"
-        else:
-            res_text = "Пока 0 шт. (зарезервируется автоматически при подключении)"
-        self.reserve_lbl = QLabel(res_text)
-        form.addRow("Локальный запас №:", self.reserve_lbl)
+        # Local reserved numbers + '+15 в запас' button!
+        res_row = QHBoxLayout()
+        res_row.setSpacing(8)
+        self.reserve_lbl = QLabel()
+        self._refresh_reserve_label()
+        self.btn_reserve_more = QPushButton("+15 в запас")
+        self.btn_reserve_more.setToolTip("Заранее забронировать ещё 15 уникальных номеров в Google для большой партии")
+        self.btn_reserve_more.clicked.connect(self._reserve_extra_block_now)
+        res_row.addWidget(self.reserve_lbl, 1)
+        res_row.addWidget(self.btn_reserve_more)
+        form.addRow("Локальный запас №:", res_row)
 
         counter_row = QHBoxLayout()
         self.counter_spin = QSpinBox()
@@ -460,36 +395,12 @@ class SettingsDialog(QDialog):
         pwd_row.addStretch()
         form.addRow("Пароль на прайс:", pwd_row)
 
-        bkp_row = QHBoxLayout()
-        last_bkp = str(config.get("last_backup_date") or "ещё не создавался")
-        self.bkp_lbl = QLabel(f"Последний бэкап: <b>{last_bkp}</b> (папка <code>{get_backups_dir().name}/</code>)")
-        btn_bkp_now = QPushButton("Сделать бэкап 2027 сейчас")
-        btn_bkp_now.clicked.connect(self._run_backup_now)
-        bkp_row.addWidget(self.bkp_lbl, 1)
-        bkp_row.addWidget(btn_bkp_now)
-        form.addRow("Ежедневный бэкап (.xlsx):", bkp_row)
+        tw_lay.addWidget(work_box)
 
-        t3_layout.addLayout(form)
-        t3_layout.addSpacing(10)
-
-        # ---- Per-PC Visible Tabs Selector (ALL tabs toggleable!) ----
-        vis_box = QGroupBox("Видимые вкладки на этом ПК (можно отключить любые ненужные)")
-        vis_lay = QVBoxLayout(vis_box)
-        vis_lay.setSpacing(4)
-        self.vis_tabs_host = QWidget()
-        self.vis_tabs_flow = FlowLayout(self.vis_tabs_host, margin=2, h_spacing=14, v_spacing=6)
-        vis_lay.addWidget(self.vis_tabs_host)
-        vis_hint = QLabel("Настройка действует только на этом компьютере. Минимум одна вкладка должна быть включена.")
-        vis_hint.setStyleSheet("color: #566573; font-size: 8.5pt;")
-        vis_lay.addWidget(vis_hint)
-        t3_layout.addWidget(vis_box)
-        t3_layout.addSpacing(6)
-
-        # ---- Manual Update Check Box ----
+        # Updates Box on Page 0
         upd_box = QGroupBox("Обновления программы (GitHub Releases)")
         u_lay = QVBoxLayout(upd_box)
         u_lay.setSpacing(6)
-
         u_row = QHBoxLayout()
         self.upd_ver_lbl = QLabel(f"Текущая версия: <b>v{APP_VERSION}</b>")
         self.btn_check_upd = QPushButton("Проверить обновления")
@@ -498,7 +409,6 @@ class SettingsDialog(QDialog):
         self.btn_install_upd.setObjectName("PrimaryBtn")
         self.btn_install_upd.setVisible(False)
         self.btn_install_upd.clicked.connect(self._install_downloaded_update)
-
         u_row.addWidget(self.upd_ver_lbl)
         u_row.addSpacing(10)
         u_row.addWidget(self.btn_check_upd)
@@ -516,17 +426,212 @@ class SettingsDialog(QDialog):
         self.upd_status_lbl.setWordWrap(True)
         self.upd_status_lbl.setStyleSheet("color: #566573; font-size: 9pt;")
         u_lay.addWidget(self.upd_status_lbl)
+        tw_lay.addWidget(upd_box)
+        tw_lay.addStretch(1)
 
-        t3_layout.addWidget(upd_box)
-        t3_layout.addStretch()
+        self._pages.addWidget(_wrap_scroll(tab_work))
 
-        scroll_t3 = QScrollArea()
-        scroll_t3.setWidgetResizable(True)
-        scroll_t3.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_t3.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        scroll_t3.setWidget(tab_work)
-        tabs.addTab(scroll_t3, "Рабочее место и бэкап")
+        # ==================== Page 1: Вкладки и цвета (ALL tabs!) ====================
+        tab_colors_page = QWidget()
+        tab_colors_page.setStyleSheet("background: transparent;")
+        tc_lay = QVBoxLayout(tab_colors_page)
+        tc_lay.setContentsMargins(8, 6, 8, 6)
+        tc_lay.setSpacing(8)
 
+        tc_hint = QLabel(
+            "Настройте видимость и <b>индивидуальный цвет</b> для каждой вкладки программы (включая Поиск, "
+            "таблицы сотрудников, Принтеры, Типографию, Прайс и Отчёты). Видимость сохраняется отдельно для этого ПК."
+        )
+        tc_hint.setWordWrap(True)
+        tc_hint.setStyleSheet("color: #566573;")
+        tc_lay.addWidget(tc_hint)
+
+        self.tabs_colors_table = QTableWidget(0, 4)
+        self.tabs_colors_table.setHorizontalHeaderLabels(["Показ", "Вкладка", "Цветовая схема", "Свой цвет"])
+        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tabs_colors_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tabs_colors_table.verticalHeader().setVisible(False)
+        self.tabs_colors_table.verticalHeader().setDefaultSectionSize(36)
+        self.tabs_colors_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.tabs_colors_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        tc_lay.addWidget(self.tabs_colors_table, 1)
+
+        self._pages.addWidget(tab_colors_page)
+
+        # ==================== Page 2: Google Таблицы и архивы ====================
+        tab_google = QWidget()
+        tab_google.setStyleSheet("background: transparent;")
+        t1_layout = QVBoxLayout(tab_google)
+        t1_layout.setContentsMargins(8, 6, 8, 6)
+        t1_layout.setSpacing(8)
+
+        cred_box = QGroupBox("Ключ доступа Google (credentials.json)")
+        cred_lay = QVBoxLayout(cred_box)
+
+        row_cred = QHBoxLayout()
+        self.cred_edit = QLineEdit(str(config.get("credentials_path", "credentials.json")))
+        btn_browse = QPushButton("Выбрать файл...")
+        btn_browse.clicked.connect(self._browse_cred)
+        row_cred.addWidget(self.cred_edit)
+        row_cred.addWidget(btn_browse)
+        cred_lay.addLayout(row_cred)
+
+        row_email = QHBoxLayout()
+        self.email_label = QLabel()
+        self.email_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        btn_copy_email = QPushButton("Копировать email робота")
+        btn_copy_email.clicked.connect(self._copy_email)
+        row_email.addWidget(self.email_label, 1)
+        row_email.addWidget(btn_copy_email)
+        cred_lay.addLayout(row_email)
+        t1_layout.addWidget(cred_box)
+
+        tbl_box = QGroupBox("Подключённые Google Таблицы сотрудников (картриджи)")
+        tbl_lay = QVBoxLayout(tbl_box)
+
+        self.tbl_widget = QTableWidget(0, 4)
+        self.tbl_widget.setHorizontalHeaderLabels(["Вкладка", "Цветовая схема", "ID таблицы", "Главная"])
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tbl_widget.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_widget.setMinimumHeight(140)
+        tbl_lay.addWidget(self.tbl_widget)
+
+        btn_row = QHBoxLayout()
+        btn_add = QPushButton("+ Добавить таблицу")
+        btn_edit = QPushButton("Изменить / Цвет")
+        btn_del = QPushButton("Удалить")
+        btn_test = QPushButton("Проверить связь")
+        btn_add.clicked.connect(self._add_table)
+        btn_edit.clicked.connect(self._edit_table)
+        btn_del.clicked.connect(self._del_table)
+        btn_test.clicked.connect(self._test_connections)
+        btn_row.addWidget(btn_add)
+        btn_row.addWidget(btn_edit)
+        btn_row.addWidget(btn_del)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_test)
+        tbl_lay.addLayout(btn_row)
+        t1_layout.addWidget(tbl_box)
+
+        prn_box = QGroupBox("Таблица ремонта техники (Принтеры)")
+        prn_lay = QVBoxLayout(prn_box)
+        prn_lay.setSpacing(6)
+        self.prn_status_lbl = QLabel("")
+        self.prn_status_lbl.setWordWrap(True)
+        prn_lay.addWidget(self.prn_status_lbl)
+
+        prn_btns = QHBoxLayout()
+        prn_btns.setSpacing(6)
+        btn_prn_cfg = QPushButton("Google Таблица...")
+        btn_prn_cfg.clicked.connect(self._edit_printers_table)
+        btn_prn_xlsx = QPushButton("Тест: загрузить Excel")
+        btn_prn_xlsx.setToolTip("Загрузить локальный файл Принтеры.xlsx в тестовый режим без привязки к Google Диску")
+        btn_prn_xlsx.clicked.connect(self._import_local_printers_excel)
+        btn_prn_clear = QPushButton("Отключить")
+        btn_prn_clear.clicked.connect(self._clear_printers_table)
+        btn_prn_test = QPushButton("Проверить связь")
+        btn_prn_test.clicked.connect(self._test_printers_connection)
+        prn_btns.addWidget(btn_prn_cfg)
+        prn_btns.addWidget(btn_prn_xlsx)
+        prn_btns.addWidget(btn_prn_clear)
+        prn_btns.addStretch()
+        prn_btns.addWidget(btn_prn_test)
+        prn_lay.addLayout(prn_btns)
+        t1_layout.addWidget(prn_box)
+
+        arch_box = QGroupBox("Архивы прошлых лет (только чтение + зелёные счета + подсказки)")
+        arch_lay = QVBoxLayout(arch_box)
+        arch_row = QHBoxLayout()
+        self.btn_load_arch = QPushButton("Загрузить архивы из Google")
+        self.btn_load_arch.setObjectName("PrimaryBtn")
+        self.btn_load_arch.clicked.connect(self._start_archive_load)
+        self.chk_force_arch = QCheckBox("Перезагрузить все листы заново")
+        self.arch_progress = QProgressBar()
+        self.arch_progress.setRange(0, 0)
+        self.arch_progress.setFixedWidth(140)
+        self.arch_progress.setVisible(False)
+        arch_row.addWidget(self.btn_load_arch)
+        arch_row.addWidget(self.chk_force_arch)
+        arch_row.addStretch()
+        arch_row.addWidget(self.arch_progress)
+        arch_lay.addLayout(arch_row)
+
+        self.arch_status_lbl = QLabel()
+        self.arch_status_lbl.setWordWrap(True)
+        self.arch_status_lbl.setStyleSheet("color: #566573; font-size: 9pt;")
+        self._update_arch_stats_label()
+        arch_lay.addWidget(self.arch_status_lbl)
+        t1_layout.addWidget(arch_box)
+        t1_layout.addStretch(1)
+
+        self._pages.addWidget(_wrap_scroll(tab_google))
+
+        # ==================== Page 3: Справочники (Unified 3-panel CatalogTab) ====================
+        self.catalog_tab = CatalogTab(self.cache_db, self.config)
+        self.catalog_tab.catalog_changed.connect(self._on_catalog_modified)
+        self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
+        self._pages.addWidget(self.catalog_tab)
+
+        # ==================== Page 4: Бэкап (Dedicated tab!) ====================
+        tab_bkp = QWidget()
+        tab_bkp.setStyleSheet("background: transparent;")
+        tb_lay = QVBoxLayout(tab_bkp)
+        tb_lay.setContentsMargins(8, 6, 8, 6)
+        tb_lay.setSpacing(10)
+
+        bkp_box = QGroupBox("Ежедневный бэкап журналов (.xlsx)")
+        bl1 = QVBoxLayout(bkp_box)
+        bl1.setSpacing(8)
+        last_bkp = str(config.get("last_backup_date") or "ещё не создавался")
+        self.bkp_lbl = QLabel(
+            f"Последний бэкап: <b>{last_bkp}</b><br>"
+            f"Папка хранения: <code>{get_backups_dir()}</code>"
+        )
+        self.bkp_lbl.setWordWrap(True)
+        b_row1 = QHBoxLayout()
+        btn_bkp_now = QPushButton("Сделать бэкап журналов сейчас")
+        btn_bkp_now.setObjectName("PrimaryBtn")
+        btn_bkp_now.clicked.connect(self._run_backup_now)
+        btn_open_bkp = QPushButton("Открыть папку бэкапов")
+        btn_open_bkp.clicked.connect(lambda: self._open_folder(get_backups_dir()))
+        b_row1.addWidget(btn_bkp_now)
+        b_row1.addWidget(btn_open_bkp)
+        b_row1.addStretch()
+        bl1.addWidget(self.bkp_lbl)
+        bl1.addLayout(b_row1)
+        tb_lay.addWidget(bkp_box)
+
+        price_bkp_box = QGroupBox("Резервная копия прайса (локально в папке программы)")
+        bl2 = QVBoxLayout(price_bkp_box)
+        bl2.setSpacing(8)
+        price_bkp_file = get_app_dir() / "backup" / "Прайс_Экселент-Псков_резерв.xlsx"
+        self.price_bkp_lbl = QLabel(
+            f"Файл резервной копии прайса обновляется автоматически после каждой правки цен:<br>"
+            f"<code>{price_bkp_file}</code>"
+        )
+        self.price_bkp_lbl.setWordWrap(True)
+        b_row2 = QHBoxLayout()
+        btn_price_bkp = QPushButton("Обновить резерв прайса (.xlsx)")
+        btn_price_bkp.clicked.connect(self._run_price_backup_now)
+        btn_open_pbkp = QPushButton("Открыть папку backup/")
+        btn_open_pbkp.clicked.connect(lambda: self._open_folder(get_app_dir() / "backup"))
+        b_row2.addWidget(btn_price_bkp)
+        b_row2.addWidget(btn_open_pbkp)
+        b_row2.addStretch()
+        bl2.addWidget(self.price_bkp_lbl)
+        bl2.addLayout(b_row2)
+        tb_lay.addWidget(price_bkp_box)
+        tb_lay.addStretch(1)
+
+        self._pages.addWidget(_wrap_scroll(tab_bkp))
+
+        # ==================== Bottom Dialog Buttons ====================
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
@@ -537,8 +642,76 @@ class SettingsDialog(QDialog):
         self._refresh_email_label()
         self._refresh_table_list()
         self._refresh_printers_label()
-        self._rebuild_visible_tabs_checks()
-        fit_dialog_to_screen(self, 860, 620, parent=parent, min_w=640, min_h=460)
+        self._rebuild_tabs_and_colors_table()
+        self._switch_nav_page(0)
+        fit_dialog_to_screen(self, 920, 650, parent=parent, min_w=680, min_h=480)
+
+    def _switch_nav_page(self, idx: int) -> None:
+        self._pages.setCurrentIndex(idx)
+        for i, btn in enumerate(self._nav_buttons):
+            is_sel = i == idx
+            btn.setChecked(is_sel)
+            if is_sel:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #198744; color: #FFFFFF; border: 1px solid #145A32; "
+                    "border-radius: 7px; font-weight: 700; padding: 4px 14px; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #FFFFFF; color: #34495E; border: 1px solid #CFD8DC; "
+                    "border-radius: 7px; font-weight: 500; padding: 4px 14px; }"
+                    "QPushButton:hover { background-color: #F4F8F6; border-color: #85929E; }"
+                )
+
+    def _refresh_reserve_label(self) -> None:
+        res_nums = self.config.get_reserved_numbers()
+        if res_nums:
+            res_text = f"<b>{len(res_nums)} шт.</b> ({res_nums[0]}–{res_nums[-1]}) — готово для работы онлайн и офлайн"
+        else:
+            res_text = "Пока 0 шт. (зарезервируется автоматически при подключении)"
+        self.reserve_lbl.setText(res_text)
+
+    def _reserve_extra_block_now(self) -> None:
+        main_tbl = self.config.get_main_table()
+        if not main_tbl:
+            QMessageBox.information(self, "Запас номеров", "Сначала подключите основную Google Таблицу.")
+            return
+        try:
+            self._apply_draft_to_config(save=False)
+            self.sheets.reset_client()
+            b_size = int(self.config.get("counter_block_size", 15))
+            master = self.master_combo.currentText().strip() or str(self.config.get("current_master", "Костя"))
+            s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
+            self.config.add_reserved_block(s_num, e_num)
+            self.counter_spin.setValue(int(self.config.get("counter_start", e_num + 1)))
+            self._refresh_reserve_label()
+            QMessageBox.information(self, "Запас пополнен", f"Забронирован дополнительный блок: {s_num}–{e_num}.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка бронирования", f"Не удалось получить блок номеров из Google:\n{exc}")
+
+    def _apply_ui_scale_button(self) -> None:
+        val = clamp_ui_scale_pct(int(self.ui_scale_spin.value()))
+        self._applied_ui_scale = val
+        self.ui_scale_changed.emit(val)
+
+    def _reset_ui_scale_100(self) -> None:
+        self.ui_scale_spin.setValue(100)
+        self._apply_ui_scale_button()
+
+    def _open_folder(self, folder_path: Any) -> None:
+        from pathlib import Path as _P
+        p = _P(folder_path)
+        p.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.resolve())))
+
+    def _run_price_backup_now(self) -> None:
+        try:
+            from app.price_data import export_price_backup_xlsx
+            out = get_app_dir() / "backup" / "Прайс_Экселент-Псков_резерв.xlsx"
+            path = export_price_backup_xlsx(self.cache_db.get_price_items(), out)
+            QMessageBox.information(self, "Резервная копия прайса", f"Таблица прайса сохранена:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось сохранить резервную копию прайса:\n{exc}")
 
     def _on_catalog_modified(self) -> None:
         self.catalog_was_modified = True
@@ -705,7 +878,7 @@ class SettingsDialog(QDialog):
             self.tbl_widget.setItem(i, 2, QTableWidgetItem(item["spreadsheet_id"]))
             self.tbl_widget.setItem(i, 3, QTableWidgetItem("★ Да" if item.get("is_main") else ""))
         if hasattr(self, 'vis_tabs_flow'):
-            self._rebuild_visible_tabs_checks()
+            self._rebuild_tabs_and_colors_table()
 
     def _set_single_main(self, main_index: int) -> None:
         for i, item in enumerate(self.tables_draft):
@@ -964,14 +1137,14 @@ class SettingsDialog(QDialog):
             res.pop("is_main", None)
             self.printers_draft = res
             self._refresh_printers_label()
-            self._rebuild_visible_tabs_checks()
+            self._rebuild_tabs_and_colors_table()
 
     def _clear_printers_table(self) -> None:
         if not self.printers_draft:
             return
         self.printers_draft = None
         self._refresh_printers_label()
-        self._rebuild_visible_tabs_checks()
+        self._rebuild_tabs_and_colors_table()
 
     def _test_printers_connection(self) -> None:
         if self.printers_draft and self.printers_draft.get("spreadsheet_id") == "LOCAL_PRINTERS_TEST":
@@ -986,51 +1159,144 @@ class SettingsDialog(QDialog):
         prefix = "✅" if ok else "❌"
         QMessageBox.information(self, "Проверка связи (Принтеры)", f"{prefix} {self.printers_draft['name']}: {msg}")
 
-    def _sync_hidden_draft_from_checks(self) -> None:
+
+    def _sync_tabs_and_colors_draft(self) -> None:
         for key, cb in self._tab_vis_checks.items():
             if cb.isChecked():
                 self._hidden_tabs_draft.discard(key)
             else:
                 self._hidden_tabs_draft.add(key)
 
-    def _rebuild_visible_tabs_checks(self) -> None:
-        self._sync_hidden_draft_from_checks()
-        while self.vis_tabs_flow.count():
-            it = self.vis_tabs_flow.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-        self._tab_vis_checks.clear()
+        for key, combo in self._tab_color_combos.items():
+            theme_id = str(combo.currentData() or "mint")
+            custom_hex = self._tab_custom_hex.get(key, "") if theme_id == "custom" else ""
+            applied = False
+            for t in self.tables_draft:
+                if str(t.get("spreadsheet_id") or "") == key:
+                    t["theme"] = theme_id
+                    t["custom_color"] = custom_hex
+                    applied = True
+                    break
+            if not applied and key == "printers" and self.printers_draft:
+                self.printers_draft["theme"] = theme_id
+                self.printers_draft["custom_color"] = custom_hex
+                applied = True
+            if not applied:
+                self._tab_colors_draft[key] = {"theme": theme_id, "custom_color": custom_hex}
 
-        entries = [
-            ("search_cartridges", "Поиск: Картриджи"),
-            ("search_printers", "Поиск: Принтеры"),
+    def _pick_tab_custom_color(self, key: str, combo: QComboBox) -> None:
+        cur = self._tab_custom_hex.get(key) or "#3498DB"
+        col = QColorDialog.getColor(QColor(cur), self, "Выберите цвет вкладки")
+        if col.isValid():
+            hex_c = col.name()
+            self._tab_custom_hex[key] = hex_c
+            c_idx = combo.findData("custom")
+            if c_idx >= 0:
+                combo.setItemIcon(c_idx, make_color_dot_icon(hex_c))
+                combo.setCurrentIndex(c_idx)
+
+    def _rebuild_tabs_and_colors_table(self) -> None:
+        if self._tab_vis_checks or self._tab_color_combos:
+            self._sync_tabs_and_colors_draft()
+
+        self._tab_vis_checks.clear()
+        self._tab_color_combos.clear()
+
+        entries: List[Dict[str, str]] = [
+            {
+                "key": "search_cartridges",
+                "label": "Поиск: Картриджи",
+                "default_theme": "mint",
+            },
+            {
+                "key": "search_printers",
+                "label": "Поиск: Принтеры",
+                "default_theme": "sky",
+            },
         ]
-        for t in self.tables_draft:
+        for idx, t in enumerate(self.tables_draft):
             sid = str(t.get("spreadsheet_id") or "")
             if sid:
-                entries.append((sid, f"Картриджи: {t.get('name', 'Таблица')}"))
+                entries.append(
+                    {
+                        "key": sid,
+                        "label": f"Картриджи: {t.get('name', 'Таблица')}",
+                        "theme": str(t.get("theme") or default_theme_for_index(idx)),
+                        "custom_color": str(t.get("custom_color") or ""),
+                    }
+                )
         prn_label = f"Техника: {self.printers_draft['name']}" if self.printers_draft else "Принтеры (техника)"
-        entries.append(("printers", prn_label))
+        entries.append(
+            {
+                "key": "printers",
+                "label": prn_label,
+                "theme": str((self.printers_draft or {}).get("theme") or "lavender"),
+                "custom_color": str((self.printers_draft or {}).get("custom_color") or ""),
+            }
+        )
         entries.extend(
             [
-                ("typo", "Типография"),
-                ("price", "Прайс"),
-                ("reports", "Отчёты"),
+                {"key": "typo", "label": "Типография", "default_theme": "peach"},
+                {"key": "price", "label": "Прайс", "default_theme": "sand"},
+                {"key": "reports", "label": "Отчёты", "default_theme": "rose"},
             ]
         )
 
-        for key, label in entries:
-            cb = QCheckBox(label)
+        self.tabs_colors_table.setRowCount(len(entries))
+        for r_i, ent in enumerate(entries):
+            key = ent["key"]
+            label = ent["label"]
+
+            if "theme" in ent:
+                cur_theme = ent["theme"]
+                cur_custom = ent.get("custom_color", "")
+            else:
+                saved = self._tab_colors_draft.get(key) or self.config.get_tab_theme(key, ent.get("default_theme", "mint"))
+                cur_theme = str(saved.get("theme") or ent.get("default_theme", "mint"))
+                cur_custom = str(saved.get("custom_color") or "")
+
+            self._tab_custom_hex[key] = cur_custom or "#3498DB"
+
+            # Col 0: visibility checkbox centered
+            chk_host = QWidget()
+            chk_host.setStyleSheet("background: transparent;")
+            ch_l = QHBoxLayout(chk_host)
+            ch_l.setContentsMargins(0, 0, 0, 0)
+            ch_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cb = QCheckBox()
             cb.setChecked(key not in self._hidden_tabs_draft)
+            ch_l.addWidget(cb)
             self._tab_vis_checks[key] = cb
-            self.vis_tabs_flow.addWidget(cb)
+            self.tabs_colors_table.setCellWidget(r_i, 0, chk_host)
+
+            # Col 1: tab name
+            it_lbl = QTableWidgetItem(label)
+            self.tabs_colors_table.setItem(r_i, 1, it_lbl)
+
+            # Col 2: color theme combo
+            combo = QComboBox()
+            combo.setMinimumWidth(168)
+            for preset in PASTEL_PRESETS:
+                combo.addItem(make_color_dot_icon(preset["dot"]), preset["name"], preset["id"])
+            combo.addItem(make_color_dot_icon(self._tab_custom_hex[key]), "Свой цвет...", "custom")
+            c_idx = combo.findData(cur_theme)
+            combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+            self._tab_color_combos[key] = combo
+            self.tabs_colors_table.setCellWidget(r_i, 2, combo)
+
+            # Col 3: pick custom color button
+            btn_pick = QPushButton("Палитра...")
+            btn_pick.setFixedHeight(26)
+            btn_pick.clicked.connect(lambda _c=False, k=key, cm=combo: self._pick_tab_custom_color(k, cm))
+            self.tabs_colors_table.setCellWidget(r_i, 3, btn_pick)
 
     def _apply_draft_to_config(self, save: bool = True) -> None:
+        self._sync_tabs_and_colors_draft()
         masters = [self.master_combo.itemText(i) for i in range(self.master_combo.count())]
         self.config.set("credentials_path", self.cred_edit.text().strip() or "credentials.json", autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
         self.config.set_printers_table(self.printers_draft, autosave=False)
-        self._sync_hidden_draft_from_checks()
+        self.config.set("tab_colors", self._tab_colors_draft, autosave=False)
         self.config.set_hidden_tabs(sorted(self._hidden_tabs_draft), autosave=False)
         self.config.set("masters", masters, autosave=False)
         self.config.set("current_master", self.master_combo.currentText().strip(), autosave=False)
@@ -1044,12 +1310,12 @@ class SettingsDialog(QDialog):
             self.config.save()
 
     def _cancel_and_close(self) -> None:
-        if clamp_ui_scale_pct(int(self.ui_scale_spin.value())) != self._initial_ui_scale:
+        if self._applied_ui_scale != self._initial_ui_scale:
             self.ui_scale_changed.emit(self._initial_ui_scale)
         self.reject()
 
     def _save_and_close(self) -> None:
-        self._sync_hidden_draft_from_checks()
+        self._sync_tabs_and_colors_draft()
         if self._tab_vis_checks and not any(cb.isChecked() for cb in self._tab_vis_checks.values()):
             QMessageBox.warning(
                 self,

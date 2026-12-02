@@ -1,4 +1,20 @@
+import base64
+import tempfile
+from pathlib import Path
 from typing import Optional
+
+_CHECK_WHITE_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAYAAABWdVznAAAAoklEQVR4nJXRsW0CQRSE4bccMqIBIiIsWqAPZLkARBG0QEJGQhVYohFLlEAd5iPgoTvgxJlJ9mn233nSbMSbKl0AehEhIqKUogvuDGzC/TwX2GOS2+q0m9GAP111wvTuQUvyCL84Y5ZeFehhiAOWeTHGMdO/m0GBCgPsEpjjJ+evO/ixDWzU2qb30VofqpxXWOfm6mW1/+n9CchNJSL+2n72Akidtob39JCUAAAAAElFTkSuQmCC"
+
+
+def _ensure_check_icon_posix() -> str:
+    try:
+        p = Path(tempfile.gettempdir()) / "xservice_check_white_v24.png"
+        if not p.exists() or p.stat().st_size < 40:
+            p.write_bytes(base64.b64decode(_CHECK_WHITE_PNG_B64))
+        return p.resolve().as_posix()
+    except Exception:
+        return ""
+
 
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
@@ -82,6 +98,8 @@ def build_app_stylesheet(ui_scale_pct: int = 100) -> str:
 
     arrow_down = get_arrow_down_png().resolve().as_posix()
     arrow_up = get_arrow_up_png().resolve().as_posix()
+    check_white = _ensure_check_icon_posix()
+    chk_sz = max(14, int(round(16 * s)))
     return f"""
 QMainWindow, QDialog {{
     background-color: #F4F6F7;
@@ -368,6 +386,67 @@ QHeaderView::section {{
     padding: {hdr_pad_v}px {hdr_pad_h}px;
     border: none;
     border-right: 1px solid #1E8449;
+}}
+QCheckBox {{
+    spacing: 6px;
+}}
+QCheckBox::indicator {{
+    width: {chk_sz}px;
+    height: {chk_sz}px;
+    border: 1.5px solid #95A5A6;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+}}
+QCheckBox::indicator:hover {{
+    border: 1.5px solid #198744;
+    background-color: #F4FAF6;
+}}
+QCheckBox::indicator:checked {{
+    border: 1.5px solid #198744;
+    background-color: #198744;
+    image: url("{check_white}");
+}}
+QCheckBox::indicator:checked:hover {{
+    border: 1.5px solid #145A32;
+    background-color: #1E9E51;
+    image: url("{check_white}");
+}}
+QCheckBox::indicator:disabled {{
+    border: 1.5px solid #D5DBDB;
+    background-color: #F2F4F4;
+}}
+QSlider::groove:horizontal {{
+    border: 1px solid #CFD8DC;
+    height: 6px;
+    background: #E5E8E8;
+    border-radius: 3px;
+}}
+QSlider::sub-page:horizontal {{
+    background: #198744;
+    border: 1px solid #198744;
+    height: 6px;
+    border-radius: 3px;
+}}
+QSlider::add-page:horizontal {{
+    background: #E5E8E8;
+    border: 1px solid #CFD8DC;
+    height: 6px;
+    border-radius: 3px;
+}}
+QSlider::handle:horizontal {{
+    background: #FFFFFF;
+    border: 2px solid #198744;
+    width: 15px;
+    height: 15px;
+    margin: -6px 0;
+    border-radius: 8px;
+}}
+QSlider::handle:horizontal:hover {{
+    background: #EAFAF1;
+    border: 2px solid #145A32;
+}}
+QSlider::handle:horizontal:pressed {{
+    background: #198744;
 }}
 {GLOBAL_ROUNDED_SCROLLBAR_QSS}
 """

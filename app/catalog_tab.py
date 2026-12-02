@@ -1,19 +1,18 @@
+from typing import Any, Dict, List
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMessageBox,
     QPushButton,
-    QSplitter,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -24,296 +23,662 @@ from app.cache_db import CacheDB
 from app.config import AppConfig
 
 
-class ModelEditDialog(QDialog):
-    def __init__(self, model_name: str = "", is_inkjet: bool = False, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Карточка модели картриджа")
-        self.resize(380, 140)
-        lay = QVBoxLayout(self)
-        form = QFormLayout()
-
-        self.name_edit = QLineEdit(model_name)
-        self.name_edit.setPlaceholderText("Например: HP 85A или Canon PG-445")
-        self.type_combo = QComboBox()
-        self.type_combo.addItem("Лазерный (с №)", False)
-        self.type_combo.addItem("Струйный (без №)", True)
-        self.type_combo.setCurrentIndex(1 if is_inkjet else 0)
-
-        form.addRow("Модель:", self.name_edit)
-        form.addRow("Тип картриджа:", self.type_combo)
-        lay.addLayout(form)
-
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self._check)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
-
-    def _check(self) -> None:
-        if not self.name_edit.text().strip():
-            QMessageBox.warning(self, "Проверка", "Введите название модели.")
-            return
-        self.accept()
-
-    def values(self):
-        return self.name_edit.text().strip(), bool(self.type_combo.currentData())
-
-
 class CatalogTab(QWidget):
-    """'Справочники' widget (inside Settings): Models, Clients, and Toners."""
+    """
+    Unified 3-panel 'Справочники' editor inside Settings:
+      - Left: Section selector with live item counts
+      - Center: Unified searchable table supporting Ctrl/Shift multi-select
+      - Right: Context-specific editor & bulk action panel (bulk delete, merge duplicates, price/COGS)
+    """
 
     catalog_changed = Signal()
     toners_changed = Signal()
+
+    SECTIONS = [
+        ("models", "Картриджи"),
+        ("parts", "Расходные материалы"),
+        ("toners", "Тонеры"),
+        ("printer_works", "Работы (Принтеры)"),
+        ("orgs", "Клиенты"),
+    ]
 
     def __init__(self, cache_db: CacheDB, config: AppConfig, parent=None):
         super().__init__(parent)
         self.cache_db = cache_db
         self.config = config
+        self._active_section: str = "orgs"
+        self._sec_buttons: Dict[str, QPushButton] = {}
+        self._sec_badges: Dict[str, QLabel] = {}
+        self._current_rows: List[Dict[str, Any]] = []
+
         self._build_ui()
         self.refresh_all()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        root = QHBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(8)
+        root.setSpacing(10)
 
-        hint = QLabel(
-            "Справочники моделей картриджей (тип <b>Лазерный / Струйный</b>), клиентов и <b>тонеров</b>. "
-            "Модели и клиенты заполняются автоматически из ваших таблиц и архивов, популярные показываются сверху."
+        left_card = QFrame()
+        left_card.setObjectName("CatLeftPane")
+        left_card.setFixedWidth(228)
+        left_card.setStyleSheet(
+            """
+            QFrame#CatLeftPane {
+                background-color: #F8FAFB;
+                border: 1px solid #DCE4E8;
+                border-radius: 8px;
+            }
+            """
         )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #566573;")
-        root.addWidget(hint)
+        l_lay = QVBoxLayout(left_card)
+        l_lay.setContentsMargins(8, 10, 8, 10)
+        l_lay.setSpacing(6)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        l_hdr = QLabel("РАЗДЕЛЫ")
+        l_hdr.setStyleSheet("font-size: 8.5pt; font-weight: 700; color: #7F8C8D; padding-left: 4px;")
+        l_lay.addWidget(l_hdr)
 
-        # ---- 1. Models ----
-        models_box = QGroupBox("Модели картриджей")
-        m_lay = QVBoxLayout(models_box)
+        for key, label in self.SECTIONS:
+            btn = QPushButton()
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(38)
+            bl = QHBoxLayout(btn)
+            bl.setContentsMargins(10, 0, 8, 0)
+            bl.setSpacing(6)
+            lbl_txt = QLabel(label)
+            lbl_txt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            lbl_txt.setStyleSheet("background: transparent; border: none; font-weight: 600;")
+            badge = QLabel("0")
+            badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setMinimumWidth(36)
+            badge.setFixedHeight(20)
+            badge.setStyleSheet(
+                "background: #EAECEE; color: #566573; border-radius: 10px; "
+                "font-size: 8.2pt; font-weight: 700; padding: 0px 6px;"
+            )
+            bl.addWidget(lbl_txt, 1)
+            bl.addWidget(badge)
+            btn.clicked.connect(lambda _chk=False, k=key: self._select_section(k))
+            self._sec_buttons[key] = btn
+            self._sec_badges[key] = badge
+            l_lay.addWidget(btn)
 
-        m_top = QHBoxLayout()
-        self.model_search = QLineEdit()
-        self.model_search.setPlaceholderText("Поиск модели...")
-        self.model_search.setClearButtonEnabled(True)
-        self.model_search.textChanged.connect(self._refresh_models)
-        self.model_count_lbl = QLabel("0")
-        self.model_count_lbl.setStyleSheet("color: #566573;")
-        m_top.addWidget(self.model_search, 1)
-        m_top.addWidget(self.model_count_lbl)
-        m_lay.addLayout(m_top)
+        l_lay.addStretch(1)
 
-        self.models_table = QTableWidget(0, 2)
-        self.models_table.setHorizontalHeaderLabels(["Модель", "Тип"])
-        self.models_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.models_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.models_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.models_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.models_table.setAlternatingRowColors(True)
-        self.models_table.doubleClicked.connect(self._edit_model)
-        m_lay.addWidget(self.models_table, 1)
+        hint_card = QFrame()
+        hint_card.setStyleSheet(
+            "QFrame { background-color: #FEF9E7; border: 1px solid #F7DC6F; border-radius: 6px; }"
+        )
+        h_lay = QVBoxLayout(hint_card)
+        h_lay.setContentsMargins(8, 7, 8, 7)
+        h_lay.setSpacing(2)
+        ht = QLabel("Мультивыбор:")
+        ht.setStyleSheet("font-weight: 700; font-size: 8.5pt; color: #7D6608; border: none; background: transparent;")
+        hb = QLabel("• Ctrl + клик — несколько строк\n• Shift + клик — диапазон\n• Удобно для массового удаления")
+        hb.setWordWrap(True)
+        hb.setStyleSheet("font-size: 8.2pt; color: #5D6D7E; border: none; background: transparent;")
+        h_lay.addWidget(ht)
+        h_lay.addWidget(hb)
+        l_lay.addWidget(hint_card)
 
-        m_btns = QHBoxLayout()
-        btn_m_add = QPushButton("+")
-        btn_m_add.setToolTip("Добавить модель")
-        btn_m_add.setFixedWidth(30)
-        btn_m_toggle = QPushButton("Лазер ↔ Стр.")
-        btn_m_edit = QPushButton("Изм.")
-        btn_m_del = QPushButton("Удал.")
-        btn_m_add.clicked.connect(self._add_model)
-        btn_m_toggle.clicked.connect(self._toggle_model_type)
-        btn_m_edit.clicked.connect(self._edit_model)
-        btn_m_del.clicked.connect(self._delete_model)
-        m_btns.addWidget(btn_m_add)
-        m_btns.addWidget(btn_m_toggle)
-        m_btns.addWidget(btn_m_edit)
-        m_btns.addWidget(btn_m_del)
-        m_lay.addLayout(m_btns)
+        root.addWidget(left_card)
 
-        # ---- 2. Clients ----
-        orgs_box = QGroupBox("Клиенты")
-        o_lay = QVBoxLayout(orgs_box)
+        center_lay = QVBoxLayout()
+        center_lay.setSpacing(6)
 
-        o_top = QHBoxLayout()
-        self.org_search = QLineEdit()
-        self.org_search.setPlaceholderText("Поиск клиента...")
-        self.org_search.setClearButtonEnabled(True)
-        self.org_search.textChanged.connect(self._refresh_orgs)
-        self.org_count_lbl = QLabel("0")
-        self.org_count_lbl.setStyleSheet("color: #566573;")
-        o_top.addWidget(self.org_search, 1)
-        o_top.addWidget(self.org_count_lbl)
-        o_lay.addLayout(o_top)
+        c_top = QHBoxLayout()
+        c_top.setSpacing(8)
+        self.sec_title_lbl = QLabel("Клиенты")
+        self.sec_title_lbl.setStyleSheet("font-size: 12pt; font-weight: 700; color: #1C2833;")
+        self.sel_pill_lbl = QLabel("")
+        self.sel_pill_lbl.setVisible(False)
+        self.sel_pill_lbl.setStyleSheet(
+            "background: #D4EFDF; color: #145A32; border: 1px solid #82E0AA; "
+            "border-radius: 10px; padding: 2px 9px; font-size: 8.5pt; font-weight: 700;"
+        )
+        c_top.addWidget(self.sec_title_lbl)
+        c_top.addWidget(self.sel_pill_lbl)
+        c_top.addStretch(1)
+        center_lay.addLayout(c_top)
 
-        self.orgs_list = QListWidget()
-        self.orgs_list.setAlternatingRowColors(True)
-        self.orgs_list.doubleClicked.connect(self._rename_org)
-        o_lay.addWidget(self.orgs_list, 1)
+        srch_row = QHBoxLayout()
+        srch_row.setSpacing(6)
+        self.search_edit = QLineEdit()
+        self.search_edit.setFixedHeight(28)
+        self.search_edit.setPlaceholderText("Поиск по разделу...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(lambda _t: self._populate_table())
+        self.count_lbl = QLabel("0")
+        self.count_lbl.setStyleSheet("color: #566573; font-size: 9pt; font-weight: 600;")
+        srch_row.addWidget(self.search_edit, 1)
+        srch_row.addWidget(self.count_lbl)
+        center_lay.addLayout(srch_row)
 
-        o_btns = QHBoxLayout()
-        btn_o_add = QPushButton("+ Добавить")
-        btn_o_ren = QPushButton("Изм.")
-        btn_o_del = QPushButton("Удал.")
-        btn_o_add.clicked.connect(self._add_org)
-        btn_o_ren.clicked.connect(self._rename_org)
-        btn_o_del.clicked.connect(self._delete_org)
-        o_btns.addWidget(btn_o_add)
-        o_btns.addWidget(btn_o_ren)
-        o_btns.addWidget(btn_o_del)
-        o_btns.addStretch()
-        o_lay.addLayout(o_btns)
+        self.table = QTableWidget(0, 2)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.setStyleSheet(
+            """
+            QTableWidget {
+                background-color: #FFFFFF;
+                alternate-background-color: #F8FBF9;
+                border: 1px solid #CFD8DC;
+                border-radius: 6px;
+                gridline-color: #E5ECE9;
+                selection-background-color: #D4EFDF;
+                selection-color: #145A32;
+            }
+            QTableWidget::item {
+                padding: 2px 8px;
+            }
+            """
+        )
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        center_lay.addWidget(self.table, 1)
 
-        # ---- 3. Toners (moved here from "+" button in form!) ----
-        toners_box = QGroupBox("Тонеры")
-        t_lay = QVBoxLayout(toners_box)
+        root.addLayout(center_lay, 1)
 
-        self.toners_list = QListWidget()
-        self.toners_list.setAlternatingRowColors(True)
-        self.toners_list.doubleClicked.connect(self._rename_toner)
-        t_lay.addWidget(self.toners_list, 1)
+        right_card = QFrame()
+        right_card.setObjectName("CatRightPane")
+        right_card.setFixedWidth(266)
+        right_card.setStyleSheet(
+            """
+            QFrame#CatRightPane {
+                background-color: #F8FAFB;
+                border: 1px solid #DCE4E8;
+                border-radius: 8px;
+            }
+            """
+        )
+        r_lay = QVBoxLayout(right_card)
+        r_lay.setContentsMargins(12, 10, 12, 10)
+        r_lay.setSpacing(8)
 
-        t_btns = QHBoxLayout()
-        btn_t_add = QPushButton("+ Добавить")
-        btn_t_ren = QPushButton("Изм.")
-        btn_t_del = QPushButton("Удал.")
-        btn_t_add.clicked.connect(self._add_toner)
-        btn_t_ren.clicked.connect(self._rename_toner)
-        btn_t_del.clicked.connect(self._delete_toner)
-        t_btns.addWidget(btn_t_add)
-        t_btns.addWidget(btn_t_ren)
-        t_btns.addWidget(btn_t_del)
-        t_lay.addLayout(t_btns)
+        self.ed_header_lbl = QLabel("ДЕЙСТВИЯ")
+        self.ed_header_lbl.setStyleSheet("font-size: 8.8pt; font-weight: 700; color: #1B4F72;")
+        r_lay.addWidget(self.ed_header_lbl)
 
-        splitter.addWidget(models_box)
-        splitter.addWidget(orgs_box)
-        splitter.addWidget(toners_box)
-        splitter.setSizes([310, 310, 190])
-        root.addWidget(splitter, 1)
+        self.ed_sel_info = QLabel("Выберите строку или несколько (Ctrl / Shift)")
+        self.ed_sel_info.setWordWrap(True)
+        self.ed_sel_info.setStyleSheet("font-size: 8.8pt; color: #566573;")
+        r_lay.addWidget(self.ed_sel_info)
+
+        self.btn_del_sel = QPushButton("Удалить выбранные")
+        self.btn_del_sel.setFixedHeight(32)
+        self.btn_del_sel.setStyleSheet(
+            "QPushButton { background-color: #FDEDEC; color: #922B21; border: 1px solid #F1948A; font-weight: 600; }"
+            "QPushButton:hover { background-color: #FADBD8; }"
+            "QPushButton:disabled { background-color: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
+        )
+        self.btn_del_sel.clicked.connect(self._delete_selected)
+        r_lay.addWidget(self.btn_del_sel)
+
+        self.btn_ctx_bulk = QPushButton("Объединить дубли...")
+        self.btn_ctx_bulk.setFixedHeight(32)
+        self.btn_ctx_bulk.setStyleSheet(
+            "QPushButton { background-color: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; font-weight: 600; }"
+            "QPushButton:hover { background-color: #D6EAF8; }"
+            "QPushButton:disabled { background-color: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
+        )
+        self.btn_ctx_bulk.clicked.connect(self._run_ctx_bulk_action)
+        r_lay.addWidget(self.btn_ctx_bulk)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("color: #DCE4E8;")
+        r_lay.addWidget(sep)
+
+        self.lbl_name = QLabel("Название:")
+        self.lbl_name.setStyleSheet("font-size: 8.8pt; font-weight: 600; color: #34495E;")
+        self.ed_name = QLineEdit()
+        self.ed_name.setFixedHeight(28)
+        self.ed_name.setPlaceholderText("Введите название...")
+        r_lay.addWidget(self.lbl_name)
+        r_lay.addWidget(self.ed_name)
+
+        self.lbl_type = QLabel("Тип:")
+        self.lbl_type.setStyleSheet("font-size: 8.8pt; font-weight: 600; color: #34495E;")
+        self.ed_type_combo = QComboBox()
+        self.ed_type_combo.setFixedHeight(28)
+        r_lay.addWidget(self.lbl_type)
+        r_lay.addWidget(self.ed_type_combo)
+
+        self.price_host = QWidget()
+        self.price_host.setStyleSheet("background: transparent;")
+        p_lay = QHBoxLayout(self.price_host)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        p_lay.setSpacing(8)
+
+        c1 = QVBoxLayout()
+        c1.setSpacing(3)
+        lp1 = QLabel("Цена (₽):")
+        lp1.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #145A32;")
+        self.ed_price = QSpinBox()
+        self.ed_price.setRange(0, 500000)
+        self.ed_price.setSingleStep(50)
+        self.ed_price.setFixedHeight(28)
+        c1.addWidget(lp1)
+        c1.addWidget(self.ed_price)
+
+        c2 = QVBoxLayout()
+        c2.setSpacing(3)
+        lp2 = QLabel("Себестоим. (₽):")
+        lp2.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #7D6608;")
+        self.ed_cogs = QSpinBox()
+        self.ed_cogs.setRange(0, 500000)
+        self.ed_cogs.setSingleStep(50)
+        self.ed_cogs.setFixedHeight(28)
+        c2.addWidget(lp2)
+        c2.addWidget(self.ed_cogs)
+
+        p_lay.addLayout(c1, 1)
+        p_lay.addLayout(c2, 1)
+        r_lay.addWidget(self.price_host)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        self.btn_add = QPushButton("+ Добавить")
+        self.btn_add.setObjectName("PrimaryBtn")
+        self.btn_add.setFixedHeight(32)
+        self.btn_add.clicked.connect(self._add_item)
+
+        self.btn_save = QPushButton("Сохранить")
+        self.btn_save.setFixedHeight(32)
+        self.btn_save.clicked.connect(self._save_selected_item)
+
+        act_row.addWidget(self.btn_add, 1)
+        act_row.addWidget(self.btn_save, 1)
+        r_lay.addLayout(act_row)
+
+        r_lay.addStretch(1)
+        root.addWidget(right_card)
+
+        self._style_section_buttons()
+
+    def _style_section_buttons(self) -> None:
+        for key, btn in self._sec_buttons.items():
+            is_act = key == self._active_section
+            btn.setChecked(is_act)
+            if is_act:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #EAFAF1; border: 1.5px solid #198744; "
+                    "border-radius: 7px; color: #145A32; text-align: left; }"
+                )
+                self._sec_badges[key].setStyleSheet(
+                    "background: #198744; color: #FFFFFF; border-radius: 10px; "
+                    "font-size: 8.2pt; font-weight: 700; padding: 0px 6px;"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #FFFFFF; border: 1px solid #E5E8E8; "
+                    "border-radius: 7px; color: #2C3E50; text-align: left; }"
+                    "QPushButton:hover { background-color: #F4F8F6; border-color: #BDC3C7; }"
+                )
+                self._sec_badges[key].setStyleSheet(
+                    "background: #EAECEE; color: #566573; border-radius: 10px; "
+                    "font-size: 8.2pt; font-weight: 700; padding: 0px 6px;"
+                )
+
+    def _select_section(self, key: str) -> None:
+        self._active_section = key
+        self._style_section_buttons()
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self._configure_right_pane_for_section()
+        self._populate_table()
+
+    def _configure_right_pane_for_section(self) -> None:
+        sec = self._active_section
+        title_map = dict(self.SECTIONS)
+        self.sec_title_lbl.setText(title_map.get(sec, "Справочник"))
+        self.ed_header_lbl.setText(f"ДЕЙСТВИЯ: {title_map.get(sec, '').upper()}")
+
+        self.ed_name.clear()
+        self.ed_price.setValue(0)
+        self.ed_cogs.setValue(0)
+
+        if sec == "orgs":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.price_host.setVisible(False)
+            self.btn_ctx_bulk.setVisible(True)
+            self.btn_ctx_bulk.setText("Объединить дубли...")
+            self.ed_name.setPlaceholderText("Название организации / клиента...")
+        elif sec == "models":
+            self.lbl_type.setVisible(True)
+            self.lbl_type.setText("Тип картриджа:")
+            self.ed_type_combo.setVisible(True)
+            self.ed_type_combo.clear()
+            self.ed_type_combo.addItem("Лазерный (с №)", False)
+            self.ed_type_combo.addItem("Струйный (без №)", True)
+            self.price_host.setVisible(False)
+            self.btn_ctx_bulk.setVisible(True)
+            self.btn_ctx_bulk.setText("Переключить Лазер ↔ Стр.")
+            self.ed_name.setPlaceholderText("Например: HP 85A или PG-445...")
+        elif sec == "parts":
+            self.lbl_type.setVisible(True)
+            self.lbl_type.setText("Категория:")
+            self.ed_type_combo.setVisible(True)
+            self.ed_type_combo.clear()
+            self.ed_type_combo.addItem("Лазерные (ремонт)", "repair_parts")
+            self.ed_type_combo.addItem("Струйные (работы)", "inkjet_parts")
+            self.price_host.setVisible(True)
+            self.btn_ctx_bulk.setVisible(False)
+            self.ed_name.setPlaceholderText("Например: Барабан, Ракель...")
+        elif sec == "printer_works":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.price_host.setVisible(True)
+            self.btn_ctx_bulk.setVisible(False)
+            self.ed_name.setPlaceholderText("Например: ТО, Замена печки...")
+        else:
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.price_host.setVisible(False)
+            self.btn_ctx_bulk.setVisible(False)
+            self.ed_name.setPlaceholderText("Название тонера...")
 
     def refresh_all(self) -> None:
-        self._refresh_models()
-        self._refresh_orgs()
-        self._refresh_toners()
+        self._update_section_badges()
+        self._configure_right_pane_for_section()
+        self._populate_table()
 
-    def _refresh_models(self) -> None:
-        q = self.model_search.text().strip().lower()
-        all_models = self.cache_db.get_all_models(by_frequency=True)
-        filtered = [(m, ink) for m, ink in all_models if not q or q in m.lower()]
-        self.models_table.setRowCount(len(filtered))
-        for i, (m, ink) in enumerate(filtered):
-            item_m = QTableWidgetItem(m)
-            item_m.setData(Qt.ItemDataRole.UserRole, int(ink))
-            item_t = QTableWidgetItem("Струйный" if ink else "Лазерный")
-            self.models_table.setItem(i, 0, item_m)
-            self.models_table.setItem(i, 1, item_t)
-        self.model_count_lbl.setText(f"{len(filtered)} / {len(all_models)}")
+    def _update_section_badges(self) -> None:
+        counts = {
+            "models": len(self.cache_db.get_all_models(by_frequency=False)),
+            "parts": len(self.config.get("repair_parts") or []) + len(self.config.get("inkjet_parts") or []),
+            "toners": len(self.config.get("toners") or []),
+            "printer_works": len(self.config.get("printer_works") or []),
+            "orgs": len(self.cache_db.get_all_orgs(by_frequency=False)),
+        }
+        for k, v in counts.items():
+            if k in self._sec_badges:
+                self._sec_badges[k].setText(f"{v:,}".replace(",", " "))
 
-    def _refresh_orgs(self) -> None:
-        q = self.org_search.text().strip().lower()
-        all_orgs = self.cache_db.get_all_orgs(by_frequency=True)
-        filtered = [o for o in all_orgs if not q or q in o.lower()]
-        self.orgs_list.clear()
-        self.orgs_list.addItems(filtered)
-        self.org_count_lbl.setText(f"{len(filtered)} / {len(all_orgs)}")
+    def _populate_table(self) -> None:
+        sec = self._active_section
+        q = self.search_edit.text().strip().lower()
+        rows: List[Dict[str, Any]] = []
 
-    def _refresh_toners(self) -> None:
-        self.toners_list.clear()
-        self.toners_list.addItems(list(self.config.get("toners") or []))
+        if sec == "orgs":
+            all_orgs = self.cache_db.get_all_orgs_with_counts(by_frequency=True)
+            total_cnt = len(all_orgs)
+            for org, cnt in all_orgs:
+                if not q or q in org.lower():
+                    rows.append({"name": org, "col2": str(cnt)})
+            headers = ["Клиент / организация", "Записей"]
+        elif sec == "models":
+            all_m = self.cache_db.get_all_models_with_counts(by_frequency=True)
+            total_cnt = len(all_m)
+            for mod, is_ink, cnt in all_m:
+                if not q or q in mod.lower():
+                    rows.append({"name": mod, "is_inkjet": bool(is_ink), "col2": "Струйный" if is_ink else "Лазерный", "col3": str(cnt)})
+            headers = ["Модель картриджа", "Тип", "Записей"]
+        elif sec == "parts":
+            r_parts = list(self.config.get("repair_parts") or [])
+            i_parts = list(self.config.get("inkjet_parts") or [])
+            total_cnt = len(r_parts) + len(i_parts)
+            for nm in r_parts:
+                if not q or q in nm.lower():
+                    pr = self.config.get_item_pricing("part_prices", nm)
+                    rows.append({"name": nm, "list_key": "repair_parts", "col2": "Лазерный", "price": pr["price"], "cogs": pr["cogs"]})
+            for nm in i_parts:
+                if not q or q in nm.lower():
+                    pr = self.config.get_item_pricing("part_prices", nm)
+                    rows.append({"name": nm, "list_key": "inkjet_parts", "col2": "Струйный", "price": pr["price"], "cogs": pr["cogs"]})
+            headers = ["Расходник / деталь", "Категория", "Цена (₽)", "Себест. (₽)"]
+        elif sec == "printer_works":
+            works = list(self.config.get("printer_works") or [])
+            total_cnt = len(works)
+            for nm in works:
+                if not q or q in nm.lower():
+                    pr = self.config.get_item_pricing("printer_work_prices", nm)
+                    rows.append({"name": nm, "price": pr["price"], "cogs": pr["cogs"]})
+            headers = ["Работа (Принтеры)", "Цена (₽)", "Себест. (₽)"]
+        else:
+            toners = list(self.config.get("toners") or [])
+            total_cnt = len(toners)
+            for nm in toners:
+                if not q or q in nm.lower():
+                    rows.append({"name": nm})
+            headers = ["Название тонера"]
 
-    def _add_model(self) -> None:
-        dlg = ModelEditDialog(parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            name, is_ink = dlg.values()
-            self.cache_db.upsert_model(name, is_ink)
-            self._refresh_models()
-            self.catalog_changed.emit()
+        self._current_rows = rows
+        self.table.blockSignals(True)
+        self.table.clear()
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.setRowCount(len(rows))
 
-    def _edit_model(self) -> None:
-        row = self.models_table.currentRow()
-        if row < 0:
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in range(1, len(headers)):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+
+        for r_i, item in enumerate(rows):
+            self.table.setItem(r_i, 0, QTableWidgetItem(item["name"]))
+            if sec == "orgs":
+                it1 = QTableWidgetItem(item["col2"])
+                it1.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                self.table.setItem(r_i, 1, it1)
+            elif sec == "models":
+                self.table.setItem(r_i, 1, QTableWidgetItem(item["col2"]))
+                it2 = QTableWidgetItem(item["col3"])
+                it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                self.table.setItem(r_i, 2, it2)
+            elif sec == "parts":
+                self.table.setItem(r_i, 1, QTableWidgetItem(item["col2"]))
+                it2 = QTableWidgetItem(str(item["price"]) if item["price"] > 0 else "—")
+                it3 = QTableWidgetItem(str(item["cogs"]) if item["cogs"] > 0 else "—")
+                it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                it3.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                self.table.setItem(r_i, 2, it2)
+                self.table.setItem(r_i, 3, it3)
+            elif sec == "printer_works":
+                it1 = QTableWidgetItem(str(item["price"]) if item["price"] > 0 else "—")
+                it2 = QTableWidgetItem(str(item["cogs"]) if item["cogs"] > 0 else "—")
+                it1.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                self.table.setItem(r_i, 1, it1)
+                self.table.setItem(r_i, 2, it2)
+
+        self.table.blockSignals(False)
+        self.count_lbl.setText(f"{len(rows)} / {total_cnt}")
+        self._on_selection_changed()
+
+    def _selected_row_dicts(self) -> List[Dict[str, Any]]:
+        sel = self.table.selectionModel()
+        if not sel:
+            return []
+        idxs = sorted({i.row() for i in sel.selectedRows()})
+        return [self._current_rows[i] for i in idxs if 0 <= i < len(self._current_rows)]
+
+    def _on_selection_changed(self) -> None:
+        sel = self._selected_row_dicts()
+        cnt = len(sel)
+
+        if cnt > 0:
+            self.sel_pill_lbl.setText(f"Выбрано: {cnt}")
+            self.sel_pill_lbl.setVisible(True)
+            self.btn_del_sel.setEnabled(True)
+            self.btn_del_sel.setText(f"Удалить выбранные ({cnt})")
+            self.ed_sel_info.setText(f"Выбрано записей: {cnt}")
+        else:
+            self.sel_pill_lbl.setVisible(False)
+            self.btn_del_sel.setEnabled(False)
+            self.btn_del_sel.setText("Удалить выбранные")
+            self.ed_sel_info.setText("Выберите строку или несколько (Ctrl / Shift)")
+
+        sec = self._active_section
+        if sec == "orgs":
+            self.btn_ctx_bulk.setEnabled(cnt >= 2)
+        elif sec == "models":
+            self.btn_ctx_bulk.setEnabled(cnt >= 1)
+
+        self.btn_save.setEnabled(cnt == 1)
+
+        if cnt == 1:
+            row = sel[0]
+            self.ed_name.setText(row["name"])
+            if sec == "models":
+                self.ed_type_combo.setCurrentIndex(1 if row.get("is_inkjet") else 0)
+            elif sec == "parts":
+                idx = self.ed_type_combo.findData(row.get("list_key", "repair_parts"))
+                if idx >= 0:
+                    self.ed_type_combo.setCurrentIndex(idx)
+                self.ed_price.setValue(int(row.get("price") or 0))
+                self.ed_cogs.setValue(int(row.get("cogs") or 0))
+            elif sec == "printer_works":
+                self.ed_price.setValue(int(row.get("price") or 0))
+                self.ed_cogs.setValue(int(row.get("cogs") or 0))
+
+    def _add_item(self) -> None:
+        sec = self._active_section
+        name = self.ed_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Проверка", "Введите название в поле справа.")
+            self.ed_name.setFocus()
             return
-        old_name = self.models_table.item(row, 0).text()
-        old_ink = bool(self.models_table.item(row, 0).data(Qt.ItemDataRole.UserRole))
-        dlg = ModelEditDialog(old_name, old_ink, parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            new_name, new_ink = dlg.values()
-            self.cache_db.rename_model(old_name, new_name, new_ink)
-            self._refresh_models()
-            self.catalog_changed.emit()
 
-    def _toggle_model_type(self) -> None:
-        row = self.models_table.currentRow()
-        if row < 0:
-            return
-        name = self.models_table.item(row, 0).text()
-        old_ink = bool(self.models_table.item(row, 0).data(Qt.ItemDataRole.UserRole))
-        self.cache_db.upsert_model(name, not old_ink)
-        self._refresh_models()
+        if sec == "orgs":
+            self.cache_db.upsert_org(name)
+        elif sec == "models":
+            self.cache_db.upsert_model(name, bool(self.ed_type_combo.currentData()))
+        elif sec == "parts":
+            lk = str(self.ed_type_combo.currentData() or "repair_parts")
+            self.config.add_unique_list_item(lk, name)
+            self.config.set_item_pricing("part_prices", name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
+        elif sec == "printer_works":
+            self.config.add_unique_list_item("printer_works", name)
+            self.config.set_item_pricing("printer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
+        else:
+            self.config.add_unique_list_item("toners", name)
+            self.toners_changed.emit()
+
+        self.ed_name.clear()
+        self.ed_price.setValue(0)
+        self.ed_cogs.setValue(0)
+        self._update_section_badges()
+        self._populate_table()
         self.catalog_changed.emit()
 
-    def _delete_model(self) -> None:
-        row = self.models_table.currentRow()
-        if row < 0:
+    def _save_selected_item(self) -> None:
+        sel = self._selected_row_dicts()
+        if len(sel) != 1:
             return
-        name = self.models_table.item(row, 0).text()
-        if QMessageBox.question(self, "Удалить модель", f"Удалить модель «{name}» из справочника?") == QMessageBox.StandardButton.Yes:
-            self.cache_db.delete_model(name)
-            self._refresh_models()
-            self.catalog_changed.emit()
-
-    def _add_org(self) -> None:
-        name, ok = QInputDialog.getText(self, "Новый клиент", "Название организации / клиента:")
-        if ok and name.strip():
-            self.cache_db.upsert_org(name.strip())
-            self._refresh_orgs()
-            self.catalog_changed.emit()
-
-    def _rename_org(self) -> None:
-        item = self.orgs_list.currentItem()
-        if not item:
+        old_row = sel[0]
+        old_name = old_row["name"]
+        new_name = self.ed_name.text().strip()
+        if not new_name:
+            QMessageBox.warning(self, "Проверка", "Название не может быть пустым.")
             return
-        old_name = item.text()
-        new_name, ok = QInputDialog.getText(self, "Переименовать клиента", "Новое название:", text=old_name)
-        if ok and new_name.strip():
-            self.cache_db.rename_org(old_name, new_name.strip())
-            self._refresh_orgs()
-            self.catalog_changed.emit()
 
-    def _delete_org(self) -> None:
-        item = self.orgs_list.currentItem()
-        if not item:
-            return
-        name = item.text()
-        if QMessageBox.question(self, "Удалить клиента", f"Удалить «{name}» из справочника?") == QMessageBox.StandardButton.Yes:
-            self.cache_db.delete_org(name)
-            self._refresh_orgs()
-            self.catalog_changed.emit()
-
-    def _add_toner(self) -> None:
-        name, ok = QInputDialog.getText(self, "Новый тонер", "Название тонера:")
-        if ok and name.strip():
-            self.config.add_unique_list_item("toners", name.strip())
-            self._refresh_toners()
-            self.catalog_changed.emit()
+        sec = self._active_section
+        if sec == "orgs":
+            self.cache_db.rename_org(old_name, new_name)
+        elif sec == "models":
+            self.cache_db.rename_model(old_name, new_name, bool(self.ed_type_combo.currentData()))
+        elif sec == "parts":
+            old_lk = old_row.get("list_key", "repair_parts")
+            new_lk = str(self.ed_type_combo.currentData() or old_lk)
+            if old_lk == new_lk:
+                self.config.rename_list_item(old_lk, old_name, new_name)
+            else:
+                self.config.delete_list_item(old_lk, old_name)
+                self.config.add_unique_list_item(new_lk, new_name)
+            if old_name != new_name:
+                self.config.delete_item_pricing("part_prices", old_name, autosave=False)
+            self.config.set_item_pricing("part_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
+        elif sec == "printer_works":
+            self.config.rename_list_item("printer_works", old_name, new_name)
+            if old_name != new_name:
+                self.config.delete_item_pricing("printer_work_prices", old_name, autosave=False)
+            self.config.set_item_pricing("printer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
+        else:
+            self.config.rename_list_item("toners", old_name, new_name)
             self.toners_changed.emit()
 
-    def _rename_toner(self) -> None:
-        item = self.toners_list.currentItem()
-        if not item:
+        self._update_section_badges()
+        self._populate_table()
+        self.catalog_changed.emit()
+
+    def _delete_selected(self) -> None:
+        sel = self._selected_row_dicts()
+        if not sel:
             return
-        old_name = item.text()
-        new_name, ok = QInputDialog.getText(self, "Изменить тонер", "Новое название:", text=old_name)
-        if ok and new_name.strip():
-            self.config.rename_list_item("toners", old_name, new_name.strip())
-            self._refresh_toners()
-            self.catalog_changed.emit()
+        cnt = len(sel)
+        msg = (
+            f"Удалить «{sel[0]['name']}» из справочника?"
+            if cnt == 1
+            else f"Удалить выбранные записи ({cnt} шт.) из справочника?"
+        )
+        if QMessageBox.question(
+            self,
+            "Удаление из справочника",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        sec = self._active_section
+        if sec == "orgs":
+            self.cache_db.delete_orgs_batch([r["name"] for r in sel])
+        elif sec == "models":
+            self.cache_db.delete_models_batch([r["name"] for r in sel])
+        elif sec == "parts":
+            for r in sel:
+                self.config.delete_list_item(r.get("list_key", "repair_parts"), r["name"])
+                self.config.delete_item_pricing("part_prices", r["name"])
+            self.toners_changed.emit()
+        elif sec == "printer_works":
+            for r in sel:
+                self.config.delete_list_item("printer_works", r["name"])
+                self.config.delete_item_pricing("printer_work_prices", r["name"])
+            self.toners_changed.emit()
+        else:
+            for r in sel:
+                self.config.delete_list_item("toners", r["name"])
             self.toners_changed.emit()
 
-    def _delete_toner(self) -> None:
-        item = self.toners_list.currentItem()
-        if not item:
+        self.ed_name.clear()
+        self._update_section_badges()
+        self._populate_table()
+        self.catalog_changed.emit()
+
+    def _run_ctx_bulk_action(self) -> None:
+        sel = self._selected_row_dicts()
+        if not sel:
             return
-        name = item.text()
-        if QMessageBox.question(self, "Удалить тонер", f"Удалить тонер «{name}» из списка?") == QMessageBox.StandardButton.Yes:
-            self.config.delete_list_item("toners", name)
-            self._refresh_toners()
+        sec = self._active_section
+        if sec == "orgs" and len(sel) >= 2:
+            names = [r["name"] for r in sel]
+            target, ok = QInputDialog.getItem(
+                self,
+                "Объединить дубли клиентов",
+                f"Выбрано {len(names)} записей. Какое название оставить основным?",
+                names,
+                0,
+                True,
+            )
+            if ok and target.strip():
+                self.cache_db.merge_orgs_into(target.strip(), names)
+                self._update_section_badges()
+                self._populate_table()
+                self.catalog_changed.emit()
+        elif sec == "models":
+            for r in sel:
+                self.cache_db.upsert_model(r["name"], not bool(r.get("is_inkjet")))
+            self._populate_table()
             self.catalog_changed.emit()
-            self.toners_changed.emit()

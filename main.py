@@ -2,7 +2,8 @@ import ctypes
 import os
 import sys
 
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from app.cache_db import CacheDB
@@ -15,14 +16,29 @@ from app.version import APP_NAME
 
 
 def load_app_icon() -> QIcon:
-    ico = get_icon_ico()
-    if ico.exists():
-        ic = QIcon(str(ico))
-        if not ic.isNull():
-            return ic
+    """Builds a crisp multi-size QIcon so Windows 11 & Windows 7 taskbars never show a blank placeholder."""
+    ic = QIcon()
     png = get_icon_png()
     if png.exists():
-        return QIcon(str(png))
+        pix = QPixmap(str(png))
+        if not pix.isNull():
+            for sz in (16, 24, 32, 48, 64, 128, 256):
+                ic.addPixmap(
+                    pix.scaled(
+                        sz,
+                        sz,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            if not ic.isNull():
+                return ic
+
+    ico = get_icon_ico()
+    if ico.exists():
+        ic_ico = QIcon(str(ico))
+        if not ic_ico.isNull():
+            return ic_ico
     return QIcon()
 
 

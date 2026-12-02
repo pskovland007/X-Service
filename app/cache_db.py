@@ -930,9 +930,49 @@ class CacheDB:
                 (new_clean, new_clean.lower(), cnt),
             )
 
+    def get_all_orgs_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
+        order = "ORDER BY usage_count DESC, org_lower ASC" if by_frequency else "ORDER BY org_lower ASC"
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT org, usage_count FROM catalog_orgs {order}").fetchall()
+            return [(r["org"], int(r["usage_count"] or 0)) for r in rows if not is_individual_client(r["org"])]
+
     def delete_org(self, org: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (org,))
+
+    def delete_orgs_batch(self, orgs: List[str]) -> int:
+        clean = [str(o or "").strip() for o in (orgs or []) if str(o or "").strip()]
+        if not clean:
+            return 0
+        with self._connect() as conn:
+            for o in clean:
+                conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (o,))
+        return len(clean)
+
+    def merge_orgs_into(self, target_org: str, source_orgs: List[str]) -> int:
+        target = str(target_org or "").strip()
+        if not target or is_individual_client(target):
+            return 0
+        merged = 0
+        with self._connect() as conn:
+            total_add = 0
+            for src in source_orgs or []:
+                s_clean = str(src or "").strip()
+                if not s_clean or s_clean == target:
+                    continue
+                row = conn.execute("SELECT usage_count FROM catalog_orgs WHERE org = ?", (s_clean,)).fetchone()
+                if row is not None:
+                    total_add += int(row["usage_count"] or 0)
+                    conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (s_clean,))
+                    merged += 1
+            conn.execute(
+                """
+                INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)
+                ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + excluded.usage_count
+                """,
+                (target, target.lower(), max(1, total_add)),
+            )
+        return merged
 
     def get_all_models(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
         order = "ORDER BY usage_count DESC, model_lower ASC" if by_frequency else "ORDER BY model_lower ASC"
@@ -994,9 +1034,32 @@ class CacheDB:
                 (new_clean, new_clean.lower(), 1 if is_inkjet else 0, cnt),
             )
 
+    def get_all_models_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int, int]]:
+        order = "ORDER BY usage_count DESC, model_lower ASC" if by_frequency else "ORDER BY model_lower ASC"
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT model, is_inkjet, usage_count FROM catalog_models {order}").fetchall()
+            return [(r["model"], int(r["is_inkjet"] or 0), int(r["usage_count"] or 0)) for r in rows]
+
     def delete_model(self, model: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM catalog_models WHERE model = ?", (model,))
+
+    def delete_models_batch(self, models: List[str]) -> int:
+        clean = [str(m or "").strip() for m in (models or []) if str(m or "").strip()]
+        if not clean:
+            return 0
+        with self._connect() as conn:
+            for m in clean:
+                conn.execute("DELETE FROM catalog_models WHERE model = ?", (m,))
+        return len(clean)
+
+    def get_tab_last_sync(self, tab_key: str) -> str:
+        return self.get_meta(f"tab_sync:{str(tab_key or '').strip()}", "")
+
+    def set_tab_last_sync(self, tab_key: str, ts_str: str) -> None:
+        key = str(tab_key or "").strip()
+        if key:
+            self.set_meta(f"tab_sync:{key}", str(ts_str or ""))
 
     def get_stats(self) -> Dict[str, Any]:
         with self._connect() as conn:

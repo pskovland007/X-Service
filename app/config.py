@@ -51,7 +51,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "counter_start": 38082,
     "counter_block_size": 15,
     "reserved_numbers": [],
-    "sync_interval_sec": 40,
+    "sync_mode": "lazy",
+    "sync_interval_sec": 120,
+    "ui_scale_pct": 100,
+    "tab_colors": {},
+    "part_prices": {},
+    "printer_work_prices": {},
     "active_year": "2027",
     "tables": [],
     "printers_table": {},
@@ -407,3 +412,67 @@ class AppConfig:
 
     def is_tab_visible(self, tab_key: str) -> bool:
         return str(tab_key or "").strip() not in set(self.get_hidden_tabs())
+
+    def get_tab_theme(self, tab_key: str, default_theme: str = "mint") -> Dict[str, str]:
+        key = str(tab_key or "").strip()
+        for tbl in self.get_tables():
+            if tbl["spreadsheet_id"] == key:
+                return {
+                    "theme": str(tbl.get("theme") or default_theme),
+                    "custom_color": str(tbl.get("custom_color") or ""),
+                }
+        if key == "printers":
+            pt = self.get_printers_table()
+            if pt:
+                return {
+                    "theme": str(pt.get("theme") or default_theme),
+                    "custom_color": str(pt.get("custom_color") or ""),
+                }
+        tc = self.data.get("tab_colors") or {}
+        entry = tc.get(key)
+        if isinstance(entry, dict):
+            return {
+                "theme": str(entry.get("theme") or default_theme),
+                "custom_color": str(entry.get("custom_color") or ""),
+            }
+        return {"theme": default_theme, "custom_color": ""}
+
+    def set_tab_theme(self, tab_key: str, theme: str, custom_color: str = "", autosave: bool = True) -> None:
+        key = str(tab_key or "").strip()
+        if not key:
+            return
+        tc = dict(self.data.get("tab_colors") or {})
+        tc[key] = {"theme": str(theme or "mint"), "custom_color": str(custom_color or "")}
+        self.data["tab_colors"] = tc
+        if autosave:
+            self.save()
+
+    def get_item_pricing(self, bucket: str, name: str) -> Dict[str, int]:
+        raw = self.data.get(bucket) or {}
+        if not isinstance(raw, dict):
+            return {"price": 0, "cogs": 0}
+        val = raw.get(str(name or "").strip())
+        if isinstance(val, dict):
+            return {"price": int(val.get("price") or 0), "cogs": int(val.get("cogs") or 0)}
+        return {"price": 0, "cogs": 0}
+
+    def set_item_pricing(
+        self, bucket: str, name: str, price: int = 0, cogs: int = 0, autosave: bool = True
+    ) -> None:
+        clean = str(name or "").strip()
+        if not clean:
+            return
+        raw = dict(self.data.get(bucket) or {})
+        raw[clean] = {"price": max(0, int(price or 0)), "cogs": max(0, int(cogs or 0))}
+        self.data[bucket] = raw
+        if autosave:
+            self.save()
+
+    def delete_item_pricing(self, bucket: str, name: str, autosave: bool = True) -> None:
+        clean = str(name or "").strip()
+        raw = dict(self.data.get(bucket) or {})
+        if clean in raw:
+            raw.pop(clean, None)
+            self.data[bucket] = raw
+            if autosave:
+                self.save()

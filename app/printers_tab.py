@@ -58,6 +58,7 @@ from app.widgets import (
     ArrowTabNavigator,
     CalendarJumpButton,
     LiveSearchBox,
+    PrinterWorksPopupButton,
     RepairPopupButton,
     StyledTableDelegate,
     TableGearOverlay,
@@ -100,6 +101,54 @@ def evaluate_cost_sum(cost_raw: str) -> int:
 def format_rub_int(val: int) -> str:
     n = int(val or 0)
     return f"{n:,} ₽".replace(",", " ")
+
+
+_WORK_PAREN_PRICE_RE = re.compile(r"\(\s*(\d[\d\s]*|\?)\s*\)")
+
+
+def extract_prices_from_work_text(work_text: str) -> Tuple[int, bool, int]:
+    """Extracts sum of '(1200)' tags in work_text -> (total_rub, has_unknown_qmark, count_tags)."""
+    s = str(work_text or "")
+    total = 0
+    has_unk = False
+    cnt = 0
+    for m in _WORK_PAREN_PRICE_RE.finditer(s):
+        tok = m.group(1).strip()
+        if tok == "?":
+            has_unk = True
+            cnt += 1
+            continue
+        digits = re.sub(r"\s+", "", tok)
+        if digits.isdigit():
+            val = int(digits)
+            if val > 0:
+                total += val
+                cnt += 1
+    return total, has_unk, cnt
+
+
+def compute_printer_row_total(work_text: str, cost_raw: str) -> Tuple[int, bool]:
+    c_str = str(cost_raw or "").strip()
+    w_tot, w_unk, _w_cnt = extract_prices_from_work_text(work_text)
+    if c_str:
+        c_tot = evaluate_cost_sum(c_str)
+        c_unk = ("?" in c_str) or c_str.endswith("+") or w_unk
+        if c_tot > 0:
+            return c_tot, c_unk
+        if w_tot > 0:
+            return w_tot, c_unk
+        return 0, c_unk
+    return w_tot, w_unk
+
+
+def format_printer_total_display(work_text: str, cost_raw: str) -> Tuple[str, bool]:
+    tot, is_unk = compute_printer_row_total(work_text, cost_raw)
+    if tot > 0:
+        return format_rub_int(tot) + ("*" if is_unk else ""), is_unk
+    if is_unk:
+        return "уточн.", True
+    raw = str(cost_raw or "").strip()
+    return raw, False
 
 
 def build_printers_print_html(rows: List[Dict[str, Any]], title: str = "Журнал ремонта техники") -> str:
@@ -462,7 +511,7 @@ class PrinterInfoDialog(QDialog):
 
 
 class PrintersTableModel(QAbstractTableModel):
-    BASE_HEADERS = ["Клиент", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Дата", "Время", "Стоимость"]
+    BASE_HEADERS = ["Клиент", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Дата", "Время", "Итого"]
     SEARCH_HEADERS = ["Лист"] + BASE_HEADERS
 
     def __init__(self, prefs: Dict[str, Any], show_sheet_col: bool = False, parent=None):
@@ -584,7 +633,8 @@ class PrintersTableModel(QAbstractTableModel):
             if bcol == 7:
                 return rec.get("work_time", "")
             if bcol == 8:
-                return rec.get("cost", "")
+                disp, _unk = format_printer_total_display(str(rec.get("work") or ""), str(rec.get("cost") or ""))
+                return disp
             return ""
 
         if role == Qt.ItemDataRole.FontRole:
@@ -624,16 +674,18 @@ class PrintersTableModel(QAbstractTableModel):
             if rec.get("pending"):
                 return QBrush(QColor("#7D6608"))
             if bcol == 8:
-                return QBrush(QColor("#1B4F72"))
+                _d, is_unk = format_printer_total_display(str(rec.get("work") or ""), str(rec.get("cost") or ""))
+                return QBrush(QColor("#B9770E" if is_unk else "#145A32"))
 
         if role == Qt.ItemDataRole.ToolTipRole:
             bcol = col - c_off
             if bcol == 8:
                 c_raw = str(rec.get("cost") or "").strip()
-                if "+" in c_raw:
-                    s_val = evaluate_cost_sum(c_raw)
-                    if s_val > 0:
-                        return f"{c_raw} = {format_rub_int(s_val)}"
+                tot, is_unk = compute_printer_row_total(str(rec.get("work") or ""), c_raw)
+                if c_raw and ("+" in c_raw or "?" in c_raw):
+                    return f"Расшифровка: {c_raw}  →  Итого: {format_rub_int(tot)}" + (" (требует уточнения)" if is_unk else "")
+                if tot > 0:
+                    return f"Итого: {format_rub_int(tot)}"
             if bcol == 4:
                 return str(rec.get("work") or "") or None
         return None
@@ -653,6 +705,7 @@ class PrintersTab(QWidget):
     request_serial_history = Signal(str)
     status_message = Signal(str)
     data_changed = Signal()
+    selection_summary_changed = Signal(int, int)
 
     ARCHIVE_VIEW_LIMIT = 2500
 
@@ -674,6 +727,10 @@ class PrintersTab(QWidget):
         )
         self._col_widths_key = "printers_table_v1"
         self._table_prefs: Dict[str, Any] = config.get_table_prefs("printers", is_search=False)
+        if "8" not in (self._table_prefs.get("alignments") or {}):
+            aln = dict(self._table_prefs.get("alignments") or {})
+            aln["8"] = "right"
+            self._table_prefs["alignments"] = aln
         self._undo_stack: List[Dict[str, Any]] = []
         self._custom_gap_rows = set()
         self._clipboard_records: List[Dict[str, Any]] = []
@@ -782,13 +839,15 @@ class PrintersTab(QWidget):
         lbl_w.setFixedWidth(64)
         lbl_w.setStyleSheet("font-weight: 600;")
 
-        self.works_btn = RepairPopupButton("Типовые работы", accent_hex=self.palette_cfg["accent"])
-        self.works_btn.add_part_requested.connect(self._add_printer_work_inline)
+        self.works_btn = PrinterWorksPopupButton("Типовые работы", accent_hex=self.palette_cfg["accent"])
+        self.works_btn.add_work_requested.connect(self._add_printer_work_inline)
+        self.works_btn.selection_changed.connect(self._sync_cost_from_works)
         self._rebuild_printer_works()
 
         self.work_extra_edit = QLineEdit()
         self.work_extra_edit.setFixedHeight(28)
-        self.work_extra_edit.setPlaceholderText("Доп. описание работы (например: ремонт термоузла (сет), замена кулера...)")
+        self.work_extra_edit.setPlaceholderText("Доп. работа с ценой в скобках, например: замена печки (3500), кулер (800)...")
+        self.work_extra_edit.textChanged.connect(lambda _t: self._sync_cost_from_works())
 
         r2.addWidget(lbl_w)
         r2.addWidget(self.works_btn)
@@ -816,12 +875,12 @@ class PrintersTab(QWidget):
         self.time_edit.setFixedWidth(62)
         self.time_edit.setPlaceholderText("0.5 / 1")
 
-        lbl_cost = QLabel("Стоимость:")
+        lbl_cost = QLabel("Итого:")
         lbl_cost.setStyleSheet("font-weight: 600;")
         self.cost_edit = QLineEdit()
         self.cost_edit.setFixedHeight(28)
         self.cost_edit.setFixedWidth(135)
-        self.cost_edit.setPlaceholderText("1200 или 1200+1500")
+        self.cost_edit.setPlaceholderText("Авто или вручную")
         self.cost_edit.textChanged.connect(self._update_cost_hint)
 
         self.cost_sum_lbl = QLabel("")
@@ -933,9 +992,12 @@ class PrintersTab(QWidget):
             palette_cfg=self.palette_cfg,
             prefs=self._table_prefs,
             parent=self.table_view,
+            vertical_lines=True,
+            work_price_col=4,
         )
         self.table_view.setItemDelegate(self.table_delegate)
         self.table_view.doubleClicked.connect(self._on_row_double_click)
+        self.table_view.selectionModel().selectionChanged.connect(lambda *_: self._emit_selection_summary())
         self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table_view.customContextMenuRequested.connect(self._show_context_menu)
 
@@ -1048,7 +1110,27 @@ class PrintersTab(QWidget):
 
     def _rebuild_printer_works(self) -> None:
         works = list(self.config.get("printer_works") or ["ТО", "Диагностика", "Ремонт термоузла", "Прошивка"])
-        self.works_btn.set_parts(works, keep_checked=True)
+        raw_prices = self.config.get("printer_work_prices") or {}
+        def_prices = {k: int((v or {}).get("price") or 0) for k, v in raw_prices.items() if isinstance(v, dict)}
+        self.works_btn.set_works(works, default_prices=def_prices, keep_checked=True)
+
+    def _sync_cost_from_works(self) -> None:
+        _expr, p_sum, p_unk = self.works_btn.selected_cost_expression_and_sum()
+        e_sum, e_unk, _e_cnt = extract_prices_from_work_text(self.work_extra_edit.text())
+        grand = p_sum + e_sum
+        has_unk = p_unk or e_unk
+        if grand > 0 or has_unk:
+            val_str = str(grand) + ("+?" if has_unk else "")
+            self.cost_edit.blockSignals(True)
+            self.cost_edit.setText(val_str)
+            self.cost_edit.blockSignals(False)
+            self._update_cost_hint(val_str)
+
+    def _emit_selection_summary(self) -> None:
+        recs = self._selected_records()
+        cnt = len(recs)
+        total = sum(compute_printer_row_total(str(r.get("work") or ""), str(r.get("cost") or ""))[0] for r in recs)
+        self.selection_summary_changed.emit(cnt, total)
 
     def _add_printer_work_inline(self) -> None:
         name, ok = QInputDialog.getText(self, "Новая типовая работа", "Название работы по технике:")
@@ -1121,7 +1203,7 @@ class PrintersTab(QWidget):
         serial = self.serial_edit.text().strip()
         counter = self.counter_edit.text().strip()
 
-        parts = self.works_btn.selected_parts()
+        parts = self.works_btn.formatted_work_parts()
         extra = self.work_extra_edit.text().strip()
         if extra:
             parts.append(extra)
@@ -1134,6 +1216,10 @@ class PrintersTab(QWidget):
         date_str = self.date_edit.date().toString("dd.MM.yyyy")
         work_time = self.time_edit.text().strip()
         cost = self.cost_edit.text().strip()
+        if not cost:
+            auto_tot, auto_unk = compute_printer_row_total(work_text, "")
+            if auto_tot > 0:
+                cost = str(auto_tot) + ("+?" if auto_unk else "")
 
         if not client:
             QMessageBox.warning(self, "Проверка", "Укажите клиента (организацию, код а00... или «Физ. лицо»).")
@@ -1718,6 +1804,7 @@ class PrintersSearchTab(QWidget):
     record_edited = Signal(dict)
     record_deleted = Signal(dict)
     status_message = Signal(str)
+    selection_summary_changed = Signal(int, int)
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
         super().__init__(parent)
@@ -1725,6 +1812,8 @@ class PrintersSearchTab(QWidget):
         self.cache_db = cache_db
         self._prefs: Dict[str, Any] = config.get_table_prefs("search_printers", is_search=True)
         self._custom_gap_rows = set()
+        tc = config.get_tab_theme("search_printers", default_theme="sky")
+        self._palette_cfg: Dict[str, str] = get_theme_palette(tc["theme"], tc["custom_color"])
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -1740,24 +1829,24 @@ class PrintersSearchTab(QWidget):
         self.setObjectName("PrintersSearchPage")
         self.setStyleSheet(
             f"""
-            QWidget#PrintersSearchPage {{ background-color: {PRINTER_SEARCH_PALETTE['bg']}; }}
+            QWidget#PrintersSearchPage {{ background-color: {self._palette_cfg['bg']}; }}
             QTableView#PrintersSearchTable {{
-                background-color: {PRINTER_SEARCH_PALETTE['bg']};
+                background-color: {self._palette_cfg['bg']};
                 border: none;
-                selection-background-color: {PRINTER_SEARCH_PALETTE['selection']};
-                selection-color: {PRINTER_SEARCH_PALETTE['selection_text']};
+                selection-background-color: {self._palette_cfg['selection']};
+                selection-color: {self._palette_cfg['selection_text']};
             }}
             QTableView#PrintersSearchTable QHeaderView {{
                 background-color: transparent;
                 border: none;
             }}
             QTableView#PrintersSearchTable QHeaderView::section {{
-                background-color: {PRINTER_SEARCH_PALETTE['header']};
+                background-color: {self._palette_cfg['header']};
                 color: #FFFFFF;
                 font-weight: 600;
                 padding: 6px 8px;
                 border: none;
-                border-right: 1px solid {PRINTER_SEARCH_PALETTE['header_sep']};
+                border-right: 1px solid {self._palette_cfg['header_sep']};
             }}
             QTableView#PrintersSearchTable QHeaderView::section:first {{
                 border-top-left-radius: 5px;
@@ -1817,12 +1906,15 @@ class PrintersSearchTab(QWidget):
             client_col=1,
             cart_col=-1,
             wear_col=-1,
-            palette_cfg=PRINTER_SEARCH_PALETTE,
+            palette_cfg=self._palette_cfg,
             prefs=self._prefs,
             parent=self.table,
+            vertical_lines=True,
+            work_price_col=5,
         )
         self.table.setItemDelegate(self.delegate)
         self.table.doubleClicked.connect(self._on_double_click)
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self._emit_selection_summary())
 
         setup_persistent_header(
             self.table.horizontalHeader(),
@@ -1831,7 +1923,7 @@ class PrintersSearchTab(QWidget):
             default_widths=[78, 170, 165, 115, 70, 275, 92, 86, 54, 104],
         )
 
-        self.gear = TableGearOverlay(self.table, header_hex=PRINTER_SEARCH_PALETTE["header"])
+        self.gear = TableGearOverlay(self.table, header_hex=self._palette_cfg["header"])
         self.gear.clicked.connect(self._open_settings)
 
         lay.addWidget(self.table, 1)
@@ -1881,6 +1973,39 @@ class PrintersSearchTab(QWidget):
             )
         else:
             self.status_message.emit(f"Принтеры: найдено записей {total:,}".replace(",", " "))
+
+    def _emit_selection_summary(self) -> None:
+        recs = self._selected_records()
+        cnt = len(recs)
+        total = sum(compute_printer_row_total(str(r.get("work") or ""), str(r.get("cost") or ""))[0] for r in recs)
+        self.selection_summary_changed.emit(cnt, total)
+
+    def apply_palette(self, palette_cfg: Dict[str, str]) -> None:
+        self._palette_cfg = dict(palette_cfg)
+        self.delegate.palette_cfg = self._palette_cfg
+        self.gear.apply_color(self._palette_cfg["header"])
+        self.setStyleSheet(
+            f"""
+            PrintersSearchTab {{ background-color: {self._palette_cfg['bg']}; }}
+            QTableView#PrintersSearchTable {{
+                background-color: {self._palette_cfg['bg']};
+                border: none;
+                selection-background-color: {self._palette_cfg['selection']};
+                selection-color: {self._palette_cfg['selection_text']};
+            }}
+            QTableView#PrintersSearchTable QHeaderView {{ background-color: transparent; border: none; }}
+            QTableView#PrintersSearchTable QHeaderView::section {{
+                background-color: {self._palette_cfg['header']};
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 6px 8px;
+                border: none;
+                border-right: 1px solid {self._palette_cfg['header_sep']};
+            }}
+            QTableView#PrintersSearchTable QHeaderView::section:first {{ border-top-left-radius: 5px; }}
+            """
+        )
+        self.table.viewport().update()
 
     def _selected_records(self) -> List[Dict[str, Any]]:
         sel = self.table.selectionModel()
