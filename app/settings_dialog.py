@@ -301,6 +301,23 @@ class SettingsDialog(QDialog):
         master_row.addWidget(btn_add_master)
         form.addRow("Мастер на этом ПК:", master_row)
 
+        prof_info = config.get_user_profile()
+        prof_row = QHBoxLayout()
+        prof_row.setSpacing(8)
+        self.pc_profile_lbl = QLabel(
+            f"<b>{prof_info['user_name']}</b> "
+            f"<span style='color:#566573;'>(сетевой ID: <code>{prof_info['user_id']}</code>)</span>"
+        )
+        self.btn_new_pc_profile = QPushButton("Новый профиль для этого ПК")
+        self.btn_new_pc_profile.setToolTip(
+            "Если папку с программой скопировали с другого компьютера: создаст новый уникальный сетевой ID "
+            "и очистит чужой запас номеров, сохранив все Google Таблицы и настройки."
+        )
+        self.btn_new_pc_profile.clicked.connect(self._reset_pc_profile_now)
+        prof_row.addWidget(self.pc_profile_lbl, 1)
+        prof_row.addWidget(self.btn_new_pc_profile)
+        form.addRow("Профиль ПК (сеть):", prof_row)
+
         self.year_edit = QLineEdit(str(config.get("active_year", "2027")))
         self.year_edit.setMaximumWidth(120)
         form.addRow("Активный лист (год):", self.year_edit)
@@ -731,6 +748,24 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "Запас пополнен", f"Забронирован дополнительный блок: {s_num}–{e_num}.")
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка бронирования", f"Не удалось получить блок номеров из Google:\n{exc}")
+
+    def _reset_pc_profile_now(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Новый профиль для этого ПК",
+            "Создать отдельный профиль для этого компьютера?\n\n"
+            "• Выдаст новый уникальный сетевой ID (коллеги увидят этот ПК в сети)\n"
+            "• Очистит чужой локальный запас номеров (чтобы не было дублей)\n"
+            "• Все подключённые Google Таблицы, ключ и настройки сохранятся\n\n"
+            "Программа быстро перезапустится и предложит выбрать имя и аватарку.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._apply_draft_to_config(save=False)
+        self.config.reset_workstation_identity(autosave=True)
+        self.restart_requested = True
+        self.accept()
 
     def _apply_ui_scale_button(self) -> None:
         val = clamp_ui_scale_pct(int(self.ui_scale_spin.value()))

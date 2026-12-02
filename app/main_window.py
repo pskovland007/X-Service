@@ -4,7 +4,7 @@ from datetime import datetime
 import sys
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -549,6 +550,11 @@ class MainWindow(QMainWindow):
         if prof["configured"]:
             self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
         else:
+            if getattr(self.config, "cloned_machine_reset", False):
+                self.statusBar().showMessage(
+                    "Обнаружен новый ПК: создан отдельный сетевой профиль и сброшен чужой запас номеров.",
+                    9000,
+                )
             # Brief delay so initial LAN beacons & Google profile sync can populate taken names/avatars
             QTimer.singleShot(650, self._prompt_first_run_profile)
 
@@ -1575,6 +1581,31 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._after_profile_saved()
 
+    def _show_self_avatar_menu(self, btn: QWidget, pos: QPoint) -> None:
+        menu = QMenu(self)
+        act_edit = menu.addAction("Изменить имя и аватарку...")
+        act_edit.triggered.connect(self._open_profile_dialog)
+        menu.addSeparator()
+        act_new = menu.addAction("Создать новый профиль для этого ПК...")
+        act_new.triggered.connect(self._reset_workstation_profile_now)
+        menu.exec(btn.mapToGlobal(pos))
+
+    def _reset_workstation_profile_now(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Новый профиль для этого ПК",
+            "Создать отдельный профиль для этого компьютера?\n\n"
+            "• Выдаст новый уникальный сетевой ID (коллеги увидят этот ПК в сети)\n"
+            "• Очистит чужой локальный запас номеров (чтобы не было дублей)\n"
+            "• Все подключённые Google Таблицы, ключ и настройки сохранятся\n\n"
+            "Программа быстро перезапустится и предложит выбрать имя и аватарку.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.config.reset_workstation_identity(autosave=True)
+        self._restart_for_ui_scale()
+
     def _on_lan_peers_changed(self, peers: List[Dict[str, Any]]) -> None:
         self._online_peers = list(peers)
         peers_by_uid = {}
@@ -1737,12 +1768,19 @@ class MainWindow(QMainWindow):
         self_btn.setIconSize(QSize(28, 28))
         self_btn.setFixedSize(32, 32)
         self_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self_btn.setToolTip(f"Вы: {prof['user_name']} (в сети)\nНажмите, чтобы изменить имя или иконку")
+        self_btn.setToolTip(
+            f"Вы: {prof['user_name']} (в сети · ID: {prof['user_id']})\n"
+            f"ЛКМ — изменить имя/иконку | ПКМ — создать новый профиль для этого ПК"
+        )
         self_btn.setStyleSheet(
             "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
             "QToolButton:hover { background: #E6F7EC; }"
         )
         self_btn.clicked.connect(self._open_profile_dialog)
+        self_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self_btn.customContextMenuRequested.connect(
+            lambda pos, b=self_btn: self._show_self_avatar_menu(b, pos)
+        )
         self.online_avatars_lay.addWidget(self_btn)
 
         shown_uids = set()

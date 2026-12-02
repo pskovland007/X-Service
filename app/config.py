@@ -1,7 +1,9 @@
-import uuid
-import os
+import hashlib
 import json
+import os
 import re
+import socket
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -68,6 +70,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "last_active_tab": "",
     "price_last_category": "laser_mono",
     "price_last_brand": "",
+    "machine_id": "",
     "user_id": "",
     "user_name": "",
     "user_avatar": "cap_master",
@@ -115,10 +118,29 @@ def make_portable_path(raw_path: str) -> str:
         return text
 
 
+
+def get_local_machine_id() -> str:
+    """Returns a stable fingerprint of the current PC (hostname + network node) to detect copied config.json."""
+    parts = []
+    try:
+        host = socket.gethostname().strip().lower()
+        if host:
+            parts.append(host)
+    except Exception:
+        pass
+    try:
+        parts.append(f"{uuid.getnode():012x}")
+    except Exception:
+        pass
+    raw = "|".join(parts) or "unknown-pc"
+    return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
 class AppConfig:
     def __init__(self):
         self.path: Path = get_config_path()
         self.data: Dict[str, Any] = deepcopy(DEFAULT_CONFIG)
+        self.cloned_machine_reset: bool = False
         self.load()
 
     def load(self) -> None:
@@ -145,6 +167,17 @@ class AppConfig:
         portable = make_portable_path(cur_cred)
         if portable != cur_cred:
             self.data["credentials_path"] = portable
+            changed = True
+
+        cur_mid = get_local_machine_id()
+        saved_mid = str(self.data.get("machine_id") or "").strip()
+        if not saved_mid:
+            self.data["machine_id"] = cur_mid
+            changed = True
+        elif saved_mid != cur_mid:
+            # Folder was copied from another PC: keep Google tables/settings, but reset PC identity & number reserve!
+            self.reset_workstation_identity(autosave=False)
+            self.cloned_machine_reset = True
             changed = True
 
         if changed:
@@ -352,10 +385,27 @@ class AppConfig:
 
     def set_user_profile(self, name: str, avatar_id: str) -> None:
         self.get_user_id()
+        self.data["machine_id"] = get_local_machine_id()
         self.data["user_name"] = (name or "").strip() or "Сотрудник"
         self.data["user_avatar"] = (avatar_id or "").strip() or "cap_master"
         self.data["profile_configured"] = True
         self.save()
+
+    def reset_workstation_identity(self, autosave: bool = True) -> str:
+        """
+        Generates a fresh unique user_id for this PC, clears copied reserved_numbers,
+        and marks profile as unconfigured so the new-profile wizard runs cleanly.
+        Preserves all Google Sheets links, credentials, tab colors, and catalogs.
+        """
+        new_uid = uuid.uuid4().hex[:12]
+        self.data["machine_id"] = get_local_machine_id()
+        self.data["user_id"] = new_uid
+        self.data["user_name"] = ""
+        self.data["profile_configured"] = False
+        self.data["reserved_numbers"] = []
+        if autosave:
+            self.save()
+        return new_uid
 
     def get_printers_table(self) -> Optional[Dict[str, Any]]:
         raw = self.data.get("printers_table")
