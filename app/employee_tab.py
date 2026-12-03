@@ -52,6 +52,7 @@ from app.widgets import (
     ROLE_IS_NEW_DAY,
     ROLE_PENDING,
     ROLE_WEAR,
+    WEAR_LABELS,
     ArrowTabNavigator,
     CalendarJumpButton,
     FlowLayout,
@@ -336,6 +337,22 @@ class EmployeeTableModel(QAbstractTableModel):
             return QBrush(QColor("#7D6608"))
 
         if role == Qt.ItemDataRole.ToolTipRole:
+            if col == 5:
+                wear = int(rec.get("wear") or 0)
+                rec_parts: List[str] = []
+                if rec.get("details_json"):
+                    try:
+                        d_obj = json.loads(rec["details_json"])
+                        if isinstance(d_obj, dict):
+                            rec_parts = [str(x).strip() for x in (d_obj.get("recommended_parts") or []) if str(x).strip()]
+                    except Exception:
+                        rec_parts = []
+                lines: List[str] = []
+                if wear in (1, 2, 3):
+                    lines.append(f"Износ: {WEAR_LABELS.get(wear, '')} ({'★' * wear})")
+                if rec_parts:
+                    lines.append(f"Рекомендуется заменить: {', '.join(rec_parts)}")
+                return "\n".join(lines) if lines else None
             comment = str(rec.get("comment") or "").strip()
             return comment if comment else None
 
@@ -1325,6 +1342,9 @@ class EmployeeTab(QWidget):
     def _rebuild_repair_parts(self) -> None:
         parts = [p for p in (self.config.get("repair_parts") or []) if str(p).strip().lower() != "чип"]
         self.repair_btn.set_parts(parts, keep_checked=True)
+        ws = getattr(self, "wear_selector", None)
+        if ws is not None:
+            ws.set_available_parts(parts + ["Чип"])
 
     def _rebuild_inkjet_parts(self) -> None:
         parts = list(self.config.get("inkjet_parts") or ["Промывка", "Прокачка", "Чип"])
@@ -1599,6 +1619,9 @@ class EmployeeTab(QWidget):
                 work_parts.append(extra)
                 details["extra"] = extra
 
+        rec_parts = self.wear_selector.recommended_parts()
+        if rec_parts:
+            details["recommended_parts"] = rec_parts
         return ", ".join(work_parts), details
 
     def _compute_org_explicit_for_new_row(self, org: str, date_str: str, force_continue_batch: bool = False) -> int:
@@ -1987,7 +2010,7 @@ class EmployeeTab(QWidget):
         self.chk_ink_writeoff.setChecked(False)
         self.ink_extra_edit.clear()
 
-        self.wear_selector.set_value(0)
+        self.wear_selector.set_value(0, [])
         self.comment_edit.clear()
         self.cart_box.setFocus()
 
@@ -2223,6 +2246,8 @@ class EmployeeTab(QWidget):
                 diff_parts.append("работа")
             if str(original.get("comment") or "") != str(updated.get("comment") or ""):
                 diff_parts.append("комментарий")
+            if int(original.get("wear") or 0) != int(updated.get("wear") or 0):
+                diff_parts.append("износ")
             self._log_audit_events([updated], "Изменил запись", details=", ".join(diff_parts))
             self._push_undo({"action": "edit", "record_id": rec_id, "previous": original})
             self.reload_table(scroll_to_bottom=False)
@@ -2545,7 +2570,7 @@ class EmployeeTab(QWidget):
             self.chk_ink_writeoff.setChecked("списать" in flags_low or "списать" in work_low)
             self.ink_extra_edit.setText(str(details.get("extra") or ""))
 
-        self.wear_selector.set_value(int(rec.get("wear") or 0))
+        self.wear_selector.set_value(int(rec.get("wear") or 0), list(details.get("recommended_parts") or []))
         self.comment_edit.setText(str(rec.get("comment") or ""))
 
         self._duplicate_mode = True

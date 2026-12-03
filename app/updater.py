@@ -152,9 +152,10 @@ class UpdateCheckerThread(QThread):
     up_to_date = Signal(str)
     check_failed = Signal(str)
 
-    def __init__(self, manual: bool = False):
+    def __init__(self, manual: bool = False, already_downloaded_version: str = ""):
         super().__init__()
         self.manual = manual
+        self.already_downloaded_version = str(already_downloaded_version or "").strip()
 
     def run(self) -> None:
         acquired = _UPDATE_DOWNLOAD_LOCK.acquire(blocking=False)
@@ -185,6 +186,15 @@ class UpdateCheckerThread(QThread):
 
         if parse_version(clean_new) <= parse_version(APP_VERSION):
             self.up_to_date.emit(APP_VERSION)
+            return
+
+        if (
+            not self.manual
+            and self.already_downloaded_version
+            and parse_version(clean_new) <= parse_version(self.already_downloaded_version)
+            and (get_app_dir() / f"{EXE_ASSET_NAME}.new").exists()
+        ):
+            self.up_to_date.emit(self.already_downloaded_version)
             return
 
         asset_name = _target_exe_asset_name()

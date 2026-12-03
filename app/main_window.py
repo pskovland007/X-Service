@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import time
@@ -72,6 +73,7 @@ from app.widgets import (
     ROLE_IS_NEW_DAY,
     ROLE_PENDING,
     ROLE_WEAR,
+    WEAR_LABELS,
     StyledTableDelegate,
     TableGearOverlay,
     UnifiedSelectBox,
@@ -307,6 +309,22 @@ class GlobalSearchModel(QAbstractTableModel):
             return QBrush(QColor("#7D6608"))
 
         if role == Qt.ItemDataRole.ToolTipRole:
+            if col == 7:
+                wear = int(rec.get("wear") or 0)
+                rec_parts: List[str] = []
+                if rec.get("details_json"):
+                    try:
+                        d_obj = json.loads(rec["details_json"])
+                        if isinstance(d_obj, dict):
+                            rec_parts = [str(x).strip() for x in (d_obj.get("recommended_parts") or []) if str(x).strip()]
+                    except Exception:
+                        rec_parts = []
+                lines: List[str] = []
+                if wear in (1, 2, 3):
+                    lines.append(f"Износ: {WEAR_LABELS.get(wear, '')} ({'★' * wear})")
+                if rec_parts:
+                    lines.append(f"Рекомендуется заменить: {', '.join(rec_parts)}")
+                return "\n".join(lines) if lines else None
             comment = str(rec.get("comment") or "").strip()
             return comment if comment else None
 
@@ -363,7 +381,7 @@ class SyncWorker(QThread):
             typo_synced = False
             price_synced = False
             catalogs_synced = False
-            if main_tbl and self.include_shared and not self.target_file_id:
+            if main_tbl and self.include_shared:
                 self.progress.emit("Синхронизация справочников и прайса...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
                 try:
@@ -396,6 +414,12 @@ class SyncWorker(QThread):
                     master = str(self.config.get("current_master", "Костя"))
                     s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
                     self.config.add_reserved_block(s_num, e_num)
+
+            elif main_tbl:
+                try:
+                    self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
+                except Exception:
+                    pass
 
             synced_ids = set()
             active_total = 0
@@ -758,6 +782,7 @@ class MainWindow(QMainWindow):
         self._is_online: bool = True
         self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
+        self._pending_update_version: str = ""
         self._restart_triggered: bool = False
         self._really_quit: bool = False
         self._tray_hint_shown: bool = False
@@ -809,6 +834,7 @@ class MainWindow(QMainWindow):
             self._run_search()
         else:
             self._dirty_tabs.add("search_cartridges")
+        self._refresh_typo_unread_state()
         self._update_status_indicators()
 
         self._update_busy: bool = False
@@ -2463,36 +2489,39 @@ class MainWindow(QMainWindow):
         cl_txt = f" ({client})" if client else ""
         self.statusBar().showMessage(f"Типография: {urg_txt}новый заказ №{num}{cl_txt} от {sender}", 9000)
 
-        actively_viewing = (
-            self.pages_stack.currentWidget() is self.typo_tab
-            and self.isVisible()
-            and self.isActiveWindow()
-        )
-        if not actively_viewing:
-            self._typo_unread_count += 1
-            self._typo_unread_last_num = num
-            self._typo_unread_last_client = client
-            self._typo_unread_urgent = self._typo_unread_urgent or is_urgent
-            self._update_all_alert_indicators()
-            if not self.isVisible() or self.isMinimized() or not self.isActiveWindow():
-                self._show_tray_notification(
-                    title=f"Типография: {urg_txt}заказ №{num}",
-                    message=f"{client or 'Клиент'} (от {sender})",
-                    kind="typo",
-                    urgent=is_urgent,
-                )
+        self._refresh_typo_unread_state()
+        if not self.isVisible() or self.isMinimized() or not self.isActiveWindow():
+            dl_req = str(order.get("deadline_requested") or "").strip()
+            dl_part = f" • срок: {dl_req}" if dl_req else ""
+            self._show_tray_notification(
+                title=f"Типография: {urg_txt}заказ №{num}",
+                message=f"{client or 'Клиент'} (от {sender}){dl_part}",
+                kind="typo",
+                urgent=is_urgent,
+            )
+
+    def _refresh_typo_unread_state(self) -> None:
+        my_uid = str(self.config.get_user_id() or "")
+        unconfirmed = self.cache_db.get_unconfirmed_typo_orders(exclude_creator_uid=my_uid)
+        self._typo_unread_count = len(unconfirmed)
+        if unconfirmed:
+            top = unconfirmed[0]
+            self._typo_unread_last_num = int(top.get("order_num") or 0)
+            self._typo_unread_last_client = str(top.get("client") or "").strip()
+            self._typo_unread_urgent = any(bool(o.get("urgent")) for o in unconfirmed)
+        else:
+            self._typo_unread_last_num = 0
+            self._typo_unread_last_client = ""
+            self._typo_unread_urgent = False
+        self._update_all_alert_indicators()
 
     def _clear_typo_alert(self) -> None:
-        self._typo_unread_count = 0
-        self._typo_unread_last_num = 0
-        self._typo_unread_last_client = ""
-        self._typo_unread_urgent = False
-        self._update_all_alert_indicators()
+        self._refresh_typo_unread_state()
 
     def _open_typo_from_alert(self) -> None:
         if self.typo_tab in self._right_widgets:
             self._activate_tab_widget(self.typo_tab, persist=True)
-        self._clear_typo_alert()
+        self._refresh_typo_unread_state()
 
     def _on_unread_pulse_tick(self) -> None:
         if not self._has_unread_alert:
@@ -2867,6 +2896,7 @@ class MainWindow(QMainWindow):
                                 sender=str(ord_rec.get("created_by_name") or "Коллега"),
                             )
                 self._known_typo_order_uids |= cur_typo_uids
+                self._refresh_typo_unread_state()
             except Exception:
                 pass
 
@@ -3201,6 +3231,7 @@ class MainWindow(QMainWindow):
                 self._known_typo_order_uids.add(ouid)
                 self._typo_alerted_uids.add(ouid)
         self._lan_chat.broadcast_typo_event_async(self._online_peers, event_payload)
+        self._refresh_typo_unread_state()
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
 
@@ -3254,6 +3285,7 @@ class MainWindow(QMainWindow):
             self._known_typo_order_uids.add(saved_uid)
 
         if saved.get("deleted"):
+            self._refresh_typo_unread_state()
             self.statusBar().showMessage(f"Типография: {sender} удалил заказ №{num}", 6000)
             return
 
@@ -3264,18 +3296,29 @@ class MainWindow(QMainWindow):
                 self._typo_alerted_uids.add(saved_uid)
             self._notify_new_typo_order(saved, sender=sender)
         else:
+            self._refresh_typo_unread_state()
             note = action_txt or f"Статус «{st_lbl}»"
             self.statusBar().showMessage(f"Типография: Заказ №{num} ({client}) — {note} ({sender})", 7500)
+            if ("срок" in note.lower() or "время готовности" in note.lower()) and str(saved.get("created_by_uid") or "") == my_uid:
+                self._play_typo_new_order_sound(urgent=False)
+                self._show_tray_notification(
+                    title=f"Типография: заказ №{num}",
+                    message=f"{note} ({sender})",
+                    kind="typo",
+                )
 
     def _on_update_timer_tick(self) -> None:
-        if not self._pending_update_path and not self._update_busy:
+        if not self._update_busy:
             self._start_update_check(manual=False)
 
     def _start_update_check(self, manual: bool = False) -> None:
         if self._update_busy:
             return
         self._update_busy = True
-        checker = UpdateCheckerThread(manual=manual)
+        checker = UpdateCheckerThread(
+            manual=manual,
+            already_downloaded_version=self._pending_update_version,
+        )
         checker.download_progress.connect(self._on_update_downloading)
         checker.update_ready.connect(self._on_update_ready)
         checker.up_to_date.connect(lambda _v: setattr(self, "_update_busy", False))
@@ -3291,6 +3334,7 @@ class MainWindow(QMainWindow):
     def _on_update_ready(self, new_ver: str, file_path: str) -> None:
         self._update_busy = False
         self._pending_update_path = file_path
+        self._pending_update_version = str(new_ver or "")
         self.update_label.setText(
             f"Доступна новая версия X-Сервис v{new_ver} — обновление загружено и готово к установке."
         )

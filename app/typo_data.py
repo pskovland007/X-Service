@@ -232,3 +232,27 @@ def inspect_typo_file(path_str: str) -> Dict[str, Any]:
         return {"kind": "unknown", "detected_qty": 0, "unknown_qty": True, "meta_badge": "? уточнить кол-во"}
 
     return {"kind": "other", "detected_qty": 0, "unknown_qty": False, "meta_badge": ""}
+
+
+TYPO_DEADLINE_PRESETS: List[str] = [
+    "Через 1 час",
+    "Сегодня к 17:00",
+    "Завтра к 12:00",
+    "Как готово",
+]
+
+
+def is_order_deadline_unconfirmed(order: Dict[str, Any], my_uid: str = "") -> bool:
+    """
+    Returns True if an active Typography order still awaits deadline confirmation
+    (colleague has not yet clicked 'Согласиться со сроком' or 'Задать своё время').
+    """
+    if not isinstance(order, dict) or order.get("deleted"):
+        return False
+    if normalize_typo_status(order.get("status")) == "done":
+        return False
+    if str(order.get("deadline_status") or "").strip().lower() != "pending":
+        return False
+    if my_uid and str(order.get("created_by_uid") or "").strip() == str(my_uid).strip():
+        return False
+    return True

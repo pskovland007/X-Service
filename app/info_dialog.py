@@ -167,6 +167,14 @@ class InfoDialog(QDialog):
         wear_container.setLayout(wear_row)
         form.addRow("Износ картриджа:", wear_container)
 
+        rec_parts_view = [str(p).strip() for p in (self.details.get("recommended_parts") or []) if str(p).strip()]
+        if rec_parts_view:
+            rec_lbl = self._val_label(
+                f"<span style='color:#9A5B06;'><b>{escape(', '.join(rec_parts_view))}</b></span>",
+                wrap=True,
+            )
+            form.addRow("Рекомендуется заменить:", rec_lbl)
+
         lay.addWidget(card)
 
         comment = str(self.record.get("comment") or "").strip()
@@ -448,7 +456,12 @@ class InfoDialog(QDialog):
         meta_row.addWidget(self.ed_date)
 
         self.ed_wear = StarWearSelector()
-        self.ed_wear.set_value(int(self.record.get("wear") or 0))
+        ed_avail_parts = [p for p in (self.config.get("repair_parts") or []) if str(p).strip().lower() != "чип"]
+        self.ed_wear.set_available_parts(ed_avail_parts + ["Чип"])
+        self.ed_wear.set_value(
+            int(self.record.get("wear") or 0),
+            list(self.details.get("recommended_parts") or []),
+        )
 
         self.ed_comment = QLineEdit(str(self.record.get("comment") or ""))
         self.ed_comment.setPlaceholderText("Комментарий для клиента (необязательно)")
@@ -583,7 +596,11 @@ class InfoDialog(QDialog):
         updated["work"] = work_text
         updated["master"] = self.ed_master.currentText().strip()
         updated["date_str"] = self.ed_date.text().strip()
-        updated["wear"] = self.ed_wear.value()
+        wear_val = self.ed_wear.value()
+        rec_parts_ed = self.ed_wear.recommended_parts()
+        if wear_val in (1, 2) and rec_parts_ed:
+            new_details["recommended_parts"] = rec_parts_ed
+        updated["wear"] = wear_val
         updated["comment"] = self.ed_comment.text().strip()
         updated["details_json"] = json.dumps(new_details, ensure_ascii=False)
         updated["is_inkjet"] = not is_laser

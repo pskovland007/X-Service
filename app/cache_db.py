@@ -311,6 +311,16 @@ class CacheDB:
             if "last_error" not in op_cols:
                 conn.execute("ALTER TABLE pending_ops ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
 
+            typo_cols = {row["name"] for row in conn.execute("PRAGMA table_info(typo_orders)").fetchall()}
+            if "deadline_requested" not in typo_cols:
+                conn.execute("ALTER TABLE typo_orders ADD COLUMN deadline_requested TEXT NOT NULL DEFAULT ''")
+            if "deadline_agreed" not in typo_cols:
+                conn.execute("ALTER TABLE typo_orders ADD COLUMN deadline_agreed TEXT NOT NULL DEFAULT ''")
+            if "deadline_status" not in typo_cols:
+                conn.execute("ALTER TABLE typo_orders ADD COLUMN deadline_status TEXT NOT NULL DEFAULT ''")
+            if "deadline_by" not in typo_cols:
+                conn.execute("ALTER TABLE typo_orders ADD COLUMN deadline_by TEXT NOT NULL DEFAULT ''")
+
             # Auto-normalize any legacy slash/ISO dates already stored in cache.db
             bad_dates = conn.execute(
                 "SELECT DISTINCT date_str FROM records WHERE date_str LIKE '%/%' OR date_str LIKE '%-%'"
@@ -1628,10 +1638,23 @@ class CacheDB:
             + " OR ".join(clauses)
             + " ORDER BY id DESC LIMIT ?"
         )
-        params.append(int(limit))
+        params.append(max(20, int(limit) * 3))
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+
+        def _audit_ts_key(item: Dict[str, Any]) -> Tuple[int, int, int, int, int, int, int]:
+            ts = str(item.get("timestamp_str") or "").strip()
+            for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M"):
+                try:
+                    dt = datetime.strptime(ts, fmt)
+                    return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, int(item.get("id") or 0))
+                except ValueError:
+                    pass
+            return (0, 0, 0, 0, 0, 0, int(item.get("id") or 0))
+
+        out = [dict(r) for r in rows]
+        out.sort(key=_audit_ts_key, reverse=True)
+        return out[: int(limit)]
 
 
     # ==================== USER PROFILES REGISTRY (UNIQUE NAME & AVATAR) ====================
@@ -2049,6 +2072,18 @@ class CacheDB:
                 "updated_ts": inc_ts,
                 "history_json": json.dumps(history_list, ensure_ascii=False),
                 "deleted": 1 if order.get("deleted") else 0,
+                "deadline_requested": str(
+                    order["deadline_requested"] if "deadline_requested" in order else (existing["deadline_requested"] if existing else "")
+                ).strip(),
+                "deadline_agreed": str(
+                    order["deadline_agreed"] if "deadline_agreed" in order else (existing["deadline_agreed"] if existing else "")
+                ).strip(),
+                "deadline_status": str(
+                    order["deadline_status"] if "deadline_status" in order else (existing["deadline_status"] if existing else "")
+                ).strip(),
+                "deadline_by": str(
+                    order["deadline_by"] if "deadline_by" in order else (existing["deadline_by"] if existing else "")
+                ).strip(),
             }
 
             conn.execute(
@@ -2057,8 +2092,9 @@ class CacheDB:
                     order_uid, order_num, client, phone, urgent, status,
                     items_json, files_json, comment,
                     created_by_uid, created_by_name, created_by_avatar, created_at,
-                    updated_by_name, updated_at, updated_ts, history_json, deleted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_by_name, updated_at, updated_ts, history_json, deleted,
+                    deadline_requested, deadline_agreed, deadline_status, deadline_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(order_uid) DO UPDATE SET
                     order_num = excluded.order_num,
                     client = excluded.client,
@@ -2076,7 +2112,11 @@ class CacheDB:
                     updated_at = excluded.updated_at,
                     updated_ts = excluded.updated_ts,
                     history_json = excluded.history_json,
-                    deleted = excluded.deleted
+                    deleted = excluded.deleted,
+                    deadline_requested = excluded.deadline_requested,
+                    deadline_agreed = excluded.deadline_agreed,
+                    deadline_status = excluded.deadline_status,
+                    deadline_by = excluded.deadline_by
                 """,
                 (
                     rec["order_uid"],
@@ -2097,6 +2137,10 @@ class CacheDB:
                     rec["updated_ts"],
                     rec["history_json"],
                     rec["deleted"],
+                    rec["deadline_requested"],
+                    rec["deadline_agreed"],
+                    rec["deadline_status"],
+                    rec["deadline_by"],
                 ),
             )
             if rec["client"] and not is_individual_client(rec["client"]):
@@ -2903,6 +2947,31 @@ class CacheDB:
         with self._connect() as conn:
             rows = conn.execute("SELECT order_uid FROM typo_orders WHERE deleted = 0").fetchall()
             return {str(r["order_uid"]) for r in rows if str(r["order_uid"] or "").strip()}
+
+    def get_unconfirmed_typo_orders(self, exclude_creator_uid: str = "") -> List[Dict[str, Any]]:
+        ex = str(exclude_creator_uid or "").strip()
+        with self._connect() as conn:
+            if ex:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM typo_orders
+                    WHERE deleted = 0 AND status != 'done'
+                      AND LOWER(deadline_status) = 'pending'
+                      AND created_by_uid != ?
+                    ORDER BY urgent DESC, order_num DESC
+                    """,
+                    (ex,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM typo_orders
+                    WHERE deleted = 0 AND status != 'done'
+                      AND LOWER(deadline_status) = 'pending'
+                    ORDER BY urgent DESC, order_num DESC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]
 
     def purge_workstation_private_data(self, app_dir: Optional[Path] = None) -> Dict[str, int]:
         """

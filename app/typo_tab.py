@@ -42,6 +42,7 @@ from app.lan_chat import DEFAULT_CHAT_PORT, IMAGE_EXTS
 from app.paths import get_typo_order_dir
 from app.typo_data import (
     TYPO_CATEGORIES,
+    TYPO_DEADLINE_PRESETS,
     TYPO_STATUSES,
     TYPO_STATUS_LABELS,
     TYPO_STATUS_STYLE,
@@ -50,6 +51,7 @@ from app.typo_data import (
     format_order_works_summary,
     format_rub,
     inspect_typo_file,
+    is_order_deadline_unconfirmed,
     normalize_typo_status,
     parse_json_list,
     sanitize_typo_filename,
@@ -549,17 +551,86 @@ class _DropFilesFrame(QFrame):
         event.acceptProposedAction()
 
 
+class _TypoCustomDeadlineDialog(QDialog):
+    """Compact dialog allowing the executor to propose/set their own ready time for a Typography order."""
+
+    def __init__(self, order_num: int, requested: str = "", current_val: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Время готовности — Заказ №{order_num}")
+        self.setMinimumWidth(420)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        req_txt = requested or "не указан"
+        info = QLabel(
+            f"Запрошенный срок: <b>{escape(req_txt)}</b><br>"
+            f"<span style='color:#566573;font-size:8.8pt;'>Выберите готовый вариант или впишите точное время готовности:</span>"
+        )
+        info.setWordWrap(True)
+        root.addWidget(info)
+
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(5)
+        for preset in ("Через 30 мин", "Через 1 час", "Сегодня к 17:00", "Завтра к 12:00"):
+            pb = QPushButton(preset)
+            pb.setFixedHeight(26)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setStyleSheet(
+                "QPushButton { background: #EBF5FB; color: #1B4F72; border: 1px solid #AED6F1; "
+                "border-radius: 8px; padding: 0px 8px; font-size: 8.4pt; font-weight: 600; }"
+                "QPushButton:hover { background: #D6EAF8; }"
+            )
+            pb.clicked.connect(lambda _=False, p=preset: self.time_edit.setText(p))
+            presets_row.addWidget(pb)
+        root.addLayout(presets_row)
+
+        self.time_edit = QLineEdit(current_val or requested or "")
+        self.time_edit.setFixedHeight(30)
+        self.time_edit.setPlaceholderText("Например: Сегодня к 18:30 или 04.12 к 11:00...")
+        self.time_edit.returnPressed.connect(self._validate)
+        root.addWidget(self.time_edit)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Отмена")
+        b_cancel.setFixedHeight(28)
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("Сохранить время")
+        b_ok.setObjectName("PrimaryBtn")
+        b_ok.setFixedHeight(28)
+        b_ok.clicked.connect(self._validate)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        root.addLayout(btns)
+
+        self.time_edit.setFocus()
+        self.time_edit.selectAll()
+
+    def _validate(self) -> None:
+        if not self.time_edit.text().strip():
+            QMessageBox.warning(self, "Срок готовности", "Укажите время готовности заказа.")
+            return
+        self.accept()
+
+    def deadline_text(self) -> str:
+        return self.time_edit.text().strip()
+
+
 class _TypoOrderCard(QFrame):
     """Compact clickable card in the left Typography orders queue with clean rounded border."""
 
     clicked = Signal(str)
 
-    def __init__(self, order: Dict[str, Any], selected: bool = False, parent=None):
+    def __init__(self, order: Dict[str, Any], selected: bool = False, my_uid: str = "", parent=None):
         super().__init__(parent)
         self.order_uid = str(order.get("order_uid") or "")
         st = normalize_typo_status(order.get("status"))
         st_cfg = TYPO_STATUS_STYLE.get(st, TYPO_STATUS_STYLE["new"])
         st_lbl = TYPO_STATUS_LABELS.get(st, "Новый")
+        unconfirmed = is_order_deadline_unconfirmed(order, my_uid=my_uid)
+        any_pending = (st != "done") and (str(order.get("deadline_status") or "").strip().lower() == "pending")
 
         items = parse_json_list(order.get("items_json"))
         files = parse_json_list(order.get("files_json"))
@@ -579,7 +650,22 @@ class _TypoOrderCard(QFrame):
                 }
                 """
             )
-            accent_color = "#145A32"
+            accent_color = "#E74C3C" if unconfirmed else "#145A32"
+        elif unconfirmed:
+            self.setStyleSheet(
+                """
+                QFrame#TypoOrderCard {
+                    background-color: #FFF8EB;
+                    border: 1.5px solid #E67E22;
+                    border-radius: 8px;
+                }
+                QFrame#TypoOrderCard:hover {
+                    background-color: #FEF0D5;
+                    border-color: #D35400;
+                }
+                """
+            )
+            accent_color = "#E74C3C"
         else:
             self.setStyleSheet(
                 """
@@ -624,6 +710,21 @@ class _TypoOrderCard(QFrame):
         title_lbl.setStyleSheet("font-size: 9.8pt; color: #1C2833; background: transparent; border: none;")
         r1.addWidget(title_lbl, 1)
 
+        if unconfirmed:
+            ub = QLabel("! Подтвердить")
+            ub.setStyleSheet(
+                "QLabel { background: #FDEDEC; color: #C0392B; border: 1px solid #E74C3C; "
+                "border-radius: 8px; padding: 1px 6px; font-size: 7.8pt; font-weight: 800; }"
+            )
+            r1.addWidget(ub)
+        elif any_pending:
+            wb = QLabel("⏳ Ждёт срока")
+            wb.setStyleSheet(
+                "QLabel { background: #FEF5E7; color: #B9770E; border: 1px solid #F5B041; "
+                "border-radius: 8px; padding: 1px 6px; font-size: 7.8pt; font-weight: 700; }"
+            )
+            r1.addWidget(wb)
+
         badge = QLabel(st_lbl)
         badge.setStyleSheet(
             f"QLabel {{ background: {st_cfg['bg']}; color: {st_cfg['text']}; "
@@ -646,6 +747,12 @@ class _TypoOrderCard(QFrame):
         r3.setSpacing(8)
 
         meta_parts = []
+        dl_agreed = str(order.get("deadline_agreed") or "").strip()
+        dl_req = str(order.get("deadline_requested") or "").strip()
+        if dl_agreed:
+            meta_parts.append(f"<b>🕒 {escape(dl_agreed)}</b>")
+        elif dl_req:
+            meta_parts.append(f"🕒 {escape(dl_req)}")
         if files:
             fcnt = len(files)
             f_word = "файл" if fcnt == 1 else ("файла" if 2 <= fcnt <= 4 else "файлов")
@@ -925,6 +1032,40 @@ class TypographyTab(QWidget):
         ib_lay.addWidget(self.det_creator_lbl)
         lay.addWidget(info_bar)
 
+        # ---- Deadline Confirmation Card (Accept requested time OR Set custom time) ----
+        self.det_deadline_frame = QFrame()
+        self.det_deadline_frame.setObjectName("TypoDeadlineCard")
+        dl_lay = QHBoxLayout(self.det_deadline_frame)
+        dl_lay.setContentsMargins(12, 8, 12, 8)
+        dl_lay.setSpacing(8)
+
+        self.det_deadline_lbl = QLabel("")
+        self.det_deadline_lbl.setWordWrap(True)
+        self.det_deadline_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.det_deadline_lbl.setStyleSheet("font-size: 9.4pt; background: transparent; border: none;")
+
+        self.btn_dl_accept = QPushButton("✓ Согласиться со сроком")
+        self.btn_dl_accept.setObjectName("PrimaryBtn")
+        self.btn_dl_accept.setFixedHeight(28)
+        self.btn_dl_accept.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dl_accept.clicked.connect(self._accept_order_deadline)
+
+        self.btn_dl_custom = QPushButton("✎ Задать своё время")
+        self.btn_dl_custom.setFixedHeight(28)
+        self.btn_dl_custom.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dl_custom.setStyleSheet(
+            "QPushButton { background: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; "
+            "border-radius: 5px; padding: 0px 10px; font-weight: 600; }"
+            "QPushButton:hover { background: #D6EAF8; }"
+        )
+        self.btn_dl_custom.clicked.connect(self._set_custom_order_deadline)
+
+        dl_lay.addWidget(self.det_deadline_lbl, 1)
+        dl_lay.addWidget(self.btn_dl_accept)
+        dl_lay.addWidget(self.btn_dl_custom)
+        self.det_deadline_frame.setVisible(False)
+        lay.addWidget(self.det_deadline_frame)
+
         # ---- Files Card (Drag & Drop enabled!) ----
         self.det_files_card = _DropFilesFrame()
         self.det_files_card.setObjectName("TypoSubCard")
@@ -1069,6 +1210,27 @@ class TypographyTab(QWidget):
         c_row.addWidget(self.form_phone_edit)
         c_row.addWidget(self.form_urgent_chk)
         lay.addLayout(c_row)
+
+        # Deadline requested row + quick preset chips
+        dl_row = QHBoxLayout()
+        dl_row.setSpacing(6)
+        self.form_deadline_edit = QLineEdit()
+        self.form_deadline_edit.setFixedHeight(28)
+        self.form_deadline_edit.setPlaceholderText("Когда нужно готово? (напр.: Сегодня к 17:00, завтра утром...)")
+        dl_row.addWidget(QLabel("<b>Срок готовности:</b>"))
+        dl_row.addWidget(self.form_deadline_edit, 1)
+        for preset in TYPO_DEADLINE_PRESETS:
+            pb = QPushButton(preset)
+            pb.setFixedHeight(26)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setStyleSheet(
+                "QPushButton { background: #F4F7F5; color: #2C3E50; border: 1px solid #C8D6CE; "
+                "border-radius: 8px; padding: 0px 8px; font-size: 8.2pt; font-weight: 600; }"
+                "QPushButton:hover { background: #E6F7EC; border-color: #198744; color: #145A32; }"
+            )
+            pb.clicked.connect(lambda _=False, p=preset: self.form_deadline_edit.setText(p))
+            dl_row.addWidget(pb)
+        lay.addLayout(dl_row)
 
         # Files Drag & Drop Zone
         self.form_drop_zone = _DropFilesFrame()
@@ -1288,7 +1450,7 @@ class TypographyTab(QWidget):
 
         for idx, o in enumerate(orders):
             uid = str(o.get("order_uid") or "")
-            card = _TypoOrderCard(o, selected=(uid == self._selected_order_uid))
+            card = _TypoOrderCard(o, selected=(uid == self._selected_order_uid), my_uid=str(self.config.get_user_id() or ""))
             card.clicked.connect(self._select_order)
             self.queue_lay.insertWidget(idx, card)
 
@@ -1344,6 +1506,62 @@ class TypographyTab(QWidget):
         c_at = str(order.get("created_at") or "")
         self.det_creator_av.setPixmap(render_avatar_pixmap(c_av, size=24))
         self.det_creator_lbl.setText(f"Принял: {c_name} ({c_at})")
+
+        # Deadline confirmation banner
+        dl_st = str(order.get("deadline_status") or "").strip().lower()
+        dl_req = str(order.get("deadline_requested") or "").strip()
+        dl_agr = str(order.get("deadline_agreed") or "").strip()
+        dl_by = str(order.get("deadline_by") or "").strip()
+
+        if dl_st == "pending" and st != "done":
+            req_show = escape(dl_req) if dl_req else "не указан (как готово)"
+            self.det_deadline_frame.setStyleSheet(
+                "QFrame#TypoDeadlineCard { background: #FFF5E6; border: 1.5px solid #E67E22; border-radius: 8px; }"
+            )
+            self.det_deadline_lbl.setText(
+                f"<b style='color:#C0392B;'>⏳ Требуется подтверждение срока!</b>  "
+                f"Запрошено: <b>{req_show}</b>"
+            )
+            self.btn_dl_accept.setVisible(True)
+            self.btn_dl_custom.setText("✎ Задать своё время")
+            self.btn_dl_custom.setVisible(True)
+            self.det_deadline_frame.setVisible(True)
+        elif dl_st == "accepted":
+            by_part = f" <span style='color:#566573;'>(подтвердил: {escape(dl_by)})</span>" if dl_by else ""
+            self.det_deadline_frame.setStyleSheet(
+                "QFrame#TypoDeadlineCard { background: #EAFAF1; border: 1px solid #82E0AA; border-radius: 8px; }"
+            )
+            self.det_deadline_lbl.setText(
+                f"<b style='color:#145A32;'>✓ Срок согласован:</b> <b>{escape(dl_agr or dl_req or 'Согласовано')}</b>{by_part}"
+            )
+            self.btn_dl_accept.setVisible(False)
+            self.btn_dl_custom.setText("Изменить время")
+            self.btn_dl_custom.setVisible(st != "done")
+            self.det_deadline_frame.setVisible(True)
+        elif dl_st == "custom":
+            by_part = f" <span style='color:#566573;'>(указал: {escape(dl_by)})</span>" if dl_by else ""
+            orig_part = f" <span style='color:#7F8C8D;'>[изначально: {escape(dl_req)}]</span>" if dl_req and dl_req != dl_agr else ""
+            self.det_deadline_frame.setStyleSheet(
+                "QFrame#TypoDeadlineCard { background: #EBF5FB; border: 1px solid #85C1E9; border-radius: 8px; }"
+            )
+            self.det_deadline_lbl.setText(
+                f"<b style='color:#1B4F72;'>🕒 Назначено время готовности:</b> <b>{escape(dl_agr)}</b>{by_part}{orig_part}"
+            )
+            self.btn_dl_accept.setVisible(False)
+            self.btn_dl_custom.setText("Изменить время")
+            self.btn_dl_custom.setVisible(st != "done")
+            self.det_deadline_frame.setVisible(True)
+        elif dl_req:
+            self.det_deadline_frame.setStyleSheet(
+                "QFrame#TypoDeadlineCard { background: #F5FAF7; border: 1px solid #D1E7D8; border-radius: 8px; }"
+            )
+            self.det_deadline_lbl.setText(f"<b>🕒 Срок готовности:</b> {escape(dl_req)}")
+            self.btn_dl_accept.setVisible(False)
+            self.btn_dl_custom.setText("Изменить время")
+            self.btn_dl_custom.setVisible(st != "done")
+            self.det_deadline_frame.setVisible(True)
+        else:
+            self.det_deadline_frame.setVisible(False)
 
         # Render files
         while self.det_files_list_lay.count():
@@ -1643,6 +1861,45 @@ class TypographyTab(QWidget):
             order["items_json"] = json.dumps(its, ensure_ascii=False)
         self._commit_order_update(order, f"Статус «{TYPO_STATUS_LABELS.get(nxt, nxt)}»")
 
+    def _accept_order_deadline(self) -> None:
+        if not self._selected_order_uid:
+            return
+        order = self.cache_db.get_typo_order(self._selected_order_uid)
+        if not order:
+            return
+        prof = self.config.get_user_profile()
+        req = str(order.get("deadline_requested") or "").strip()
+        agreed = req or "Согласовано"
+        order["deadline_agreed"] = agreed
+        order["deadline_status"] = "accepted"
+        order["deadline_by"] = prof["user_name"]
+        if normalize_typo_status(order.get("status")) == "new":
+            order["status"] = "in_progress"
+        self._commit_order_update(order, f"Срок согласован: {agreed}")
+
+    def _set_custom_order_deadline(self) -> None:
+        if not self._selected_order_uid:
+            return
+        order = self.cache_db.get_typo_order(self._selected_order_uid)
+        if not order:
+            return
+        dlg = _TypoCustomDeadlineDialog(
+            order_num=int(order.get("order_num") or 0),
+            requested=str(order.get("deadline_requested") or ""),
+            current_val=str(order.get("deadline_agreed") or ""),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        custom_time = dlg.deadline_text()
+        prof = self.config.get_user_profile()
+        order["deadline_agreed"] = custom_time
+        order["deadline_status"] = "custom"
+        order["deadline_by"] = prof["user_name"]
+        if normalize_typo_status(order.get("status")) == "new":
+            order["status"] = "in_progress"
+        self._commit_order_update(order, f"Новое время готовности: {custom_time}")
+
     def _toggle_work_item_done(self, item_idx: int, checked: bool) -> None:
         if not self._selected_order_uid:
             return
@@ -1875,6 +2132,7 @@ class TypographyTab(QWidget):
         self.form_client_box.setText(FL_DISPLAY)
         self.form_phone_edit.clear()
         self.form_urgent_chk.setChecked(False)
+        self.form_deadline_edit.clear()
         self.form_comment_edit.clear()
         self._rebuild_draft_files_ui()
         self._recalc_form_total()
@@ -1900,6 +2158,7 @@ class TypographyTab(QWidget):
         self.form_client_box.setText(FL_DISPLAY if is_individual_client(cl) else cl)
         self.form_phone_edit.setText(str(order.get("phone") or ""))
         self.form_urgent_chk.setChecked(bool(order.get("urgent")))
+        self.form_deadline_edit.setText(str(order.get("deadline_requested") or ""))
         self.form_comment_edit.setText(str(order.get("comment") or ""))
 
         for it in parse_json_list(order.get("items_json")):
@@ -2155,6 +2414,12 @@ class TypographyTab(QWidget):
             order["urgent"] = 1 if self.form_urgent_chk.isChecked() else 0
             order["items_json"] = json.dumps(items_out, ensure_ascii=False)
             order["files_json"] = json.dumps(self._draft_files, ensure_ascii=False)
+            new_req = self.form_deadline_edit.text().strip()
+            if new_req != str(existing.get("deadline_requested") or "").strip():
+                order["deadline_requested"] = new_req
+                order["deadline_status"] = "pending"
+                order["deadline_agreed"] = ""
+                order["deadline_by"] = ""
             order["comment"] = self.form_comment_edit.text().strip()
             self._selected_order_uid = self._editing_order_uid
             self._commit_order_update(order, "Изменил заказ")
@@ -2187,6 +2452,10 @@ class TypographyTab(QWidget):
                 "created_at": now_str,
                 "history_json": "[]",
                 "deleted": 0,
+                "deadline_requested": self.form_deadline_edit.text().strip(),
+                "deadline_agreed": "",
+                "deadline_status": "pending",
+                "deadline_by": "",
             }
             self._selected_order_uid = self._draft_order_uid
             self._commit_order_update(order, "Создал заказ")

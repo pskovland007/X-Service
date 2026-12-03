@@ -917,7 +917,14 @@ class StyledTableDelegate(QStyledItemDelegate):
 
 
 class StarWearSelector(QWidget):
+    """
+    Strictly single-select 3-star wear selector (Win7 PySide2 & Win11 PySide6 safe).
+    Selecting 1 or 2 stars opens a floating checklist popup ('Рекомендуется заменить')
+    matching RepairPopupButton so engineers can flag parts recommended for replacement.
+    """
+
     wear_changed = Signal(int)
+    recommended_changed = Signal(list)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -925,19 +932,21 @@ class StarWearSelector(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
-        self._value = 0
-        self._buttons = {}
+        self._value: int = 0
+        self._buttons: Dict[int, QPushButton] = {}
+        self._base_tips: Dict[int, str] = {
+            3: "Отличное (3 звёздочки — нажмите повторно для снятия)",
+            2: "Хорошее (2 звёздочки — откроет список рекомендуемых замен)",
+            1: "Удовлетворительное (1 звёздочка — откроет список рекомендуемых замен)",
+        }
+        self._available_parts: List[str] = []
+        self._recommended_parts: List[str] = []
+        self._rec_checkboxes: List[QCheckBox] = []
 
-        specs = [
-            (3, "Отличное (3 звёздочки — нажмите повторно для снятия)"),
-            (2, "Хорошее (2 звёздочки — нажмите повторно для снятия)"),
-            (1, "Удовлетворительное (1 звёздочка — нажмите повторно для снятия)"),
-        ]
-
-        for val, tip in specs:
+        for val in (3, 2, 1):
             btn = QPushButton()
             btn.setCheckable(True)
-            btn.setToolTip(tip)
+            btn.setToolTip(self._base_tips[val])
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setIcon(make_stars_icon(val, star_size=15, gap=3))
             btn.setIconSize(QSize(56, 19))
@@ -945,30 +954,191 @@ class StarWearSelector(QWidget):
             btn.setFixedHeight(28)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setProperty("starBtn", True)
-            btn.clicked.connect(lambda checked, v=val: self._on_btn_clicked(v, checked))
+            # Zero-arg-safe lambda so PySide2 (Win7) and PySide6 (Win11) ALWAYS pass actual checked state!
+            btn.clicked.connect(lambda _chk=False, v=val, b=btn: self._on_btn_clicked(v, b.isChecked()))
             self._buttons[val] = btn
             layout.addWidget(btn)
 
+        # Floating "Рекомендуется заменить" checklist popup (same look & dismissal as RepairPopupButton)
+        self._popup = _DismissablePopupFrame(self)
+        self._popup.setObjectName("WearRecPopup")
+        self._popup.setStyleSheet(
+            """
+            QFrame#WearRecPopup {
+                background-color: #FFFFFF;
+                border: 1.5px solid #E67E22;
+                border-radius: 7px;
+            }
+            """
+        )
+        p_lay = QVBoxLayout(self._popup)
+        p_lay.setContentsMargins(10, 8, 10, 8)
+        p_lay.setSpacing(6)
+
+        hdr_lbl = QLabel("<b>Рекомендуется заменить:</b>")
+        hdr_lbl.setStyleSheet("font-size: 9.2pt; color: #9A5B06; background: transparent; border: none;")
+        p_lay.addWidget(hdr_lbl)
+
+        self._rec_grid_host = QWidget()
+        self._rec_grid = QGridLayout(self._rec_grid_host)
+        self._rec_grid.setContentsMargins(2, 2, 2, 2)
+        self._rec_grid.setHorizontalSpacing(14)
+        self._rec_grid.setVerticalSpacing(5)
+        self._rec_grid.setColumnStretch(0, 1)
+        self._rec_grid.setColumnStretch(1, 1)
+        p_lay.addWidget(self._rec_grid_host)
+
+        bot_row = QHBoxLayout()
+        bot_row.setContentsMargins(0, 2, 0, 0)
+        btn_clr = QPushButton("Сбросить")
+        btn_clr.setProperty("smallBtn", True)
+        btn_clr.clicked.connect(self._clear_recommended)
+        btn_ok = QPushButton("Готово")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.setProperty("smallBtn", True)
+        btn_ok.clicked.connect(self._popup.hide)
+        bot_row.addWidget(btn_clr)
+        bot_row.addStretch()
+        bot_row.addWidget(btn_ok)
+        p_lay.addLayout(bot_row)
+
+        self.set_available_parts(["Барабан", "Ракель", "Вал заряда", "Магнитный вал", "Доз. лезвие", "Чип"])
+
     def buttons_in_order(self) -> List[QPushButton]:
         return [self._buttons[3], self._buttons[2], self._buttons[1]]
+
+    def set_available_parts(self, parts: List[str]) -> None:
+        prev_low = {p.lower() for p in self._recommended_parts}
+        clean_list: List[str] = []
+        seen = set()
+        for raw in parts or []:
+            s = str(raw or "").strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                clean_list.append(s)
+        self._available_parts = clean_list
+
+        while self._rec_grid.count():
+            it = self._rec_grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        self._rec_checkboxes.clear()
+
+        for idx, pname in enumerate(clean_list):
+            cb = QCheckBox(pname)
+            cb.setFixedHeight(24)
+            if pname.lower() in prev_low:
+                cb.setChecked(True)
+            cb.toggled.connect(self._on_rec_cb_toggled)
+            self._rec_checkboxes.append(cb)
+            self._rec_grid.addWidget(cb, idx // 2, idx % 2)
+
+        self._recommended_parts = [cb.text() for cb in self._rec_checkboxes if cb.isChecked()]
+        self._refresh_button_visuals()
+
+    def _on_rec_cb_toggled(self, _checked: bool = False) -> None:
+        self._recommended_parts = [cb.text() for cb in self._rec_checkboxes if cb.isChecked()]
+        self._refresh_button_visuals()
+        self.recommended_changed.emit(list(self._recommended_parts))
+
+    def _clear_recommended(self) -> None:
+        for cb in self._rec_checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+        self._recommended_parts = []
+        self._refresh_button_visuals()
+        self.recommended_changed.emit([])
+
+    def _refresh_button_visuals(self) -> None:
+        for v, btn in self._buttons.items():
+            if v == self._value and v in (1, 2) and self._recommended_parts:
+                btn.setToolTip(
+                    f"{self._base_tips[v]}\nРекомендуется заменить: {', '.join(self._recommended_parts)}"
+                )
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #FEF5E7; border: 1.5px solid #E67E22; border-radius: 5px; }"
+                )
+            else:
+                btn.setToolTip(self._base_tips[v])
+                btn.setStyleSheet("")
+
+    def _show_rec_popup(self, anchor_btn: QPushButton) -> None:
+        if not self._rec_checkboxes:
+            return
+        popup_w = 380
+        self._rec_grid_host.setFixedWidth(popup_w - 22)
+        rows_cnt = max(1, (len(self._rec_checkboxes) + 1) // 2)
+        h_needed = rows_cnt * 29 + 76
+        pos = anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height() + 3))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            if pos.x() + popup_w > avail.right():
+                pos.setX(max(avail.left() + 4, avail.right() - popup_w - 4))
+            if pos.y() + h_needed > avail.bottom():
+                pos.setY(max(avail.top() + 4, anchor_btn.mapToGlobal(QPoint(0, 0)).y() - h_needed - 4))
+        self._popup.setGeometry(pos.x(), pos.y(), popup_w, max(108, h_needed))
+        self._popup.show()
+        self._popup.raise_()
 
     def _on_btn_clicked(self, val: int, checked: bool) -> None:
         if checked:
             self._value = val
             for v, b in self._buttons.items():
                 if v != val:
+                    b.blockSignals(True)
                     b.setChecked(False)
+                    b.blockSignals(False)
+            if val == 3:
+                self._clear_recommended()
+                self._popup.hide()
+            elif val in (1, 2):
+                self._refresh_button_visuals()
+                self._show_rec_popup(self._buttons[val])
         else:
             self._value = 0
+            self._clear_recommended()
+            self._popup.hide()
+        self._refresh_button_visuals()
         self.wear_changed.emit(self._value)
 
     def value(self) -> int:
         return self._value
 
-    def set_value(self, wear: int) -> None:
+    def recommended_parts(self) -> List[str]:
+        if self._value not in (1, 2):
+            return []
+        return list(self._recommended_parts)
+
+    def set_recommended_parts(self, parts: List[str]) -> None:
+        target_low = {str(p or "").strip().lower() for p in (parts or []) if str(p or "").strip()}
+        for cb in self._rec_checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(cb.text().lower() in target_low)
+            cb.blockSignals(False)
+        # Preserve any part names not yet in checkboxes too
+        matched = [cb.text() for cb in self._rec_checkboxes if cb.isChecked()]
+        matched_low = {m.lower() for m in matched}
+        for p in parts or []:
+            ps = str(p or "").strip()
+            if ps and ps.lower() not in matched_low:
+                matched.append(ps)
+                matched_low.add(ps.lower())
+        self._recommended_parts = matched
+        self._refresh_button_visuals()
+
+    def set_value(self, wear: int, recommended: Optional[List[str]] = None) -> None:
         self._value = wear if wear in (1, 2, 3) else 0
         for v, b in self._buttons.items():
+            b.blockSignals(True)
             b.setChecked(v == self._value)
+            b.blockSignals(False)
+        if recommended is not None:
+            self.set_recommended_parts(recommended if self._value in (1, 2) else [])
+        elif self._value not in (1, 2):
+            self._clear_recommended()
+        self._refresh_button_visuals()
 
 
 class FlowLayout(QLayout):

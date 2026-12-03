@@ -119,20 +119,33 @@ def _compute_records_digest(records: List[Dict[str, Any]]) -> str:
 
 
 def parse_wear_value(raw: Any) -> int:
-    s = str(raw or "").strip().lower()
+    s_full = str(raw or "").strip()
+    if not s_full:
+        return 0
+    s = s_full.split("|", 1)[0].strip().lower()
     if not s:
         return 0
-    if s in ("3", "отличное", "отлично", "отл", "отл."):
+    if s in ("3", "отличное", "отлично", "отл", "отл.") or s.startswith("отл"):
         return 3
-    if s in ("2", "хорошее", "хорошо", "хор", "хор."):
+    if s in ("2", "хорошее", "хорошо", "хор", "хор.") or s.startswith("хор"):
         return 2
-    if s in ("1", "удовлетворительное", "удовл", "удовл.", "плохое"):
+    if s in ("1", "удовлетворительное", "удовл", "удовл.", "плохое") or s.startswith("удовл"):
         return 1
     try:
         v = int(s)
         return v if v in (1, 2, 3) else 0
     except ValueError:
         return 0
+
+
+def parse_recommended_parts(raw: Any) -> List[str]:
+    s = str(raw or "").strip()
+    if "|" not in s:
+        return []
+    tail = s.split("|", 1)[1].strip()
+    m = re.match(r"(?i)^рек\.?\s*замена\s*:\s*(.+)$", tail)
+    body = m.group(1).strip() if m else tail
+    return [p.strip() for p in body.split(",") if p.strip()]
 
 
 def format_materials_ru(details: Dict[str, Any]) -> str:
@@ -440,8 +453,11 @@ class SheetsClient:
             mat_str = padded[6].strip()
             parts_str = padded[7].strip()
             wear = parse_wear_value(padded[8])
+            rec_parts = parse_recommended_parts(padded[8])
             comment = padded[9].strip()
             details_dict = parse_materials_ru(mat_str, type_str, parts_str)
+            if rec_parts:
+                details_dict["recommended_parts"] = rec_parts
             entry = {
                 "details_row": idx,
                 "wear": wear,
@@ -960,13 +976,15 @@ class SheetsClient:
                 details = {}
 
         wear = int(record.get("wear") or 0)
+        rec_parts = [str(x).strip() for x in (details.get("recommended_parts") or []) if str(x).strip()]
         comment = str(record.get("comment", "")).strip()
         mat_ru = format_materials_ru(details)
         parts_ru = ", ".join(details.get("parts") or [])
         type_ru = "Струйный" if (details.get("type") == "inkjet" or record.get("is_inkjet")) else "Лазерный"
 
-        if not (mat_ru or parts_ru or wear or comment or type_ru == "Струйный"):
-            return
+        wear_cell = WEAR_TEXT_MAP.get(wear, "")
+        if wear in (1, 2) and rec_parts:
+            wear_cell = f"{wear_cell} | Рек. замена: {', '.join(rec_parts)}"
 
         ws_det = self.ensure_details_sheet(sh)
         det_values = [
@@ -978,22 +996,27 @@ class SheetsClient:
             type_ru,
             mat_ru,
             parts_ru,
-            WEAR_TEXT_MAP.get(wear, ""),
+            wear_cell,
             comment,
         ]
 
         if row_num > 0:
-            existing = ws_det.get("A2:B", value_render_option="FORMATTED_VALUE") or []
+            existing = _retry_on_quota(lambda: ws_det.get("A2:B", value_render_option="FORMATTED_VALUE")) or []
             for idx, r in enumerate(existing, start=2):
                 if len(r) >= 2 and r[0].strip() == sheet_name and r[1].strip() == str(row_num):
-                    ws_det.update(
-                        range_name=f"A{idx}:J{idx}",
-                        values=[det_values],
-                        value_input_option="USER_ENTERED",
+                    _retry_on_quota(
+                        lambda r_i=idx: ws_det.update(
+                            range_name=f"A{r_i}:J{r_i}",
+                            values=[det_values],
+                            value_input_option="USER_ENTERED",
+                        )
                     )
                     return
 
-        ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1")
+        if not (mat_ru or parts_ru or wear or rec_parts or comment or type_ru == "Струйный"):
+            return
+
+        _retry_on_quota(lambda: ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1"))
 
     def update_work_record(
         self,
@@ -1583,6 +1606,10 @@ class SheetsClient:
         "updated_ts",
         "История_JSON",
         "Удалён",
+        "Срок_Запрос",
+        "Срок_Итог",
+        "Срок_Статус",
+        "Срок_Кем",
     ]
 
     def ensure_typo_services_sheet(self, sh: Any) -> Any:
@@ -1683,7 +1710,7 @@ class SheetsClient:
             )
             _retry_on_quota(
                 lambda: ws.update(
-                    range_name="A1:R1",
+                    range_name="A1:V1",
                     values=[self.TYPO_ORDERS_HEADERS],
                     value_input_option="RAW",
                 )
@@ -1696,7 +1723,7 @@ class SheetsClient:
 
         parsed: List[Dict[str, Any]] = []
         for row in values:
-            padded = list(row) + [""] * max(0, 18 - len(row))
+            padded = list(row) + [""] * max(0, 22 - len(row))
             uid = padded[0].strip()
             if not uid:
                 continue
@@ -1728,6 +1755,10 @@ class SheetsClient:
                     "updated_ts": uts,
                     "history_json": padded[16].strip() or "[]",
                     "deleted": padded[17].strip().lower() in ("1", "да", "true", "yes"),
+                    "deadline_requested": padded[18].strip(),
+                    "deadline_agreed": padded[19].strip(),
+                    "deadline_status": padded[20].strip(),
+                    "deadline_by": padded[21].strip(),
                 }
             )
         return parsed
@@ -1743,7 +1774,7 @@ class SheetsClient:
 
             # Merge any newer remote orders first so two PCs working offline/in parallel NEVER overwrite each other!
             try:
-                remote_vals = _retry_on_quota(lambda: ws.get("A2:R", value_render_option="FORMATTED_VALUE")) or []
+                remote_vals = _retry_on_quota(lambda: ws.get("A2:V", value_render_option="FORMATTED_VALUE")) or []
                 if remote_vals:
                     remote_parsed = self._parse_typo_order_rows(remote_vals)
                     if remote_parsed:
@@ -1781,6 +1812,10 @@ class SheetsClient:
                         str(float(o.get("updated_ts") or 0.0)),
                         str(o.get("history_json") or "[]"),
                         "1" if o.get("deleted") else "",
+                        str(o.get("deadline_requested") or ""),
+                        str(o.get("deadline_agreed") or ""),
+                        str(o.get("deadline_status") or ""),
+                        str(o.get("deadline_by") or ""),
                     ]
                 )
 
@@ -1790,7 +1825,7 @@ class SheetsClient:
             elif ws.col_count < len(self.TYPO_ORDERS_HEADERS):
                 _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(self.TYPO_ORDERS_HEADERS)))
 
-            self._safe_overwrite_sheet_table(ws, "R", rows_out, value_input_option="RAW")
+            self._safe_overwrite_sheet_table(ws, "V", rows_out, value_input_option="RAW")
             return len(orders)
 
     def sync_typo_orders_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
@@ -1805,45 +1840,10 @@ class SheetsClient:
             ws = _retry_on_quota(lambda: sh.worksheet(self.TYPO_ORDERS_SHEET_NAME))
         except _get_gspread().WorksheetNotFound:
             return 0
-        values = _retry_on_quota(lambda: ws.get("A2:R", value_render_option="FORMATTED_VALUE")) or []
+        values = _retry_on_quota(lambda: ws.get("A2:V", value_render_option="FORMATTED_VALUE")) or []
         if not values:
             return 0
-        parsed: List[Dict[str, Any]] = []
-        for row in values:
-            padded = list(row) + [""] * max(0, 18 - len(row))
-            uid = padded[0].strip()
-            if not uid:
-                continue
-            try:
-                onum = int(re.sub(r"[^0-9]", "", padded[1]) or "0")
-            except ValueError:
-                onum = 0
-            try:
-                uts = float(padded[15].strip() or "0")
-            except ValueError:
-                uts = 0.0
-            parsed.append(
-                {
-                    "order_uid": uid,
-                    "order_num": onum,
-                    "client": padded[2].strip(),
-                    "phone": padded[3].strip(),
-                    "urgent": padded[4].strip().lower() in ("да", "1", "true", "yes", "+"),
-                    "status": normalize_typo_status(padded[5]),
-                    "items_json": padded[6].strip() or "[]",
-                    "files_json": padded[7].strip() or "[]",
-                    "comment": padded[8].strip(),
-                    "created_by_uid": padded[9].strip(),
-                    "created_by_name": padded[10].strip(),
-                    "created_by_avatar": padded[11].strip() or "cap_master",
-                    "created_at": padded[12].strip(),
-                    "updated_by_name": padded[13].strip(),
-                    "updated_at": padded[14].strip(),
-                    "updated_ts": uts,
-                    "history_json": padded[16].strip() or "[]",
-                    "deleted": padded[17].strip().lower() in ("1", "да", "true", "yes"),
-                }
-            )
+        parsed = self._parse_typo_order_rows(values)
         return cache_db.merge_remote_typo_orders(parsed)
 
     # ==================== PRINTERS / EQUIPMENT SHEETS SYNC ====================
