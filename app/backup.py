@@ -1,109 +1,246 @@
-from datetime import datetime, timedelta
+from datetime import datetime
+import json
+import os
 from pathlib import Path
-from typing import Optional
+import re
+import shutil
+import sqlite3
+import zipfile
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
 from app.cache_db import CacheDB
 from app.config import AppConfig
-from app.paths import get_backups_dir
-from app.sheets_api import WEAR_TEXT_MAP
+from app.paths import get_backups_dir, get_config_path, get_db_path
+
+
+def _safe_sheet_title(raw: str, used: set) -> str:
+    clean = re.sub(r"[\\/*?:\[\]]+", "_", str(raw or "Лист")).strip() or "Лист"
+    base = clean[:28]
+    cand = base
+    idx = 2
+    while cand.lower() in used:
+        cand = f"{base[:24]}_{idx}"
+        idx += 1
+    used.add(cand.lower())
+    return cand
 
 
 def create_daily_backup_xlsx(
     cache_db: CacheDB,
     active_year: str = "2027",
     force: bool = False,
-    keep_days: int = 60,
 ) -> Optional[Path]:
-    """
-    Creates a standalone .xlsx backup of ONLY active_year (e.g. 2027) records once per day.
-    Returns Path if created, None if already exists today or no records yet.
-    """
-    import openpyxl
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    backup_dir = get_backups_dir()
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    out_path = backup_dir / f"X-Service_{active_year}_{today_str}.xlsx"
+    by_file = cache_db.get_active_year_records_by_file(active_year)
+    prn_rows = cache_db.get_active_year_printer_records(active_year)
+    typo_rows = cache_db.get_typo_orders(include_deleted=False, limit=1000)
 
-    if out_path.exists() and not force:
+    if not by_file and not prn_rows and not typo_rows:
         return None
 
-    grouped = cache_db.get_active_year_records_by_file(active_year)
-    if not grouped:
-        return None
+    bkp_dir = get_backups_dir()
+    bkp_dir.mkdir(parents=True, exist_ok=True)
+    today_tag = datetime.now().strftime("%Y-%m-%d")
+    out_path = bkp_dir / f"X-Service_backup_{today_tag}.xlsx"
+    if not force and out_path.exists():
+        return out_path
 
-    wb = openpyxl.Workbook()
+    wb = Workbook()
     default_ws = wb.active
-    wb.remove(default_ws)
+    used_titles = set()
+    first_sheet_used = False
 
+    hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     hdr_fill = PatternFill(start_color="145A32", end_color="145A32", fill_type="solid")
-    hdr_font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
-    cell_font = Font(name="Segoe UI", size=10)
-    green_fill = PatternFill(start_color="92D050", end_color="92D050", fill_type="solid")
-    thin_side = Side(border_style="thin", color="D5DBDB")
-    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    hdr_align = Alignment(horizontal="center", vertical="center")
 
-    headers = ["Организация", "Картридж", "№", "Вып. работа", "Сотрудник", "Дата", "Износ", "Комментарий", "Счёт"]
-    col_widths = [30, 22, 12, 34, 14, 13, 12, 28, 10]
-
-    for fname, rows in grouped.items():
-        safe_title = "".join(ch for ch in fname if ch not in r'[]:*?/\\')[:31] or "Журнал"
-        ws = wb.create_sheet(title=safe_title)
+    def _new_sheet(title: str, headers: List[str]):
+        nonlocal first_sheet_used
+        safe_t = _safe_sheet_title(title, used_titles)
+        if not first_sheet_used:
+            ws = default_ws
+            ws.title = safe_t
+            first_sheet_used = True
+        else:
+            ws = wb.create_sheet(title=safe_t)
         ws.append(headers)
-        ws.freeze_panes = "A2"
-
-        for col_idx, width in enumerate(col_widths, start=1):
-            c = ws.cell(row=1, column=col_idx)
-            c.fill = hdr_fill
+        for col_i in range(1, len(headers) + 1):
+            c = ws.cell(row=1, column=col_i)
             c.font = hdr_font
-            c.alignment = Alignment(horizontal="center", vertical="center")
-            ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width
+            c.fill = hdr_fill
+            c.alignment = hdr_align
+        return ws
 
-        last_date = ""
-        for r_idx, rec in enumerate(rows, start=2):
-            d_str = str(rec.get("date_str") or "")
-            disp_date = "" if (d_str and d_str == last_date) else d_str
-            if d_str:
-                last_date = d_str
+    for fname, recs in by_file.items():
+        ws = _new_sheet(
+            f"Картр_{fname}",
+            ["Организация", "Картридж", "№", "Вып. работа", "Сотрудник", "Дата", "Счёт", "Комментарий"],
+        )
+        for r in recs:
+            ws.append(
+                [
+                    str(r.get("org") or ""),
+                    str(r.get("cartridge") or ""),
+                    str(r.get("number") or ""),
+                    str(r.get("work") or ""),
+                    str(r.get("master") or ""),
+                    str(r.get("date_str") or ""),
+                    "Да" if r.get("billed") else "",
+                    str(r.get("comment") or ""),
+                ]
+            )
 
-            wear_txt = WEAR_TEXT_MAP.get(int(rec.get("wear") or 0), "")
-            billed_txt = "Да" if rec.get("billed") else ""
+    if prn_rows:
+        ws_p = _new_sheet(
+            f"Принтеры_{active_year}",
+            ["Клиент", "Квитанция", "Принтер-Копир", "S/n", "Счётчик", "Вып. работа", "Дата", "Мастер", "Стоимость", "Комментарий"],
+        )
+        for r in prn_rows:
+            ws_p.append(
+                [
+                    str(r.get("client") or ""),
+                    str(r.get("receipt") or ""),
+                    str(r.get("device") or ""),
+                    str(r.get("serial") or ""),
+                    str(r.get("counter") or ""),
+                    str(r.get("work") or ""),
+                    str(r.get("date_str") or ""),
+                    str(r.get("master") or ""),
+                    str(r.get("cost") or ""),
+                    str(r.get("comment") or ""),
+                ]
+            )
 
-            row_vals = [
-                rec.get("org", ""),
-                rec.get("cartridge", ""),
-                rec.get("number", ""),
-                rec.get("work", ""),
-                rec.get("master", ""),
-                disp_date,
-                wear_txt,
-                rec.get("comment", ""),
-                billed_txt,
-            ]
-            ws.append(row_vals)
-            for c_idx in range(1, len(headers) + 1):
-                cell = ws.cell(row=r_idx, column=c_idx)
-                cell.font = cell_font
-                cell.border = cell_border
-                if c_idx == 1 and rec.get("billed"):
-                    cell.fill = green_fill
+    if typo_rows:
+        from app.typo_data import TYPO_STATUS_LABELS, calc_order_total, format_order_works_summary, parse_json_list
+
+        ws_t = _new_sheet(
+            "Типография",
+            ["№", "Клиент", "Телефон", "Срочно", "Статус", "Состав работ", "Сумма", "Принял", "Дата", "Комментарий"],
+        )
+        for o in typo_rows:
+            items = parse_json_list(o.get("items_json"))
+            st_lbl = TYPO_STATUS_LABELS.get(str(o.get("status") or "new"), "Новый")
+            ws_t.append(
+                [
+                    int(o.get("order_num") or 0),
+                    str(o.get("client") or ""),
+                    str(o.get("phone") or ""),
+                    "Да" if o.get("urgent") else "",
+                    st_lbl,
+                    format_order_works_summary(items, max_items=10),
+                    calc_order_total(items),
+                    str(o.get("created_by_name") or ""),
+                    str(o.get("created_at") or ""),
+                    str(o.get("comment") or ""),
+                ]
+            )
 
     wb.save(str(out_path))
-
-    # Clean up old backups beyond keep_days
-    cutoff = datetime.now() - timedelta(days=keep_days)
-    for old_f in backup_dir.glob(f"X-Service_{active_year}_*.xlsx"):
-        try:
-            mtime = datetime.fromtimestamp(old_f.stat().st_mtime)
-            if mtime < cutoff and old_f != out_path:
-                old_f.unlink(missing_ok=True)
-        except Exception:
-            pass
-
     return out_path
+
+
+def create_full_snapshot_zip(
+    cache_db: CacheDB,
+    config: AppConfig,
+    force: bool = False,
+    keep_days: int = 14,
+) -> Optional[Path]:
+    bkp_dir = get_backups_dir()
+    bkp_dir.mkdir(parents=True, exist_ok=True)
+    today_tag = datetime.now().strftime("%Y-%m-%d")
+    zip_path = bkp_dir / f"X-Service_snapshot_{today_tag}.zip"
+    if not force and zip_path.exists():
+        return zip_path
+
+    tmp_db = bkp_dir / f".snapshot_tmp_{os.getpid()}.db"
+    tmp_zip = bkp_dir / f".snapshot_tmp_{os.getpid()}.zip"
+    try:
+        src_conn = sqlite3.connect(str(cache_db.db_path), timeout=20.0)
+        dst_conn = sqlite3.connect(str(tmp_db))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+        cfg_path = get_config_path()
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(tmp_db, "cache.db")
+            if cfg_path.is_file():
+                zf.write(cfg_path, "config.json")
+            meta = {
+                "created_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+                "active_year": str(config.get("active_year", "2027")),
+            }
+            zf.writestr("snapshot_meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+
+        os.replace(str(tmp_zip), str(zip_path))
+
+        snaps = sorted(bkp_dir.glob("X-Service_snapshot_*.zip"), reverse=True)
+        for old_s in snaps[max(3, int(keep_days)):]:
+            try:
+                old_s.unlink()
+            except Exception:
+                pass
+        return zip_path
+    finally:
+        for p in (tmp_db, tmp_zip):
+            try:
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+
+
+def restore_from_snapshot_zip(zip_path: Path) -> Tuple[bool, str]:
+    zp = Path(zip_path)
+    if not zp.is_file():
+        return False, "Выбранный файл бэкапа не найден."
+    try:
+        with zipfile.ZipFile(zp, "r") as zf:
+            names = set(zf.namelist())
+            if "cache.db" not in names:
+                return False, "В этом архиве нет файла базы данных cache.db."
+            db_bytes = zf.read("cache.db")
+            cfg_bytes = zf.read("config.json") if "config.json" in names else None
+    except Exception as exc:
+        return False, f"Не удалось прочитать архив бэкапа: {exc}"
+
+    if not db_bytes.startswith(b"SQLite format 3"):
+        return False, "Файл cache.db внутри архива повреждён."
+
+    db_target = get_db_path()
+    cfg_target = get_config_path()
+    try:
+        if db_target.is_file():
+            shutil.copy2(db_target, db_target.with_suffix(".db.pre_restore"))
+        if cfg_bytes is not None and cfg_target.is_file():
+            shutil.copy2(cfg_target, cfg_target.with_suffix(".json.pre_restore"))
+
+        for suffix in ("-wal", "-shm"):
+            side = Path(str(db_target) + suffix)
+            if side.exists():
+                try:
+                    side.unlink()
+                except Exception:
+                    pass
+
+        tmp_db = db_target.with_suffix(".db.restoring")
+        tmp_db.write_bytes(db_bytes)
+        os.replace(str(tmp_db), str(db_target))
+
+        if cfg_bytes is not None:
+            tmp_cfg = cfg_target.with_suffix(".json.restoring")
+            tmp_cfg.write_bytes(cfg_bytes)
+            os.replace(str(tmp_cfg), str(cfg_target))
+        return True, "Данные успешно восстановлены из резервной копии."
+    except Exception as exc:
+        return False, f"Ошибка восстановления файлов: {exc}"
 
 
 class DailyBackupThread(QThread):
@@ -117,10 +254,16 @@ class DailyBackupThread(QThread):
 
     def run(self) -> None:
         try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            last_date = str(self.config.get("last_backup_date") or "")
+            if not self.force and last_date == today:
+                return
             active_year = str(self.config.get("active_year", "2027"))
-            path = create_daily_backup_xlsx(self.cache_db, active_year=active_year, force=self.force)
-            if path:
-                self.config.set("last_backup_date", datetime.now().strftime("%d.%m.%Y"))
-                self.backup_created.emit(str(path))
+            xlsx_path = create_daily_backup_xlsx(self.cache_db, active_year=active_year, force=self.force)
+            snap_path = create_full_snapshot_zip(self.cache_db, self.config, force=self.force)
+            if xlsx_path or snap_path:
+                self.config.set("last_backup_date", today)
+                shown = str(xlsx_path or snap_path)
+                self.backup_created.emit(shown)
         except Exception:
-            return
+            pass

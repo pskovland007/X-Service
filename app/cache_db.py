@@ -991,6 +991,7 @@ class CacheDB:
                 """,
                 (new_clean, new_clean.lower(), cnt),
             )
+        self.record_org_rule(rename_map={old_org: new_clean})
 
     def get_all_orgs_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
         order = "ORDER BY usage_count DESC, org_lower ASC" if by_frequency else "ORDER BY org_lower ASC"
@@ -1001,6 +1002,7 @@ class CacheDB:
     def delete_org(self, org: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (org,))
+        self.record_org_rule(deleted=[org])
 
     def delete_orgs_batch(self, orgs: List[str]) -> int:
         clean = [str(o or "").strip() for o in (orgs or []) if str(o or "").strip()]
@@ -1009,6 +1011,7 @@ class CacheDB:
         with self._connect() as conn:
             for o in clean:
                 conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (o,))
+        self.record_org_rule(deleted=clean)
         return len(clean)
 
     def merge_orgs_into(self, target_org: str, source_orgs: List[str]) -> int:
@@ -1034,6 +1037,8 @@ class CacheDB:
                 """,
                 (target, target.lower(), max(1, total_add)),
             )
+        if merged > 0:
+            self.record_org_rule(rename_map={str(s).strip(): target for s in (source_orgs or []) if str(s or "").strip()})
         return merged
 
     def get_all_models(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
@@ -1105,6 +1110,7 @@ class CacheDB:
     def delete_model(self, model: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM catalog_models WHERE model = ?", (model,))
+        self.record_model_rule(deleted=[model])
 
     def delete_models_batch(self, models: List[str]) -> int:
         clean = [str(m or "").strip() for m in (models or []) if str(m or "").strip()]
@@ -1113,6 +1119,7 @@ class CacheDB:
         with self._connect() as conn:
             for m in clean:
                 conn.execute("DELETE FROM catalog_models WHERE model = ?", (m,))
+        self.record_model_rule(deleted=clean)
         return len(clean)
 
     def get_tab_last_sync(self, tab_key: str) -> str:
@@ -2949,3 +2956,265 @@ class CacheDB:
             "work_buffer": buf_cnt,
             "pending_ops": ops_cnt,
         }
+
+    # ==================== UNIFIED CLOUD CATALOGS & DISCONNECTED TABLE CLEANUP ====================
+    def _load_catalog_rules_locked(self, conn: sqlite3.Connection) -> Dict[str, Any]:
+        row = conn.execute("SELECT meta_value FROM app_meta WHERE meta_key = 'catalog_rules_json'").fetchone()
+        base: Dict[str, Any] = {
+            "deleted_orgs": [],
+            "org_renames": {},
+            "deleted_models": [],
+            "model_renames": {},
+            "deleted_devices": [],
+            "updated_ts": 0.0,
+        }
+        if row is not None and row["meta_value"]:
+            try:
+                parsed = json.loads(row["meta_value"])
+                if isinstance(parsed, dict):
+                    base.update(parsed)
+            except Exception:
+                pass
+        return base
+
+    def _save_catalog_rules_locked(self, conn: sqlite3.Connection, rules: Dict[str, Any]) -> None:
+        rules["updated_ts"] = datetime.now().timestamp()
+        conn.execute(
+            "INSERT INTO app_meta (meta_key, meta_value) VALUES ('catalog_rules_json', ?) "
+            "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+            (json.dumps(rules, ensure_ascii=False),),
+        )
+
+    def get_catalog_rules(self) -> Dict[str, Any]:
+        with self._connect() as conn:
+            return self._load_catalog_rules_locked(conn)
+
+    def record_org_rule(self, deleted: Optional[List[str]] = None, rename_map: Optional[Dict[str, str]] = None) -> None:
+        with self._connect() as conn:
+            rules = self._load_catalog_rules_locked(conn)
+            del_set = {str(x).strip().lower() for x in (rules.get("deleted_orgs") or []) if str(x).strip()}
+            ren = dict(rules.get("org_renames") or {})
+            for d in deleted or []:
+                dl = str(d or "").strip().lower()
+                if dl:
+                    del_set.add(dl)
+            for old_o, new_o in (rename_map or {}).items():
+                ol = str(old_o or "").strip().lower()
+                nc = str(new_o or "").strip()
+                if ol and nc and ol != nc.lower():
+                    ren[ol] = nc
+                    del_set.discard(nc.lower())
+            rules["deleted_orgs"] = sorted(del_set)[-2000:]
+            rules["org_renames"] = ren
+            self._save_catalog_rules_locked(conn, rules)
+
+    def record_model_rule(self, deleted: Optional[List[str]] = None, rename_map: Optional[Dict[str, str]] = None) -> None:
+        with self._connect() as conn:
+            rules = self._load_catalog_rules_locked(conn)
+            del_set = {str(x).strip().lower() for x in (rules.get("deleted_models") or []) if str(x).strip()}
+            ren = dict(rules.get("model_renames") or {})
+            for d in deleted or []:
+                dl = str(d or "").strip().lower()
+                if dl:
+                    del_set.add(dl)
+            for old_m, new_m in (rename_map or {}).items():
+                ol = str(old_m or "").strip().lower()
+                nc = str(new_m or "").strip()
+                if ol and nc and ol != nc.lower():
+                    ren[ol] = nc
+                    del_set.discard(nc.lower())
+            rules["deleted_models"] = sorted(del_set)[-2000:]
+            rules["model_renames"] = ren
+            self._save_catalog_rules_locked(conn, rules)
+
+    def get_catalog_snapshot(self) -> Dict[str, Any]:
+        with self._connect() as conn:
+            orgs = [
+                r["org"]
+                for r in conn.execute("SELECT org FROM catalog_orgs ORDER BY usage_count DESC, org_lower ASC").fetchall()
+                if not is_individual_client(r["org"])
+            ]
+            models = [
+                [r["model"], int(r["is_inkjet"] or 0)]
+                for r in conn.execute("SELECT model, is_inkjet FROM catalog_models ORDER BY usage_count DESC, model_lower ASC").fetchall()
+            ]
+            devices = [
+                r["device"]
+                for r in conn.execute("SELECT device FROM catalog_devices ORDER BY usage_count DESC, device_lower ASC").fetchall()
+            ]
+            rules = self._load_catalog_rules_locked(conn)
+        return {
+            "orgs": orgs,
+            "models": models,
+            "devices": devices,
+            "rules": rules,
+        }
+
+    def apply_remote_catalog_snapshot(self, snap: Dict[str, Any]) -> None:
+        if not isinstance(snap, dict):
+            return
+        with self._connect() as conn:
+            local_rules = self._load_catalog_rules_locked(conn)
+            rem_rules = snap.get("rules") if isinstance(snap.get("rules"), dict) else {}
+
+            del_orgs = {str(x).strip().lower() for x in (local_rules.get("deleted_orgs") or []) if str(x).strip()}
+            del_orgs |= {str(x).strip().lower() for x in (rem_rules.get("deleted_orgs") or []) if str(x).strip()}
+            org_ren = dict(local_rules.get("org_renames") or {})
+            for k, v in (rem_rules.get("org_renames") or {}).items():
+                kl = str(k or "").strip().lower()
+                vc = str(v or "").strip()
+                if kl and vc:
+                    org_ren[kl] = vc
+
+            del_models = {str(x).strip().lower() for x in (local_rules.get("deleted_models") or []) if str(x).strip()}
+            del_models |= {str(x).strip().lower() for x in (rem_rules.get("deleted_models") or []) if str(x).strip()}
+            mod_ren = dict(local_rules.get("model_renames") or {})
+            for k, v in (rem_rules.get("model_renames") or {}).items():
+                kl = str(k or "").strip().lower()
+                vc = str(v or "").strip()
+                if kl and vc:
+                    mod_ren[kl] = vc
+
+            for raw_org in snap.get("orgs") or []:
+                o = str(raw_org or "").strip()
+                if not o or is_individual_client(o):
+                    continue
+                ol = o.lower()
+                if ol in org_ren:
+                    o = org_ren[ol]
+                    ol = o.lower()
+                if ol in del_orgs:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
+                    (o, ol),
+                )
+
+            for old_l, target_name in org_ren.items():
+                conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ? AND org_lower != ?", (old_l, target_name.lower()))
+                if target_name and not is_individual_client(target_name):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
+                        (target_name, target_name.lower()),
+                    )
+            for dl in del_orgs:
+                conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ?", (dl,))
+
+            for item in snap.get("models") or []:
+                if isinstance(item, (list, tuple)) and len(item) >= 1:
+                    m_name = str(item[0] or "").strip()
+                    is_ink = 1 if (len(item) >= 2 and int(item[1] or 0)) else 0
+                else:
+                    m_name = str(item or "").strip()
+                    is_ink = 0
+                if not m_name:
+                    continue
+                ml = m_name.lower()
+                if ml in mod_ren:
+                    m_name = mod_ren[ml]
+                    ml = m_name.lower()
+                if ml in del_models:
+                    continue
+                conn.execute(
+                    "INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, 1) "
+                    "ON CONFLICT(model) DO UPDATE SET is_inkjet = excluded.is_inkjet",
+                    (m_name, ml, is_ink),
+                )
+
+            for old_l, target_name in mod_ren.items():
+                conn.execute("DELETE FROM catalog_models WHERE model_lower = ? AND model_lower != ?", (old_l, target_name.lower()))
+            for dl in del_models:
+                conn.execute("DELETE FROM catalog_models WHERE model_lower = ?", (dl,))
+
+            for raw_dev in snap.get("devices") or []:
+                d = str(raw_dev or "").strip()
+                if d:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO catalog_devices (device, device_lower, usage_count) VALUES (?, ?, 1)",
+                        (d, d.lower()),
+                    )
+
+            merged_rules = {
+                "deleted_orgs": sorted(del_orgs)[-2000:],
+                "org_renames": org_ren,
+                "deleted_models": sorted(del_models)[-2000:],
+                "model_renames": mod_ren,
+                "deleted_devices": list(rem_rules.get("deleted_devices") or local_rules.get("deleted_devices") or []),
+                "updated_ts": max(float(local_rules.get("updated_ts") or 0.0), float(rem_rules.get("updated_ts") or 0.0)),
+            }
+            self._save_catalog_rules_locked(conn, merged_rules)
+
+    def replace_pending_catalog_sync(self, main_file_id: str, main_file_name: str) -> None:
+        if not main_file_id:
+            return
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pending_ops WHERE op_type = 'sync_catalogs'")
+            conn.execute(
+                """
+                INSERT INTO pending_ops (op_type, file_id, file_name, sheet_name, local_record_id, payload_json, created_at)
+                VALUES ('sync_catalogs', ?, ?, '_Справочники', 0, '{}', ?)
+                """,
+                (main_file_id, main_file_name, now_str),
+            )
+
+    def has_pending_catalog_sync(self) -> bool:
+        with self._connect() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_catalogs'").fetchone()[0]
+            return int(cnt) > 0
+
+    def purge_disconnected_tables(self, active_cartridge_ids: List[str], printers_file_id: str = "") -> Dict[str, int]:
+        """Removes cached records/sync_meta/pending_ops of tables disconnected in Settings (e.g. old Test sheets)."""
+        keep_cart = {str(fid or "").strip() for fid in (active_cartridge_ids or []) if str(fid or "").strip()}
+        keep_prn = str(printers_file_id or "").strip()
+        keep_all = set(keep_cart)
+        if keep_prn:
+            keep_all.add(keep_prn)
+
+        removed_cart = 0
+        removed_prn = 0
+        with self._connect() as conn:
+            if keep_cart:
+                ph = ",".join("?" for _ in keep_cart)
+                cur = conn.execute(f"DELETE FROM records WHERE file_id NOT IN ({ph})", tuple(keep_cart))
+                removed_cart = int(cur.rowcount or 0)
+            else:
+                cur = conn.execute("DELETE FROM records")
+                removed_cart = int(cur.rowcount or 0)
+
+            if keep_prn:
+                cur2 = conn.execute("DELETE FROM printer_records WHERE file_id != ?", (keep_prn,))
+                removed_prn = int(cur2.rowcount or 0)
+            else:
+                cur2 = conn.execute("DELETE FROM printer_records")
+                removed_prn = int(cur2.rowcount or 0)
+
+            if keep_all:
+                ph_all = ",".join("?" for _ in keep_all)
+                conn.execute(f"DELETE FROM sync_meta WHERE file_id NOT IN ({ph_all})", tuple(keep_all))
+                conn.execute(
+                    f"DELETE FROM pending_ops WHERE file_id NOT IN ({ph_all}) "
+                    "AND op_type NOT IN ('sync_price', 'sync_catalogs', 'sync_typo_orders', 'sync_typo_services', 'upsert_profile')",
+                    tuple(keep_all),
+                )
+            else:
+                conn.execute("DELETE FROM sync_meta")
+
+            if removed_cart > 0:
+                self._recalculate_catalog_counts(conn)
+            if removed_prn > 0:
+                self._recalculate_device_counts(conn)
+
+        return {"cartridges": removed_cart, "printers": removed_prn}
+
+    def get_active_year_printer_records(self, active_year: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM printer_records
+                WHERE sheet_name = ?
+                ORDER BY row_num ASC, id ASC
+                """,
+                (str(active_year or "2027"),),
+            ).fetchall()
+            return [dict(r) for r in rows]

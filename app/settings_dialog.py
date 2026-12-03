@@ -1,3 +1,5 @@
+from pathlib import Path
+from datetime import datetime
 import os
 from typing import Any, Dict, List, Optional
 
@@ -34,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.backup import create_daily_backup_xlsx
+from app.backup import create_daily_backup_xlsx, create_full_snapshot_zip, restore_from_snapshot_zip
 from app.cache_db import CacheDB
 from app.catalog_tab import CatalogTab
 from app.config import (
@@ -665,22 +667,26 @@ class SettingsDialog(QDialog):
         tb_lay.setContentsMargins(8, 6, 8, 6)
         tb_lay.setSpacing(10)
 
-        bkp_box = QGroupBox("Ежедневный бэкап журналов (.xlsx)")
+        bkp_box = QGroupBox("Ежедневный бэкап (Картриджи + Принтеры + Типография + полный откат .zip)")
         bl1 = QVBoxLayout(bkp_box)
         bl1.setSpacing(8)
         last_bkp = str(config.get("last_backup_date") or "ещё не создавался")
         self.bkp_lbl = QLabel(
             f"Последний бэкап: <b>{last_bkp}</b><br>"
+            f"Сохраняются Excel (картриджи, принтеры, типография) и полная точка отката (.zip, хранятся 14 дней).<br>"
             f"Папка хранения: <code>{get_backups_dir()}</code>"
         )
         self.bkp_lbl.setWordWrap(True)
         b_row1 = QHBoxLayout()
-        btn_bkp_now = QPushButton("Сделать бэкап журналов сейчас")
+        btn_bkp_now = QPushButton("Сделать бэкап сейчас")
         btn_bkp_now.setObjectName("PrimaryBtn")
         btn_bkp_now.clicked.connect(self._run_backup_now)
+        btn_restore_bkp = QPushButton("Восстановить из бэкапа (.zip)...")
+        btn_restore_bkp.clicked.connect(self._restore_backup_from_zip)
         btn_open_bkp = QPushButton("Открыть папку бэкапов")
         btn_open_bkp.clicked.connect(lambda: self._open_folder(get_backups_dir()))
         b_row1.addWidget(btn_bkp_now)
+        b_row1.addWidget(btn_restore_bkp)
         b_row1.addWidget(btn_open_bkp)
         b_row1.addStretch()
         bl1.addWidget(self.bkp_lbl)
@@ -832,6 +838,9 @@ class SettingsDialog(QDialog):
 
     def _on_catalog_modified(self) -> None:
         self.catalog_was_modified = True
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.replace_pending_catalog_sync(main_tbl["spreadsheet_id"], main_tbl["name"])
         self._update_arch_stats_label()
 
     def _update_arch_stats_label(self) -> None:
@@ -847,6 +856,9 @@ class SettingsDialog(QDialog):
 
     def _start_archive_load(self) -> None:
         self._apply_draft_to_config(save=True)
+        active_cart_ids = [str(t.get("spreadsheet_id") or "") for t in self.tables_draft if t.get("spreadsheet_id")]
+        prn_id = str((self.printers_draft or {}).get("spreadsheet_id") or "")
+        self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id)
         self.sheets.reset_client()
         if not self.tables_draft and not self.printers_draft:
             QMessageBox.warning(self, "Нет таблиц", "Сначала добавьте Google Таблицу картриджей или принтеров.")
@@ -950,13 +962,58 @@ class SettingsDialog(QDialog):
     def _run_backup_now(self) -> None:
         active_year = self.year_edit.text().strip() or "2027"
         try:
-            path = create_daily_backup_xlsx(self.cache_db, active_year=active_year, force=True)
-            if path:
-                QMessageBox.information(self, "Бэкап создан", f"Файл резервной копии сохранён:\n{path}")
-            else:
-                QMessageBox.information(self, "Нет данных", f"За {active_year} год пока нет записей для бэкапа.")
+            xlsx_path = create_daily_backup_xlsx(self.cache_db, active_year=active_year, force=True)
+            snap_path = create_full_snapshot_zip(self.cache_db, self.config, force=True)
+            today = datetime.now().strftime("%Y-%m-%d")
+            self.config.set("last_backup_date", today)
+            self.bkp_lbl.setText(
+                f"Последний бэкап: <b>{today}</b><br>"
+                f"Сохраняются Excel (картриджи, принтеры, типография) и полная точка отката (.zip, хранятся 14 дней).<br>"
+                f"Папка хранения: <code>{get_backups_dir()}</code>"
+            )
+            parts = []
+            if xlsx_path:
+                parts.append(f"• Excel (журналы): {xlsx_path}")
+            if snap_path:
+                parts.append(f"• Полный снимок (.zip): {snap_path}")
+            QMessageBox.information(
+                self,
+                "Бэкап создан",
+                "Резервная копия успешно сохранена:\n\n" + "\n".join(parts),
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка бэкапа", str(exc))
+
+    def _restore_backup_from_zip(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выберите файл полного бэкапа (X-Service_snapshot_*.zip)",
+            str(get_backups_dir()),
+            "Архив бэкапа (*.zip);;Все файлы (*.*)",
+        )
+        if not path_str:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Восстановление из бэкапа",
+            f"Восстановить базу данных и настройки из файла:\n{Path(path_str).name}?\n\n"
+            "Текущие данные будут предварительно сохранены как .pre_restore, "
+            "после чего программа перезапустится.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        ok, msg = restore_from_snapshot_zip(Path(path_str))
+        if ok:
+            QMessageBox.information(
+                self,
+                "Восстановление завершено",
+                f"{msg}\n\nСейчас программа перезапустится для применения восстановленной базы.",
+            )
+            self.restart_requested = True
+            self.accept()
+        else:
+            QMessageBox.critical(self, "Ошибка восстановления", msg)
 
     def _refresh_email_label(self) -> None:
         self.config.set("credentials_path", self.cred_edit.text().strip(), autosave=False)

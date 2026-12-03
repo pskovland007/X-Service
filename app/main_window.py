@@ -306,9 +306,20 @@ class SyncWorker(QThread):
             active_year = str(self.config.get("active_year", "2027"))
             main_tbl = self.config.get_main_table()
             typo_synced = False
+            price_synced = False
+            catalogs_synced = False
             if main_tbl and self.include_shared and not self.target_file_id:
-                self.progress.emit("Синхронизация справочников...")
+                self.progress.emit("Синхронизация справочников и прайса...")
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
+                try:
+                    catalogs_synced = bool(self.sheets.sync_catalogs_sheet(main_tbl, self.cache_db))
+                except Exception:
+                    pass
+                try:
+                    self.sheets.sync_price_sheet(main_tbl, self.cache_db)
+                    price_synced = True
+                except Exception:
+                    pass
                 try:
                     self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
                 except Exception:
@@ -358,7 +369,7 @@ class SyncWorker(QThread):
             self.finished_ok.emit(
                 msg,
                 True,
-                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced},
+                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced, "price": price_synced, "catalogs": catalogs_synced},
             )
         except Exception as exc:
             self.failed.emit(str(exc), True)
@@ -2609,6 +2620,8 @@ class MainWindow(QMainWindow):
             self._dirty_tabs.update({"search_cartridges", "search_printers", "reports"})
             self._refresh_widget_from_cache(self.pages_stack.currentWidget())
             self._update_status_indicators()
+            if dlg.catalog_was_modified and self._has_google_connection_configured():
+                self._start_sync(only_flush_queue=True, silent=True)
             if res and self._has_google_connection_configured():
                 if str(self.config.get("sync_mode", "lazy") or "lazy") == "periodic":
                     self._start_sync()
@@ -2751,6 +2764,16 @@ class MainWindow(QMainWindow):
                 self._dirty_tabs.add("search_printers")
                 self._dirty_tabs.add("reports")
 
+        if bool(info.get("price")):
+            self._dirty_tabs.add("price")
+            self.cache_db.set_tab_last_sync("price", ts_label)
+        if bool(info.get("catalogs")):
+            for tab in self.employee_tabs.values():
+                tab.reload_autocomplete()
+            if self.printers_tab is not None:
+                self.printers_tab.reload_autocomplete()
+            self._dirty_tabs.add("search_cartridges")
+            self._dirty_tabs.add("search_printers")
         if typo_synced:
             self._dirty_tabs.add("typo")
             try:
@@ -3041,7 +3064,11 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _on_price_changed(self) -> None:
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.replace_pending_price_sync(main_tbl["spreadsheet_id"], main_tbl["name"])
         self._update_status_indicators()
+        self._start_sync(only_flush_queue=True, silent=True)
 
     def _broadcast_sheet_sync_hint(self, file_ids: List[str]) -> None:
         clean_ids = [str(fid or "").strip() for fid in (file_ids or []) if str(fid or "").strip()]

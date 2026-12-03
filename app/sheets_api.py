@@ -1176,12 +1176,11 @@ class SheetsClient:
 
         needed_rows = max(len(rows_out) + 20, 150)
         if ws.row_count < needed_rows:
-            ws.resize(rows=needed_rows, cols=len(PRICE_HEADERS))
+            _retry_on_quota(lambda: ws.resize(rows=needed_rows, cols=len(PRICE_HEADERS)))
         elif ws.col_count < len(PRICE_HEADERS):
-            ws.resize(rows=ws.row_count, cols=len(PRICE_HEADERS))
+            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(PRICE_HEADERS)))
 
-        ws.clear()
-        ws.update(range_name=f"A1:S{len(rows_out)}", values=rows_out, value_input_option="USER_ENTERED")
+        self._safe_overwrite_sheet_table(ws, "S", rows_out, value_input_option="USER_ENTERED")
         return len(items)
 
     def sync_price_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
@@ -1259,6 +1258,133 @@ class SheetsClient:
             _applied, cnt = cache_db.replace_all_price_items_if_clean(parsed_items)
             return cnt
         return cache_db.count_price_items()
+
+
+    CATALOGS_SHEET_NAME = "_Справочники"
+    CATALOGS_HEADERS = ["Тип", "Значение", "Доп"]
+
+    def ensure_catalogs_sheet(self, sh: Any) -> Any:
+        try:
+            return _retry_on_quota(lambda: sh.worksheet(self.CATALOGS_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.CATALOGS_SHEET_NAME, rows=500, cols=3)
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:C1",
+                    values=[self.CATALOGS_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    def push_catalogs_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        if not main_table:
+            return 0
+        with self._lock:
+            sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+            ws = self.ensure_catalogs_sheet(sh)
+
+            try:
+                rem_vals = _retry_on_quota(lambda: ws.get("A2:C", value_render_option="FORMATTED_VALUE")) or []
+                if rem_vals:
+                    rem_snap = self._parse_catalogs_rows(rem_vals)
+                    if rem_snap:
+                        cache_db.apply_remote_catalog_snapshot(rem_snap)
+            except Exception as exc:
+                _LOG.warning("Не удалось слить _Справочники перед выгрузкой: %s", exc)
+
+            snap = cache_db.get_catalog_snapshot()
+            rows_out: List[List[Any]] = [self.CATALOGS_HEADERS]
+
+            rules_json = json.dumps(snap.get("rules") or {}, ensure_ascii=False)
+            for idx in range(0, max(1, len(rules_json)), 35000):
+                rows_out.append(["rules_chunk", str(idx // 35000), rules_json[idx:idx + 35000]])
+
+            orgs = list(snap.get("orgs") or [])
+            for i in range(0, len(orgs), 400):
+                rows_out.append(["orgs_batch", str(i // 400), json.dumps(orgs[i:i + 400], ensure_ascii=False)])
+
+            models = list(snap.get("models") or [])
+            for i in range(0, len(models), 400):
+                rows_out.append(["models_batch", str(i // 400), json.dumps(models[i:i + 400], ensure_ascii=False)])
+
+            devices = list(snap.get("devices") or [])
+            for i in range(0, len(devices), 400):
+                rows_out.append(["devices_batch", str(i // 400), json.dumps(devices[i:i + 400], ensure_ascii=False)])
+
+            needed = max(len(rows_out) + 20, 100)
+            if ws.row_count < needed:
+                _retry_on_quota(lambda: ws.resize(rows=needed, cols=3))
+            self._safe_overwrite_sheet_table(ws, "C", rows_out, value_input_option="RAW")
+            return len(orgs) + len(models) + len(devices)
+
+    @staticmethod
+    def _parse_catalogs_rows(values: List[List[str]]) -> Dict[str, Any]:
+        rules_parts: Dict[int, str] = {}
+        orgs: List[str] = []
+        models: List[Any] = []
+        devices: List[str] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 3 - len(row))
+            kind = padded[0].strip()
+            idx_s = padded[1].strip()
+            payload = padded[2]
+            if kind == "rules_chunk":
+                try:
+                    rules_parts[int(idx_s or "0")] = payload
+                except ValueError:
+                    pass
+            elif kind == "orgs_batch" and payload:
+                try:
+                    arr = json.loads(payload)
+                    if isinstance(arr, list):
+                        orgs.extend(arr)
+                except Exception:
+                    pass
+            elif kind == "models_batch" and payload:
+                try:
+                    arr = json.loads(payload)
+                    if isinstance(arr, list):
+                        models.extend(arr)
+                except Exception:
+                    pass
+            elif kind == "devices_batch" and payload:
+                try:
+                    arr = json.loads(payload)
+                    if isinstance(arr, list):
+                        devices.extend(arr)
+                except Exception:
+                    pass
+
+        rules: Dict[str, Any] = {}
+        if rules_parts:
+            full_rules = "".join(rules_parts[k] for k in sorted(rules_parts.keys()))
+            try:
+                parsed = json.loads(full_rules)
+                if isinstance(parsed, dict):
+                    rules = parsed
+            except Exception:
+                rules = {}
+        return {"orgs": orgs, "models": models, "devices": devices, "rules": rules}
+
+    def sync_catalogs_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> bool:
+        if not main_table:
+            return False
+        if cache_db.has_pending_catalog_sync():
+            return False
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.CATALOGS_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            return False
+        values = _retry_on_quota(lambda: ws.get("A2:C", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            return False
+        snap = self._parse_catalogs_rows(values)
+        cache_db.apply_remote_catalog_snapshot(snap)
+        return True
 
     PROFILES_SHEET_NAME = "_Профили"
     PROFILES_HEADERS = ["user_id", "user_name", "user_avatar", "updated_at"]
@@ -2173,8 +2299,11 @@ class SheetsClient:
                         self.delete_work_record(tbl, sheet_name, target_row)
                         deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "sync_price":
-                    # Прайс работает локально без синхронизации с Google Диском
-                    pass
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.push_price_sheet(main_tbl, cache_db)
+                elif op_type == "sync_catalogs":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.push_catalogs_sheet(main_tbl, cache_db)
                 elif op_type == "set_billed":
                     billed = bool(payload.get("billed", True))
                     rec_ids = payload.get("record_ids") or []

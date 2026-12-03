@@ -1,3 +1,4 @@
+import re
 import os
 import shutil
 import subprocess
@@ -45,6 +46,38 @@ from app.widgets import (
     make_paperclip_icon,
     make_smiley_icon,
 )
+
+
+_CHAT_URL_RE = re.compile(r'''(?i)((?:https?://|www\.)[^\s<>"']+)''')
+_URL_TRAILING_PUNCT = ".,;:!?)\\]}>'\""
+
+
+def _linkify_chat_text(raw_text: str) -> str:
+    """Escapes HTML and converts http(s):// and www. URLs into clickable browser links."""
+    s = str(raw_text or "")
+    out: List[str] = []
+    pos = 0
+    for m in _CHAT_URL_RE.finditer(s):
+        start, end = m.span()
+        if start > pos:
+            out.append(escape(s[pos:start]))
+        url_raw = m.group(1)
+        trailing = ""
+        while url_raw and url_raw[-1] in _URL_TRAILING_PUNCT:
+            trailing = url_raw[-1] + trailing
+            url_raw = url_raw[:-1]
+        if url_raw:
+            href = url_raw if url_raw.lower().startswith(("http://", "https://")) else f"https://{url_raw}"
+            out.append(
+                f'<a href="{escape(href, quote=True)}" '
+                f'style="color:#1B4F72;text-decoration:underline;">{escape(url_raw)}</a>'
+            )
+        if trailing:
+            out.append(escape(trailing))
+        pos = end
+    if pos < len(s):
+        out.append(escape(s[pos:]))
+    return "".join(out).replace("\n", "<br>")
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -529,10 +562,11 @@ class ChatDialog(QDialog):
                 )
                 b_lay.addWidget(st_cap)
             else:
-                t_lbl = QLabel(escape(text).replace("\n", "<br>"))
+                t_lbl = QLabel(_linkify_chat_text(text))
                 t_lbl.setWordWrap(True)
                 t_lbl.setTextFormat(Qt.TextFormat.RichText)
-                t_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                t_lbl.setOpenExternalLinks(True)
+                t_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
                 t_lbl.setStyleSheet("font-size: 9.6pt; color: #1C2833; background: transparent; border: none;")
                 b_lay.addWidget(t_lbl)
 
