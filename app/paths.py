@@ -56,10 +56,18 @@ def get_chat_sound_wav() -> Optional[Path]:
 
 
 def get_typo_sound_wav() -> Optional[Path]:
-    """Optional custom typo_sound.wav next to X-Service.exe."""
-    cand = get_app_dir() / "typo_sound.wav"
-    if cand.is_file():
-        return cand
+    """
+    Returns custom typo_sound.wav / bubble.wav placed next to X-Service.exe if present,
+    otherwise the bundled Typography bubble sound assets/typo_bubble.wav.
+    """
+    app_dir = get_app_dir()
+    for custom_name in ("typo_sound.wav", "bubble.wav"):
+        cand = app_dir / custom_name
+        if cand.is_file():
+            return cand
+    bundled = get_resource_dir() / "assets" / "typo_bubble.wav"
+    if bundled.is_file():
+        return bundled
     return None
 
 
