@@ -2274,8 +2274,8 @@ class CacheDB:
             if fid:
                 rows = conn.execute(
                     """
-                    SELECT file_id, file_name, sheet_name, org, cartridge, number,
-                           work, master, date_str, details_json
+                    SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
+                           org, cartridge, number, work, master, date_str, billed, details_json, pending
                     FROM records
                     WHERE file_id = ?
                     """,
@@ -2284,8 +2284,8 @@ class CacheDB:
             else:
                 rows = conn.execute(
                     """
-                    SELECT file_id, file_name, sheet_name, org, cartridge, number,
-                           work, master, date_str, details_json
+                    SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
+                           org, cartridge, number, work, master, date_str, billed, details_json, pending
                     FROM records
                     """
                 ).fetchall()
@@ -2801,8 +2801,8 @@ class CacheDB:
             if fid:
                 rows = conn.execute(
                     """
-                    SELECT file_id, file_name, sheet_name, client, device, serial,
-                           counter, work, date_str, master, work_time, cost
+                    SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
+                           client, receipt, device, serial, counter, work, date_str, master, work_time, cost, pending
                     FROM printer_records
                     WHERE file_id = ?
                     """,
@@ -2811,8 +2811,8 @@ class CacheDB:
             else:
                 rows = conn.execute(
                     """
-                    SELECT file_id, file_name, sheet_name, client, device, serial,
-                           counter, work, date_str, master, work_time, cost
+                    SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
+                           client, receipt, device, serial, counter, work, date_str, master, work_time, cost, pending
                     FROM printer_records
                     """
                 ).fetchall()

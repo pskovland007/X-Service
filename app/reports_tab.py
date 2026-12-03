@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QMarginsF, QRectF, Qt
+from PySide6.QtCore import QMarginsF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPageLayout, QPainter, QPen, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.cache_db import CacheDB
+from app.client_report import ClientReportWidget
 from app.config import AppConfig
 from app.reports_logic import (
     MONTH_NAMES_RU,
@@ -307,9 +308,12 @@ class _ReportPrintPreviewDialog(QDialog):
 class ReportsTab(QWidget):
     """
     Password-protected Monthly & Yearly Reports tab («Отчёты»):
-    - Section 1: Картриджи (write-offs excluded; 'Новый' quietly counted in 'Заправки')
-    - Section 2: Техника (Printers, MFPs, PCs, projectors — masters, devices, works, timeline)
+    - Section 1: Картриджи
+    - Section 2: Техника
+    - Section 3: По клиенту (monthly/custom statement across Cartridges + Printers + Typography)
     """
+
+    billed_changed = Signal()
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
         super().__init__(parent)
@@ -429,13 +433,23 @@ class ReportsTab(QWidget):
         self.btn_sec_equip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sec_equip.clicked.connect(lambda: self._set_section("printers"))
 
+        self.btn_sec_client = QPushButton("По клиенту")
+        self.btn_sec_client.setCheckable(True)
+        self.btn_sec_client.setProperty("repSeg", True)
+        self.btn_sec_client.setFixedHeight(26)
+        self.btn_sec_client.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sec_client.clicked.connect(lambda: self._set_section("client"))
+
         self.section_group.addButton(self.btn_sec_cart)
         self.section_group.addButton(self.btn_sec_equip)
+        self.section_group.addButton(self.btn_sec_client)
         sf_lay.addWidget(self.btn_sec_cart)
         sf_lay.addWidget(self.btn_sec_equip)
+        sf_lay.addWidget(self.btn_sec_client)
 
         # Period mode pills (Месячный / Годовой)
-        mode_frame = QFrame()
+        self.mode_frame = QFrame()
+        mode_frame = self.mode_frame
         mode_frame.setObjectName("ReportSegFrame")
         mf_lay = QHBoxLayout(mode_frame)
         mf_lay.setContentsMargins(3, 3, 3, 3)
@@ -474,7 +488,8 @@ class ReportsTab(QWidget):
         self.file_combo = UnifiedSelectBox(min_width=126, fixed_width=136, accent_hex="#198744")
         self.file_combo.currentIndexChanged.connect(lambda _: self.recalculate())
 
-        btn_print = QPushButton("Печать / PDF")
+        self.btn_print_rep = QPushButton("Печать / PDF")
+        btn_print = self.btn_print_rep
         btn_print.setFixedHeight(28)
         btn_print.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_print.clicked.connect(self._open_print_preview)
@@ -609,7 +624,14 @@ class ReportsTab(QWidget):
 
         b_lay.addStretch(1)
         scroll.setWidget(body)
-        root.addWidget(scroll, 1)
+
+        self.client_report_widget = ClientReportWidget(self.config, self.cache_db, parent=self)
+        self.client_report_widget.billed_changed.connect(self.billed_changed.emit)
+
+        self.body_stack = QStackedWidget()
+        self.body_stack.addWidget(scroll)
+        self.body_stack.addWidget(self.client_report_widget)
+        root.addWidget(self.body_stack, 1)
         return page
 
     @staticmethod
@@ -752,12 +774,24 @@ class ReportsTab(QWidget):
             self.refresh_controls_and_recalculate()
 
     def _set_section(self, section: str) -> None:
-        sec = "printers" if section == "printers" else "cartridges"
+        if section in ("printers", "client"):
+            sec = section
+        else:
+            sec = "cartridges"
         if sec == self._section:
             return
         self._section = sec
-        self.file_combo.setVisible(self._section == "cartridges")
+        self._sync_toolbar_visibility()
         self.refresh_controls_and_recalculate()
+
+    def _sync_toolbar_visibility(self) -> None:
+        is_client = self._section == "client"
+        self.mode_frame.setVisible(not is_client)
+        self.month_combo.setVisible((not is_client) and self._mode == "month")
+        self.year_combo.setVisible(not is_client)
+        self.file_combo.setVisible(self._section == "cartridges")
+        self.btn_print_rep.setVisible(not is_client)
+        self.body_stack.setCurrentIndex(1 if is_client else 0)
 
     def _set_mode(self, mode: str) -> None:
         self._mode = "year" if mode == "year" else "month"
@@ -766,7 +800,11 @@ class ReportsTab(QWidget):
         self.recalculate()
 
     def refresh_controls_and_recalculate(self) -> None:
-        self.file_combo.setVisible(self._section == "cartridges")
+        self._sync_toolbar_visibility()
+        if self._section == "client":
+            self.client_report_widget.refresh_clients()
+            self.client_report_widget.recalculate()
+            return
 
         if self._section == "printers":
             all_recs = self.cache_db.get_printer_records_for_reports()

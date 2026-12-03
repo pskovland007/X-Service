@@ -1115,6 +1115,7 @@ class MainWindow(QMainWindow):
         self.price_tab.price_changed.connect(self._on_price_changed)
 
         self.reports_tab = ReportsTab(self.config, self.cache_db)
+        self.reports_tab.billed_changed.connect(self._on_reports_billed_changed)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
@@ -3169,6 +3170,13 @@ class MainWindow(QMainWindow):
             return
         dlg = PrintPreviewDialog(rows, price_items=self.cache_db.get_price_items(), parent=self)
         dlg.exec()
+
+    def _on_reports_billed_changed(self) -> None:
+        for tab in self.employee_tabs.values():
+            tab.reload_table(scroll_to_bottom=False)
+        self._dirty_tabs.add("search_cartridges")
+        self._update_status_indicators()
+        self._start_sync(only_flush_queue=True, silent=True)
 
     def _on_price_changed(self) -> None:
         main_tbl = self.config.get_main_table()
