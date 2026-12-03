@@ -9,8 +9,8 @@ from html import escape
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -19,8 +19,10 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -29,21 +31,17 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QHeaderView,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from app.avatars import render_avatar_pixmap
 from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
-from app.lan_chat import DEFAULT_CHAT_PORT, IMAGE_EXTS
 from app.paths import get_typo_order_dir
 from app.typo_data import (
     TYPO_CATEGORIES,
     TYPO_DEADLINE_PRESETS,
-    TYPO_STATUSES,
     TYPO_STATUS_LABELS,
     TYPO_STATUS_STYLE,
     calc_order_total,
@@ -56,18 +54,25 @@ from app.typo_data import (
     parse_json_list,
     sanitize_typo_filename,
 )
-from app.widgets import FL_DISPLAY, LiveSearchBox, UnifiedSelectBox
+from app.widgets import FL_DISPLAY, FlowLayout, LiveSearchBox
 
-DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".cdr", ".ai", ".psd", ".tif", ".tiff"}
-
-
-def _file_emoji(filename: str) -> str:
-    ext = Path(filename or "").suffix.lower()
-    if ext in IMAGE_EXTS:
-        return "🖼"
-    if ext in DOC_EXTS:
-        return "📄"
-    return "📎"
+_PRIMARY_BTN_QSS = (
+    "QPushButton { background-color: #198744; border: 1px solid #145A32; border-radius: 6px; "
+    "color: #FFFFFF; font-weight: 700; padding: 0px 14px; }"
+    "QPushButton:hover { background-color: #145A32; }"
+    "QPushButton:pressed { background-color: #0E4325; }"
+    "QPushButton:disabled { background-color: #A9DFBF; border-color: #82E0AA; color: #FFFFFF; }"
+)
+_BLUE_BTN_QSS = (
+    "QPushButton { background-color: #EBF5FB; border: 1px solid #85C1E9; border-radius: 6px; "
+    "color: #1B4F72; font-weight: 600; padding: 0px 12px; }"
+    "QPushButton:hover { background-color: #D6EAF8; }"
+)
+_SECONDARY_BTN_QSS = (
+    "QPushButton { background-color: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; "
+    "color: #2C3E50; font-weight: 600; padding: 0px 10px; }"
+    "QPushButton:hover { background-color: #F2F7F4; border-color: #95B8A2; }"
+)
 
 
 def _open_local_path(path_str: str) -> None:
@@ -100,7 +105,6 @@ def _resolve_order_folder(order: Optional[Dict[str, Any]], fallback_uid: str = "
     if isinstance(order, dict) and order:
         ouid = str(order.get("order_uid") or fallback_uid or "order")
         onum = int(order.get("order_num") or 0)
-        # If order already has an existing local file on disk (e.g. legacy order), keep using its folder
         for f in parse_json_list(order.get("files_json")):
             lp = str(f.get("local_path") or "").strip()
             if lp and Path(lp).is_file():
@@ -145,7 +149,6 @@ def _relocate_draft_files_to_final_dir(
     files: List[Dict[str, Any]],
     final_dir: Path,
 ) -> List[Dict[str, Any]]:
-    """Moves files attached during New Order drafting from _черновик_* into YYYY-MM-DD/№N — Клиент."""
     final_dir.mkdir(parents=True, exist_ok=True)
     dirs_to_cleanup: Set[Path] = set()
     updated: List[Dict[str, Any]] = []
@@ -230,7 +233,7 @@ class _TypoServiceEditDialog(QDialog):
         b_cancel.setFixedHeight(28)
         b_cancel.clicked.connect(self.reject)
         b_ok = QPushButton("Сохранить")
-        b_ok.setObjectName("PrimaryBtn")
+        b_ok.setStyleSheet(_PRIMARY_BTN_QSS)
         b_ok.setFixedHeight(28)
         b_ok.clicked.connect(self._validate)
         btns.addWidget(b_cancel)
@@ -280,7 +283,7 @@ class TypoServiceCatalogDialog(QDialog):
         self.search_edit.textChanged.connect(self._reload)
 
         btn_add = QPushButton("+ Добавить услугу")
-        btn_add.setObjectName("PrimaryBtn")
+        btn_add.setStyleSheet(_PRIMARY_BTN_QSS)
         btn_add.setFixedHeight(28)
         btn_add.clicked.connect(self._add_service)
 
@@ -291,7 +294,7 @@ class TypoServiceCatalogDialog(QDialog):
         btn_del = QPushButton("Удалить")
         btn_del.setFixedHeight(28)
         btn_del.setStyleSheet(
-            "QPushButton { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; }"
+            "QPushButton { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; border-radius: 5px; padding: 0px 10px; }"
             "QPushButton:hover { background: #FADBD8; }"
         )
         btn_del.clicked.connect(self._delete_selected)
@@ -472,7 +475,7 @@ class TypoServicePickerDialog(QDialog):
         b_cancel.setFixedHeight(28)
         b_cancel.clicked.connect(self.reject)
         b_add = QPushButton("Добавить выбранные")
-        b_add.setObjectName("PrimaryBtn")
+        b_add.setStyleSheet(_PRIMARY_BTN_QSS)
         b_add.setFixedHeight(28)
         b_add.clicked.connect(self._accept_selected)
         bot.addWidget(b_cancel)
@@ -530,7 +533,7 @@ class TypoServicePickerDialog(QDialog):
 
 
 class _DropFilesFrame(QFrame):
-    """Drag-and-drop frame for attaching customer files from flash drive / email / folder."""
+    """Drag-and-drop frame for attaching customer files from flash drive / folder."""
 
     files_dropped = Signal(list)
 
@@ -577,11 +580,7 @@ class _TypoCustomDeadlineDialog(QDialog):
             pb = QPushButton(preset)
             pb.setFixedHeight(26)
             pb.setCursor(Qt.CursorShape.PointingHandCursor)
-            pb.setStyleSheet(
-                "QPushButton { background: #EBF5FB; color: #1B4F72; border: 1px solid #AED6F1; "
-                "border-radius: 8px; padding: 0px 8px; font-size: 8.4pt; font-weight: 600; }"
-                "QPushButton:hover { background: #D6EAF8; }"
-            )
+            pb.setStyleSheet(_BLUE_BTN_QSS)
             pb.clicked.connect(lambda _=False, p=preset: self.time_edit.setText(p))
             presets_row.addWidget(pb)
         root.addLayout(presets_row)
@@ -598,7 +597,7 @@ class _TypoCustomDeadlineDialog(QDialog):
         b_cancel.setFixedHeight(28)
         b_cancel.clicked.connect(self.reject)
         b_ok = QPushButton("Сохранить время")
-        b_ok.setObjectName("PrimaryBtn")
+        b_ok.setStyleSheet(_PRIMARY_BTN_QSS)
         b_ok.setFixedHeight(28)
         b_ok.clicked.connect(self._validate)
         btns.addWidget(b_cancel)
@@ -618,8 +617,104 @@ class _TypoCustomDeadlineDialog(QDialog):
         return self.time_edit.text().strip()
 
 
+class _TypoFileChip(QFrame):
+    """
+    Compact 1-click file chip:
+    - Green tint if file is already on this PC (1 click opens immediately)
+    - Blue tint if file is on colleague's PC (1 click downloads over LAN & opens)
+    - Small 'x' button to remove, right-click for Open / Folder / Remove
+    """
+
+    open_requested = Signal()
+    reveal_requested = Signal()
+    remove_requested = Signal()
+
+    def __init__(
+        self,
+        filename: str,
+        size_bytes: int,
+        meta_badge: str,
+        has_local: bool,
+        is_downloading: bool,
+        owner_name: str = "",
+        peer_online: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("TypoFileChip")
+        self.setFixedHeight(32)
+        self._has_local = has_local
+
+        if is_downloading:
+            bg, bd, fg = "#FEF5E7", "#F5B041", "#9A5B06"
+            action_tag = "Скачивание..."
+            tip = "Файл скачивается с компьютера коллеги по локальной сети..."
+        elif has_local:
+            bg, bd, fg = "#EAFAF1", "#82E0AA", "#145A32"
+            action_tag = "↗"
+            tip = "Нажмите, чтобы открыть файл (ПКМ — показать в папке)"
+        else:
+            bg, bd, fg = "#EBF5FB", "#85C1E9", "#1B4F72"
+            action_tag = "⬇ Открыть" if peer_online else f"⬇ У {owner_name or 'коллеги'}"
+            tip = "Нажмите, чтобы скачать с компьютера коллеги и сразу открыть"
+
+        self.setStyleSheet(
+            f"QFrame#TypoFileChip {{ background-color: {bg}; border: 1px solid {bd}; border-radius: 7px; }}"
+            f"QFrame#TypoFileChip:hover {{ border: 1.5px solid {fg}; }}"
+        )
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 2, 4, 2)
+        lay.setSpacing(4)
+
+        short_nm = filename if len(filename) <= 30 else (filename[:20] + "..." + filename[-7:])
+        meta_part = f" • {meta_badge}" if meta_badge else ""
+        sz_part = f" ({format_file_size(size_bytes)}{meta_part})" if size_bytes > 0 else (f" ({meta_badge})" if meta_badge else "")
+
+        btn_main = QPushButton(f"{short_nm}{sz_part}  {action_tag}")
+        btn_main.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_main.setToolTip(tip)
+        btn_main.setEnabled(not is_downloading)
+        btn_main.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {fg}; "
+            f"font-size: 8.8pt; font-weight: 700; padding: 0px 4px; text-align: left; }}"
+        )
+        btn_main.clicked.connect(self.open_requested.emit)
+        lay.addWidget(btn_main)
+
+        btn_rm = QToolButton()
+        btn_rm.setText("×")
+        btn_rm.setFixedSize(20, 20)
+        btn_rm.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_rm.setToolTip("Убрать файл из заказа")
+        btn_rm.setStyleSheet(
+            "QToolButton { background: transparent; color: #7F8C8D; border: none; font-size: 11pt; font-weight: 700; }"
+            "QToolButton:hover { color: #C0392B; }"
+        )
+        btn_rm.clicked.connect(self.remove_requested.emit)
+        lay.addWidget(btn_rm)
+
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_menu)
+
+    def _show_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+        a_open = QAction("Открыть файл", menu)
+        a_open.triggered.connect(self.open_requested.emit)
+        menu.addAction(a_open)
+        if self._has_local:
+            a_dir = QAction("Показать в папке", menu)
+            a_dir.triggered.connect(self.reveal_requested.emit)
+            menu.addAction(a_dir)
+        menu.addSeparator()
+        a_del = QAction("Убрать из заказа", menu)
+        a_del.triggered.connect(self.remove_requested.emit)
+        menu.addAction(a_del)
+        menu.exec(self.mapToGlobal(pos))
+
+
 class _TypoOrderCard(QFrame):
-    """Compact clickable card in the left Typography orders queue with clean rounded border."""
+    """Compact clickable card in the left Typography orders queue (Win7 & Win11 safe symbols)."""
 
     clicked = Signal(str)
 
@@ -635,50 +730,25 @@ class _TypoOrderCard(QFrame):
         items = parse_json_list(order.get("items_json"))
         files = parse_json_list(order.get("files_json"))
         total = calc_order_total(items)
-        done_cnt = sum(1 for it in items if it.get("done"))
 
         self.setObjectName("TypoOrderCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         if selected:
             self.setStyleSheet(
-                """
-                QFrame#TypoOrderCard {
-                    background-color: #E6F7EC;
-                    border: 1.5px solid #198744;
-                    border-radius: 8px;
-                }
-                """
+                "QFrame#TypoOrderCard { background-color: #E6F7EC; border: 1.5px solid #198744; border-radius: 8px; }"
             )
             accent_color = "#E74C3C" if unconfirmed else "#145A32"
         elif unconfirmed:
             self.setStyleSheet(
-                """
-                QFrame#TypoOrderCard {
-                    background-color: #FFF8EB;
-                    border: 1.5px solid #E67E22;
-                    border-radius: 8px;
-                }
-                QFrame#TypoOrderCard:hover {
-                    background-color: #FEF0D5;
-                    border-color: #D35400;
-                }
-                """
+                "QFrame#TypoOrderCard { background-color: #FFF8EB; border: 1.5px solid #E67E22; border-radius: 8px; }"
+                "QFrame#TypoOrderCard:hover { background-color: #FEF0D5; border-color: #D35400; }"
             )
             accent_color = "#E74C3C"
         else:
             self.setStyleSheet(
-                """
-                QFrame#TypoOrderCard {
-                    background-color: #FFFFFF;
-                    border: 1px solid #D5E2DA;
-                    border-radius: 8px;
-                }
-                QFrame#TypoOrderCard:hover {
-                    background-color: #F4FBF6;
-                    border-color: #A9DFBF;
-                }
-                """
+                "QFrame#TypoOrderCard { background-color: #FFFFFF; border: 1px solid #D5E2DA; border-radius: 8px; }"
+                "QFrame#TypoOrderCard:hover { background-color: #F4FBF6; border-color: #A9DFBF; }"
             )
             accent_color = st_cfg["dot"]
 
@@ -693,82 +763,72 @@ class _TypoOrderCard(QFrame):
 
         lay = QVBoxLayout()
         lay.setContentsMargins(0, 1, 0, 1)
-        lay.setSpacing(4)
+        lay.setSpacing(3)
 
-        # Row 1: № + Client + Urgent + Status badge
         r1 = QHBoxLayout()
         r1.setContentsMargins(0, 0, 0, 0)
-        r1.setSpacing(6)
+        r1.setSpacing(5)
 
         num = int(order.get("order_num") or 0)
         client = str(order.get("client") or "Без клиента")
         if is_individual_client(client):
             client = FL_DISPLAY
-        urgent_part = ' <span style="color:#D35400;">🔥</span>' if order.get("urgent") else ""
-        title_lbl = QLabel(f"<b>№{num}</b> {escape(client)}{urgent_part}")
+        urg_part = ' <span style="color:#C0392B;font-weight:800;">[!]</span>' if order.get("urgent") else ""
+        title_lbl = QLabel(f"<b>№{num}</b> {escape(client)}{urg_part}")
         title_lbl.setTextFormat(Qt.TextFormat.RichText)
-        title_lbl.setStyleSheet("font-size: 9.8pt; color: #1C2833; background: transparent; border: none;")
+        title_lbl.setStyleSheet("font-size: 9.6pt; color: #1C2833; background: transparent; border: none;")
         r1.addWidget(title_lbl, 1)
 
         if unconfirmed:
-            ub = QLabel("! Подтвердить")
+            ub = QLabel("! Новый")
             ub.setStyleSheet(
                 "QLabel { background: #FDEDEC; color: #C0392B; border: 1px solid #E74C3C; "
                 "border-radius: 8px; padding: 1px 6px; font-size: 7.8pt; font-weight: 800; }"
             )
             r1.addWidget(ub)
-        elif any_pending:
-            wb = QLabel("⏳ Ждёт срока")
-            wb.setStyleSheet(
-                "QLabel { background: #FEF5E7; color: #B9770E; border: 1px solid #F5B041; "
-                "border-radius: 8px; padding: 1px 6px; font-size: 7.8pt; font-weight: 700; }"
+        else:
+            badge_txt = "Ждёт срока" if (any_pending and st != "done") else st_lbl
+            badge = QLabel(badge_txt)
+            badge.setStyleSheet(
+                f"QLabel {{ background: {st_cfg['bg']}; color: {st_cfg['text']}; "
+                f"border: 1px solid {st_cfg['border']}; border-radius: 8px; "
+                f"padding: 1px 7px; font-size: 7.9pt; font-weight: 700; }}"
             )
-            r1.addWidget(wb)
-
-        badge = QLabel(st_lbl)
-        badge.setStyleSheet(
-            f"QLabel {{ background: {st_cfg['bg']}; color: {st_cfg['text']}; "
-            f"border: 1px solid {st_cfg['border']}; border-radius: 8px; "
-            f"padding: 1px 7px; font-size: 8pt; font-weight: 700; }}"
-        )
-        r1.addWidget(badge)
+            r1.addWidget(badge)
         lay.addLayout(r1)
 
-        # Row 2: Works summary
-        summary = format_order_works_summary(items, max_items=2)
-        sum_lbl = QLabel(summary)
+        sum_lbl = QLabel(format_order_works_summary(items, max_items=2))
         sum_lbl.setWordWrap(True)
-        sum_lbl.setStyleSheet("font-size: 8.6pt; color: #4D5656; background: transparent; border: none;")
+        sum_lbl.setStyleSheet("font-size: 8.5pt; color: #4D5656; background: transparent; border: none;")
         lay.addWidget(sum_lbl)
 
-        # Row 3: Clear readable metadata + Total + Time
         r3 = QHBoxLayout()
         r3.setContentsMargins(0, 1, 0, 0)
-        r3.setSpacing(8)
+        r3.setSpacing(6)
 
         meta_parts = []
         dl_agreed = str(order.get("deadline_agreed") or "").strip()
         dl_req = str(order.get("deadline_requested") or "").strip()
         if dl_agreed:
-            meta_parts.append(f"<b>🕒 {escape(dl_agreed)}</b>")
+            meta_parts.append(f"<b>{escape(dl_agreed)}</b>")
         elif dl_req:
-            meta_parts.append(f"🕒 {escape(dl_req)}")
+            meta_parts.append(escape(dl_req))
         if files:
             fcnt = len(files)
             f_word = "файл" if fcnt == 1 else ("файла" if 2 <= fcnt <= 4 else "файлов")
             meta_parts.append(f"{fcnt} {f_word}")
-        if items and st != "done":
-            meta_parts.append(f"вып. {done_cnt}/{len(items)}")
         if total > 0:
             meta_parts.append(f"<b>{format_rub(total)}</b>")
         meta_lbl = QLabel("  •  ".join(meta_parts) if meta_parts else "—")
         meta_lbl.setTextFormat(Qt.TextFormat.RichText)
-        meta_lbl.setStyleSheet("font-size: 8.4pt; color: #566573; background: transparent; border: none;")
+        meta_lbl.setStyleSheet(
+            f"font-size: 8.3pt; color: {'#B9770E' if unconfirmed else '#145A32'}; background: transparent; border: none;"
+        )
 
         created_at = str(order.get("created_at") or "")
         short_time = created_at[-5:] if len(created_at) >= 5 else created_at
         tm_lbl = QLabel(short_time)
-        tm_lbl.setStyleSheet("font-size: 8.2pt; color: #7F8C8D; background: transparent; border: none;")
+        tm_lbl.setStyleSheet("font-size: 8pt; color: #7F8C8D; background: transparent; border: none;")
 
         r3.addWidget(meta_lbl, 1)
         r3.addWidget(tm_lbl)
@@ -784,15 +844,15 @@ class _TypoOrderCard(QFrame):
 
 class TypographyTab(QWidget):
     """
-    Variant 1 Split-Screen Typography Module («Типография»):
-    - Left pane: Queue of orders with search and 3-status filter (Новый / В работе / Готов)
-    - Right pane: Order details (LAN P2P files + interactive work checklist + status) OR Quick New/Edit Order form
-    - Variant B file transfer: files live locally on the receptionist's PC and pull directly over LAN TCP
+    Variant 1 Minimal Split-Screen Typography Module («Типография»):
+    - Left pane: Clean queue (Активные / Готовы / Все)
+    - Right pane: Streamlined Order Detail (1 main action button, 1-click file chips, deadline confirm)
+      OR Fast New/Edit Order form with 1-click popular service pills.
     """
 
-    orders_changed = Signal(dict)        # broadcasts updated/created/deleted order over LAN & triggers cloud sync
-    services_changed = Signal()          # queues cloud sync of Типография_Услуги
-    download_file_requested = Signal(str, str, str, str)  # order_uid, file_uid, file_name, owner_uid
+    orders_changed = Signal(dict)
+    services_changed = Signal()
+    download_file_requested = Signal(str, str, str, str)
     status_message = Signal(str)
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
@@ -800,9 +860,9 @@ class TypographyTab(QWidget):
         self.config = config
         self.cache_db = cache_db
 
-        self._status_filter: str = "all"
+        self._status_filter: str = "active"
         self._selected_order_uid: str = ""
-        self._editing_order_uid: str = ""  # empty = creating new order
+        self._editing_order_uid: str = ""
         self._draft_order_uid: str = ""
         self._draft_files: List[Dict[str, Any]] = []
         self._form_service_rows: List[Dict[str, Any]] = []
@@ -847,18 +907,18 @@ class TypographyTab(QWidget):
         left_card.setObjectName("TypoLeftCard")
         l_lay = QVBoxLayout(left_card)
         l_lay.setContentsMargins(10, 10, 10, 10)
-        l_lay.setSpacing(8)
+        l_lay.setSpacing(7)
 
-        # Top buttons row
         top_btns = QHBoxLayout()
         top_btns.setSpacing(6)
         self.btn_new_order = QPushButton("+ Новый заказ")
-        self.btn_new_order.setObjectName("PrimaryBtn")
+        self.btn_new_order.setStyleSheet(_PRIMARY_BTN_QSS)
         self.btn_new_order.setFixedHeight(30)
         self.btn_new_order.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_new_order.clicked.connect(self._start_new_order)
 
-        self.btn_catalog = QPushButton("Услуги ⚙")
+        self.btn_catalog = QPushButton("Услуги")
+        self.btn_catalog.setStyleSheet(_SECONDARY_BTN_QSS)
         self.btn_catalog.setFixedHeight(30)
         self.btn_catalog.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_catalog.setToolTip("Открыть и редактировать справочник услуг типографии")
@@ -868,21 +928,19 @@ class TypographyTab(QWidget):
         top_btns.addWidget(self.btn_catalog)
         l_lay.addLayout(top_btns)
 
-        # Search bar
         self.search_edit = QLineEdit()
         self.search_edit.setFixedHeight(28)
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setPlaceholderText("Поиск: клиент, №, файл, услуга...")
+        self.search_edit.setPlaceholderText("Поиск: клиент, №, файл...")
         self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
         l_lay.addWidget(self.search_edit)
 
-        # Status filter pills (3 statuses ONLY + All)
         flt_row = QHBoxLayout()
         flt_row.setSpacing(4)
         self.flt_group = QButtonGroup(self)
         self.flt_group.setExclusive(True)
         self._flt_btns: Dict[str, QPushButton] = {}
-        for code, lbl in [("all", "Все"), ("new", "Новые"), ("in_progress", "В работе"), ("done", "Готовы")]:
+        for code, lbl in [("active", "Активные"), ("done", "Готовы"), ("all", "Все")]:
             b = QPushButton(lbl)
             b.setCheckable(True)
             b.setProperty("typoFilter", True)
@@ -892,16 +950,15 @@ class TypographyTab(QWidget):
             self.flt_group.addButton(b)
             self._flt_btns[code] = b
             flt_row.addWidget(b)
-        self._flt_btns["all"].setChecked(True)
+        self._flt_btns["active"].setChecked(True)
         l_lay.addLayout(flt_row)
 
-        # Scrollable queue list
         self.queue_scroll = QScrollArea()
         self.queue_scroll.setObjectName("TypoQueueScroll")
         self.queue_scroll.setWidgetResizable(True)
         self.queue_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.queue_body = QWidget()
-        self.queue_body.setStyleSheet("background: transparent;")
+        self.queue_body.setObjectName("TypoQueueBody")
         self.queue_lay = QVBoxLayout(self.queue_body)
         self.queue_lay.setContentsMargins(0, 2, 2, 4)
         self.queue_lay.setSpacing(6)
@@ -909,7 +966,7 @@ class TypographyTab(QWidget):
         self.queue_scroll.setWidget(self.queue_body)
         l_lay.addWidget(self.queue_scroll, 1)
 
-        # ==================== RIGHT PANE: DETAIL CARD / NEW ORDER FORM ====================
+        # ==================== RIGHT PANE: DETAIL CARD / QUICK FORM ====================
         right_card = QFrame()
         right_card.setObjectName("TypoRightCard")
         r_lay = QVBoxLayout(right_card)
@@ -926,20 +983,21 @@ class TypographyTab(QWidget):
         self.splitter.addWidget(right_card)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([340, 820])
+        self.splitter.setSizes([335, 845])
         root.addWidget(self.splitter, 1)
 
     def _build_empty_page(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("TypoEmptyBody")
         lay = QVBoxLayout(page)
         lay.addStretch(1)
-        lbl = QLabel("<b>Очередь типографии</b><br><br>Выберите заказ в списке слева или создайте новый заказ.")
+        lbl = QLabel("<b>Очередь типографии</b><br><br>Выберите заказ слева или создайте новый заказ.")
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl.setStyleSheet("color: #566573; font-size: 10.5pt; background: transparent;")
         btn = QPushButton("+ Создать новый заказ")
-        btn.setObjectName("PrimaryBtn")
+        btn.setStyleSheet(_PRIMARY_BTN_QSS)
         btn.setFixedHeight(32)
-        btn.setFixedWidth(200)
+        btn.setFixedWidth(210)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(self._start_new_order)
         lay.addWidget(lbl)
@@ -952,87 +1010,51 @@ class TypographyTab(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: #FFFFFF; border-radius: 10px; }")
+        scroll.setObjectName("TypoDetailScroll")
 
         body = QWidget()
-        body.setStyleSheet("background: #FFFFFF;")
+        body.setObjectName("TypoDetailBody")
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(12)
 
-        # Header row: ЗАКАЗ №... | Urgent | Status selector | Quick button | Edit | Delete
+        # ---- Single Clean Header Row (Заказ №N + СРОЧНО + Клиент/Принял + ⋯ menu) ----
         hdr = QHBoxLayout()
-        hdr.setSpacing(8)
-        self.det_title_lbl = QLabel("ЗАКАЗ №1")
-        self.det_title_lbl.setStyleSheet("font-size: 14pt; font-weight: 800; color: #145A32; background: transparent;")
+        hdr.setSpacing(10)
+        self.det_title_lbl = QLabel("Заказ №1")
+        self.det_title_lbl.setStyleSheet("font-size: 14.5pt; font-weight: 800; color: #145A32; background: transparent;")
 
-        self.det_urgent_lbl = QLabel("🔥 СРОЧНО")
+        self.det_urgent_lbl = QLabel("СРОЧНО")
         self.det_urgent_lbl.setStyleSheet(
             "QLabel { background: #FDEDEC; color: #C0392B; border: 1px solid #F5B7B1; "
-            "border-radius: 8px; padding: 2px 8px; font-size: 8.5pt; font-weight: 700; }"
+            "border-radius: 8px; padding: 2px 8px; font-size: 8.2pt; font-weight: 800; }"
         )
         self.det_urgent_lbl.setVisible(False)
 
-        self.det_status_box = UnifiedSelectBox(min_width=118, fixed_width=126, accent_hex="#198744")
-        for code, lbl in TYPO_STATUSES:
-            self.det_status_box.addItem(lbl, code)
-        self.det_status_box.currentIndexChanged.connect(self._on_detail_status_combo_changed)
+        self.det_meta_lbl = QLabel("")
+        self.det_meta_lbl.setWordWrap(True)
+        self.det_meta_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.det_meta_lbl.setStyleSheet("font-size: 9.4pt; color: #4D5656; background: transparent;")
 
-        self.det_quick_status_btn = QPushButton("✓ Готово")
-        self.det_quick_status_btn.setObjectName("PrimaryBtn")
-        self.det_quick_status_btn.setFixedHeight(28)
-        self.det_quick_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.det_quick_status_btn.clicked.connect(self._on_quick_status_clicked)
-
-        self.det_edit_btn = QPushButton("Изменить")
-        self.det_edit_btn.setFixedHeight(28)
-        self.det_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.det_edit_btn.clicked.connect(self._edit_current_order)
-
-        self.det_del_btn = QPushButton("Удалить")
-        self.det_del_btn.setFixedHeight(28)
-        self.det_del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.det_del_btn.setStyleSheet(
-            "QPushButton { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; border-radius: 5px; padding: 0px 10px; }"
-            "QPushButton:hover { background: #FADBD8; }"
+        self.det_more_btn = QToolButton()
+        self.det_more_btn.setText("⋯")
+        self.det_more_btn.setFixedSize(30, 28)
+        self.det_more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.det_more_btn.setToolTip("Дополнительно: изменить, папка, история, удалить")
+        self.det_more_btn.setStyleSheet(
+            "QToolButton { background: #F4F7F5; color: #2C3E50; border: 1px solid #C8D6CE; "
+            "border-radius: 6px; font-size: 13pt; font-weight: 700; }"
+            "QToolButton:hover { background: #E6F0EA; }"
         )
-        self.det_del_btn.clicked.connect(self._delete_current_order)
+        self.det_more_btn.clicked.connect(self._show_detail_more_menu)
 
         hdr.addWidget(self.det_title_lbl)
         hdr.addWidget(self.det_urgent_lbl)
-        hdr.addStretch(1)
-        hdr.addWidget(self.det_status_box)
-        hdr.addWidget(self.det_quick_status_btn)
-        hdr.addWidget(self.det_edit_btn)
-        hdr.addWidget(self.det_del_btn)
+        hdr.addWidget(self.det_meta_lbl, 1)
+        hdr.addWidget(self.det_more_btn)
         lay.addLayout(hdr)
 
-        # Client & Creator info strip
-        info_bar = QFrame()
-        info_bar.setObjectName("TypoInfoStrip")
-        info_bar.setStyleSheet(
-            "QFrame#TypoInfoStrip { background: #F5FAF7; border: 1px solid #D1E7D8; border-radius: 8px; }"
-        )
-        ib_lay = QHBoxLayout(info_bar)
-        ib_lay.setContentsMargins(12, 8, 12, 8)
-        ib_lay.setSpacing(10)
-
-        self.det_client_lbl = QLabel("")
-        self.det_client_lbl.setWordWrap(True)
-        self.det_client_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.det_client_lbl.setStyleSheet("font-size: 9.8pt; color: #1C2833; background: transparent;")
-
-        self.det_creator_av = QLabel()
-        self.det_creator_av.setFixedSize(26, 26)
-        self.det_creator_lbl = QLabel("")
-        self.det_creator_lbl.setStyleSheet("font-size: 8.8pt; color: #566573; background: transparent;")
-
-        ib_lay.addWidget(self.det_client_lbl, 1)
-        ib_lay.addWidget(self.det_creator_av)
-        ib_lay.addWidget(self.det_creator_lbl)
-        lay.addWidget(info_bar)
-
-        # ---- Deadline Confirmation Card (Accept requested time OR Set custom time) ----
+        # ---- Deadline Confirmation Strip (Actionable when pending, compact 1-line once confirmed) ----
         self.det_deadline_frame = QFrame()
         self.det_deadline_frame.setObjectName("TypoDeadlineCard")
         dl_lay = QHBoxLayout(self.det_deadline_frame)
@@ -1044,20 +1066,16 @@ class TypographyTab(QWidget):
         self.det_deadline_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.det_deadline_lbl.setStyleSheet("font-size: 9.4pt; background: transparent; border: none;")
 
-        self.btn_dl_accept = QPushButton("✓ Согласиться со сроком")
-        self.btn_dl_accept.setObjectName("PrimaryBtn")
+        self.btn_dl_accept = QPushButton("✓ Принять срок")
+        self.btn_dl_accept.setStyleSheet(_PRIMARY_BTN_QSS)
         self.btn_dl_accept.setFixedHeight(28)
         self.btn_dl_accept.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_dl_accept.clicked.connect(self._accept_order_deadline)
 
-        self.btn_dl_custom = QPushButton("✎ Задать своё время")
+        self.btn_dl_custom = QPushButton("Указать своё время")
+        self.btn_dl_custom.setStyleSheet(_BLUE_BTN_QSS)
         self.btn_dl_custom.setFixedHeight(28)
         self.btn_dl_custom.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_dl_custom.setStyleSheet(
-            "QPushButton { background: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; "
-            "border-radius: 5px; padding: 0px 10px; font-weight: 600; }"
-            "QPushButton:hover { background: #D6EAF8; }"
-        )
         self.btn_dl_custom.clicked.connect(self._set_custom_order_deadline)
 
         dl_lay.addWidget(self.det_deadline_lbl, 1)
@@ -1066,106 +1084,116 @@ class TypographyTab(QWidget):
         self.det_deadline_frame.setVisible(False)
         lay.addWidget(self.det_deadline_frame)
 
-        # ---- Files Card (Drag & Drop enabled!) ----
+        # ---- Files Strip (Drag & Drop + 1-click clickable file chips) ----
         self.det_files_card = _DropFilesFrame()
-        self.det_files_card.setObjectName("TypoSubCard")
+        self.det_files_card.setObjectName("TypoFilesStrip")
         self.det_files_card.files_dropped.connect(self._attach_files_to_current_order)
         fc_lay = QVBoxLayout(self.det_files_card)
-        fc_lay.setContentsMargins(12, 10, 12, 10)
-        fc_lay.setSpacing(7)
+        fc_lay.setContentsMargins(0, 2, 0, 2)
+        fc_lay.setSpacing(6)
 
         f_hdr = QHBoxLayout()
-        self.det_files_title = QLabel("<b>ФАЙЛЫ</b>")
-        self.det_files_title.setStyleSheet("font-size: 9.2pt; color: #145A32; background: transparent;")
-        self.btn_det_add_files = QPushButton("+ Добавить файлы")
-        self.btn_det_add_files.setFixedHeight(26)
+        f_hdr.setSpacing(6)
+        self.det_files_title = QLabel("<b>ФАЙЛЫ</b> <span style='color:#7F8C8D;font-weight:400;'>(1 клик = открыть)</span>")
+        self.det_files_title.setTextFormat(Qt.TextFormat.RichText)
+        self.det_files_title.setStyleSheet("font-size: 8.8pt; color: #566573; background: transparent;")
+
+        self.btn_det_download_all = QPushButton("⬇ Скачать все")
+        self.btn_det_download_all.setStyleSheet(_BLUE_BTN_QSS)
+        self.btn_det_download_all.setFixedHeight(25)
+        self.btn_det_download_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_det_download_all.clicked.connect(self._download_all_missing_files)
+
+        self.btn_det_add_files = QPushButton("+ Файл")
+        self.btn_det_add_files.setStyleSheet(_SECONDARY_BTN_QSS)
+        self.btn_det_add_files.setFixedHeight(25)
         self.btn_det_add_files.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_det_add_files.clicked.connect(self._pick_files_for_current_order)
 
-        self.btn_det_download_all = QPushButton("⬇ Скачать все")
-        self.btn_det_download_all.setFixedHeight(26)
-        self.btn_det_download_all.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_det_download_all.setStyleSheet(
-            "QPushButton { background: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; border-radius: 5px; padding: 0px 10px; font-weight: 600; }"
-            "QPushButton:hover { background: #D6EAF8; }"
-        )
-        self.btn_det_download_all.clicked.connect(self._download_all_missing_files)
-
         self.btn_det_open_folder = QPushButton("Папка")
-        self.btn_det_open_folder.setFixedHeight(26)
+        self.btn_det_open_folder.setStyleSheet(_SECONDARY_BTN_QSS)
+        self.btn_det_open_folder.setFixedHeight(25)
         self.btn_det_open_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_det_open_folder.clicked.connect(self._open_current_order_folder)
 
         f_hdr.addWidget(self.det_files_title)
         f_hdr.addStretch(1)
         f_hdr.addWidget(self.btn_det_download_all)
-        f_hdr.addWidget(self.btn_det_open_folder)
         f_hdr.addWidget(self.btn_det_add_files)
+        f_hdr.addWidget(self.btn_det_open_folder)
         fc_lay.addLayout(f_hdr)
 
-        self.det_files_list_lay = QVBoxLayout()
-        self.det_files_list_lay.setContentsMargins(0, 0, 0, 0)
-        self.det_files_list_lay.setSpacing(5)
-        fc_lay.addLayout(self.det_files_list_lay)
+        self.det_files_host = QWidget()
+        self.det_files_host.setObjectName("TypoFilesFlowHost")
+        self.det_files_flow = FlowLayout(self.det_files_host, margin=0, h_spacing=6, v_spacing=6)
+        fc_lay.addWidget(self.det_files_host)
         lay.addWidget(self.det_files_card)
 
-        # ---- Works Checklist Card ----
-        works_card = QFrame()
-        works_card.setObjectName("TypoSubCard")
-        wc_lay = QVBoxLayout(works_card)
-        wc_lay.setContentsMargins(12, 10, 12, 10)
-        wc_lay.setSpacing(7)
-
+        # ---- Works Checklist (flat clean rows, no heavy nested cards) ----
         w_hdr = QHBoxLayout()
-        self.det_works_title = QLabel("<b>СОСТАВ РАБОТ (чек-лист)</b>")
-        self.det_works_title.setStyleSheet("font-size: 9.2pt; color: #145A32; background: transparent;")
+        w_hdr.setSpacing(8)
+        self.det_works_title = QLabel("<b>РАБОТЫ</b>")
+        self.det_works_title.setStyleSheet("font-size: 8.8pt; color: #566573; background: transparent;")
         self.det_works_progress = QLabel("")
-        self.det_works_progress.setStyleSheet("font-size: 8.6pt; color: #566573; font-weight: 600; background: transparent;")
+        self.det_works_progress.setStyleSheet("font-size: 8.5pt; color: #7F8C8D; background: transparent;")
 
-        btn_add_work = QPushButton("+ Добавить работу")
-        btn_add_work.setFixedHeight(26)
+        btn_add_work = QPushButton("+ Работа")
+        btn_add_work.setStyleSheet(
+            "QPushButton { background: #F4FBF6; color: #145A32; border: 1px solid #82E0AA; "
+            "border-radius: 6px; padding: 0px 10px; font-weight: 600; }"
+            "QPushButton:hover { background: #E6F7EC; }"
+        )
+        btn_add_work.setFixedHeight(25)
         btn_add_work.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_add_work.clicked.connect(self._add_work_to_current_order)
 
         w_hdr.addWidget(self.det_works_title)
-        w_hdr.addSpacing(8)
         w_hdr.addWidget(self.det_works_progress)
         w_hdr.addStretch(1)
         w_hdr.addWidget(btn_add_work)
-        wc_lay.addLayout(w_hdr)
+        lay.addLayout(w_hdr)
 
         self.det_works_list_lay = QVBoxLayout()
         self.det_works_list_lay.setContentsMargins(0, 0, 0, 0)
         self.det_works_list_lay.setSpacing(5)
-        wc_lay.addLayout(self.det_works_list_lay)
-        lay.addWidget(works_card)
+        lay.addLayout(self.det_works_list_lay)
 
-        # ---- Comment Box ----
+        # ---- Comment Box (only visible when non-empty) ----
         self.det_comment_frame = QFrame()
         self.det_comment_frame.setStyleSheet(
-            "QFrame { background: #FEF5E7; border: 1px solid #F5B041; border-radius: 7px; }"
+            "QFrame { background: #FEF9E7; border: 1px solid #F5B041; border-radius: 7px; }"
         )
         cm_lay = QHBoxLayout(self.det_comment_frame)
-        cm_lay.setContentsMargins(10, 8, 10, 8)
+        cm_lay.setContentsMargins(10, 7, 10, 7)
         self.det_comment_lbl = QLabel("")
         self.det_comment_lbl.setWordWrap(True)
         self.det_comment_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.det_comment_lbl.setStyleSheet("color: #7E3507; font-size: 9.4pt; background: transparent; border: none;")
+        self.det_comment_lbl.setStyleSheet("color: #7E3507; font-size: 9.2pt; background: transparent; border: none;")
         cm_lay.addWidget(self.det_comment_lbl)
         self.det_comment_frame.setVisible(False)
         lay.addWidget(self.det_comment_frame)
 
-        # ---- Footer: Total + History ----
+        # ---- Single Bottom Action Bar (Total + ONE main action button) ----
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("QFrame { color: #E5ECE8; background: #E5ECE8; max-height: 1px; border: none; }")
+        lay.addWidget(sep)
+
         foot = QHBoxLayout()
-        self.det_history_lbl = QLabel("")
-        self.det_history_lbl.setWordWrap(True)
-        self.det_history_lbl.setStyleSheet("font-size: 8.4pt; color: #7F8C8D; background: transparent;")
-
+        foot.setSpacing(10)
         self.det_total_lbl = QLabel("Итого: 0 ₽")
-        self.det_total_lbl.setStyleSheet("font-size: 12pt; font-weight: 800; color: #145A32; background: transparent;")
+        self.det_total_lbl.setStyleSheet("font-size: 13pt; font-weight: 800; color: #145A32; background: transparent;")
 
-        foot.addWidget(self.det_history_lbl, 1)
-        foot.addWidget(self.det_total_lbl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.det_primary_action_btn = QPushButton("✓ Заказ готов")
+        self.det_primary_action_btn.setStyleSheet(_PRIMARY_BTN_QSS)
+        self.det_primary_action_btn.setFixedHeight(34)
+        self.det_primary_action_btn.setMinimumWidth(175)
+        self.det_primary_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.det_primary_action_btn.clicked.connect(self._on_primary_action_clicked)
+
+        foot.addWidget(self.det_total_lbl)
+        foot.addStretch(1)
+        foot.addWidget(self.det_primary_action_btn)
         lay.addLayout(foot)
 
         lay.addStretch(1)
@@ -1176,33 +1204,33 @@ class TypographyTab(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: #FFFFFF; border-radius: 10px; }")
+        scroll.setObjectName("TypoFormScroll")
 
         body = QWidget()
-        body.setStyleSheet("background: #FFFFFF;")
+        body.setObjectName("TypoFormBody")
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(10)
 
-        self.form_title_lbl = QLabel("Новый заказ типографии")
-        self.form_title_lbl.setStyleSheet("font-size: 13pt; font-weight: 800; color: #145A32; background: transparent;")
+        self.form_title_lbl = QLabel("Новый заказ")
+        self.form_title_lbl.setStyleSheet("font-size: 13.5pt; font-weight: 800; color: #145A32; background: transparent;")
         lay.addWidget(self.form_title_lbl)
 
-        # Client + Phone + Urgent
+        # Row 1: Client + Phone + Urgent
         c_row = QHBoxLayout()
         c_row.setSpacing(8)
         self.form_client_box = LiveSearchBox(
-            placeholder="Клиент (организация или Физ. лицо)...",
+            placeholder="Клиент (фирма или Физ. лицо)...",
             pinned_items=[FL_DISPLAY],
             select_all_on_focus=True,
             open_on_empty_click=True,
         )
         self.form_phone_edit = QLineEdit()
         self.form_phone_edit.setFixedHeight(28)
-        self.form_phone_edit.setFixedWidth(165)
+        self.form_phone_edit.setFixedWidth(155)
         self.form_phone_edit.setPlaceholderText("Телефон (необяз.)")
 
-        self.form_urgent_chk = QCheckBox("🔥 Срочно")
+        self.form_urgent_chk = QCheckBox("Срочно")
         self.form_urgent_chk.setStyleSheet("font-weight: 700; color: #C0392B;")
 
         c_row.addWidget(QLabel("<b>Клиент:</b>"))
@@ -1211,13 +1239,13 @@ class TypographyTab(QWidget):
         c_row.addWidget(self.form_urgent_chk)
         lay.addLayout(c_row)
 
-        # Deadline requested row + quick preset chips
+        # Row 2: Deadline + quick chips
         dl_row = QHBoxLayout()
-        dl_row.setSpacing(6)
+        dl_row.setSpacing(5)
         self.form_deadline_edit = QLineEdit()
         self.form_deadline_edit.setFixedHeight(28)
-        self.form_deadline_edit.setPlaceholderText("Когда нужно готово? (напр.: Сегодня к 17:00, завтра утром...)")
-        dl_row.addWidget(QLabel("<b>Срок готовности:</b>"))
+        self.form_deadline_edit.setPlaceholderText("Срок (напр.: Сегодня к 17:00)...")
+        dl_row.addWidget(QLabel("<b>Срок:</b>"))
         dl_row.addWidget(self.form_deadline_edit, 1)
         for preset in TYPO_DEADLINE_PRESETS:
             pb = QPushButton(preset)
@@ -1232,98 +1260,96 @@ class TypographyTab(QWidget):
             dl_row.addWidget(pb)
         lay.addLayout(dl_row)
 
-        # Files Drag & Drop Zone
+        # Row 3: Compact Drag & Drop Files Zone
         self.form_drop_zone = _DropFilesFrame()
         self.form_drop_zone.setObjectName("TypoDropZone")
         self.form_drop_zone.setStyleSheet(
-            """
-            QFrame#TypoDropZone {
-                background: #F6FBF8;
-                border: 1.5px dashed #82C99B;
-                border-radius: 9px;
-            }
-            """
+            "QFrame#TypoDropZone { background: #F6FBF8; border: 1.5px dashed #82C99B; border-radius: 8px; }"
         )
         self.form_drop_zone.files_dropped.connect(self._add_draft_files)
         dz_lay = QVBoxLayout(self.form_drop_zone)
-        dz_lay.setContentsMargins(12, 10, 12, 10)
+        dz_lay.setContentsMargins(10, 8, 10, 8)
         dz_lay.setSpacing(6)
 
         dz_top = QHBoxLayout()
-        dz_hint = QLabel("<b>Файлы клиента:</b> перетащите с флешки / из папки сюда или нажмите «Выбрать файлы»")
-        dz_hint.setWordWrap(True)
+        dz_hint = QLabel("<b>Файлы:</b> перетащите сюда с флешки / папки или выберите")
         dz_hint.setStyleSheet("color: #2C3E50; font-size: 9pt; background: transparent;")
-        btn_pick_f = QPushButton("📎 Выбрать файлы...")
-        btn_pick_f.setFixedHeight(28)
+        btn_pick_f = QPushButton("+ Выбрать файлы...")
+        btn_pick_f.setStyleSheet(_SECONDARY_BTN_QSS)
+        btn_pick_f.setFixedHeight(26)
         btn_pick_f.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_pick_f.clicked.connect(self._pick_draft_files)
         dz_top.addWidget(dz_hint, 1)
         dz_top.addWidget(btn_pick_f)
         dz_lay.addLayout(dz_top)
 
-        self.form_files_lay = QVBoxLayout()
-        self.form_files_lay.setContentsMargins(0, 0, 0, 0)
-        self.form_files_lay.setSpacing(4)
-        dz_lay.addLayout(self.form_files_lay)
+        self.form_files_host = QWidget()
+        self.form_files_host.setObjectName("TypoDraftFilesHost")
+        self.form_files_flow = FlowLayout(self.form_files_host, margin=0, h_spacing=6, v_spacing=5)
+        dz_lay.addWidget(self.form_files_host)
         lay.addWidget(self.form_drop_zone)
 
-        # Works Builder Card
-        works_box = QFrame()
-        works_box.setObjectName("TypoSubCard")
-        wb_lay = QVBoxLayout(works_box)
-        wb_lay.setContentsMargins(12, 10, 12, 10)
-        wb_lay.setSpacing(7)
-
-        wb_top = QHBoxLayout()
-        wb_top.addWidget(QLabel("<b>Состав работ:</b>"))
-        wb_top.addStretch(1)
-        btn_pick_svc = QPushButton("+ Выбрать из справочника")
-        btn_pick_svc.setFixedHeight(27)
-        btn_pick_svc.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Row 4: Quick 1-click Popular Services Pills + Works List
+        quick_hdr = QHBoxLayout()
+        quick_hdr.setSpacing(6)
+        quick_hdr.addWidget(QLabel("<b>Услуги (1 клик — добавить):</b>"))
+        quick_hdr.addStretch(1)
+        btn_pick_svc = QPushButton("+ Весь справочник")
         btn_pick_svc.setStyleSheet(
-            "QPushButton { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; border-radius: 5px; padding: 0px 10px; font-weight: 600; }"
+            "QPushButton { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; "
+            "border-radius: 6px; padding: 0px 10px; font-weight: 600; }"
             "QPushButton:hover { background: #D4EFDF; }"
         )
+        btn_pick_svc.setFixedHeight(26)
+        btn_pick_svc.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_pick_svc.clicked.connect(self._pick_services_for_form)
 
-        btn_custom_svc = QPushButton("+ Своя работа")
-        btn_custom_svc.setFixedHeight(27)
+        btn_custom_svc = QPushButton("+ Своя")
+        btn_custom_svc.setStyleSheet(_SECONDARY_BTN_QSS)
+        btn_custom_svc.setFixedHeight(26)
         btn_custom_svc.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_custom_svc.clicked.connect(lambda: self._append_form_service_row({"name": "", "qty": 1, "unit": "шт", "price": 0, "done": False}))
+        btn_custom_svc.clicked.connect(
+            lambda: self._append_form_service_row({"name": "", "qty": 1, "unit": "шт", "price": 0, "done": False})
+        )
+        quick_hdr.addWidget(btn_pick_svc)
+        quick_hdr.addWidget(btn_custom_svc)
+        lay.addLayout(quick_hdr)
 
-        wb_top.addWidget(btn_pick_svc)
-        wb_top.addWidget(btn_custom_svc)
-        wb_lay.addLayout(wb_top)
+        self.quick_svcs_host = QWidget()
+        self.quick_svcs_host.setObjectName("TypoQuickSvcsHost")
+        self.quick_svcs_flow = FlowLayout(self.quick_svcs_host, margin=0, h_spacing=6, v_spacing=5)
+        lay.addWidget(self.quick_svcs_host)
 
         self.form_works_lay = QVBoxLayout()
         self.form_works_lay.setContentsMargins(0, 0, 0, 0)
         self.form_works_lay.setSpacing(5)
-        wb_lay.addLayout(self.form_works_lay)
-        lay.addWidget(works_box)
+        lay.addLayout(self.form_works_lay)
 
-        # Comment
+        # Row 5: Comment
         cm_row = QHBoxLayout()
         cm_row.addWidget(QLabel("<b>Комментарий:</b>"))
         self.form_comment_edit = QLineEdit()
         self.form_comment_edit.setFixedHeight(28)
-        self.form_comment_edit.setPlaceholderText("Пожелания клиента: бумага, без полей, обрезать край, позвонить по готовности...")
+        self.form_comment_edit.setPlaceholderText("Бумага, без полей, обрезать край, позвонить по готовности...")
         cm_row.addWidget(self.form_comment_edit, 1)
         lay.addLayout(cm_row)
 
-        # Bottom Save / Cancel bar
+        # Row 6: Total + Cancel + Primary Save (ALWAYS vivid green on Win7 & Win11!)
         bot = QHBoxLayout()
+        bot.setSpacing(8)
         self.form_total_lbl = QLabel("Итого: 0 ₽")
-        self.form_total_lbl.setStyleSheet("font-size: 11.5pt; font-weight: 800; color: #145A32; background: transparent;")
+        self.form_total_lbl.setStyleSheet("font-size: 12pt; font-weight: 800; color: #145A32; background: transparent;")
 
         btn_cancel = QPushButton("Отмена")
-        btn_cancel.setFixedHeight(30)
+        btn_cancel.setStyleSheet(_SECONDARY_BTN_QSS)
+        btn_cancel.setFixedHeight(32)
         btn_cancel.setMinimumWidth(90)
         btn_cancel.clicked.connect(self._cancel_form)
 
         self.btn_form_save = QPushButton("+ Добавить в очередь")
-        self.btn_form_save.setObjectName("PrimaryBtn")
-        self.btn_form_save.setFixedHeight(30)
-        self.btn_form_save.setMinimumWidth(165)
+        self.btn_form_save.setStyleSheet(_PRIMARY_BTN_QSS)
+        self.btn_form_save.setFixedHeight(32)
+        self.btn_form_save.setMinimumWidth(180)
         self.btn_form_save.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_form_save.clicked.connect(self._save_form_order)
 
@@ -1348,12 +1374,16 @@ class TypographyTab(QWidget):
                 border: 1px solid #C8D8CE;
                 border-radius: 10px;
             }
-            QFrame#TypoSubCard {
-                background-color: #FAFDFB;
-                border: 1px solid #D5E2DA;
-                border-radius: 9px;
+            QScrollArea#TypoQueueScroll, QWidget#TypoQueueBody {
+                background-color: transparent;
             }
-            QScrollArea#TypoQueueScroll {
+            QScrollArea#TypoDetailScroll, QWidget#TypoDetailBody,
+            QScrollArea#TypoFormScroll, QWidget#TypoFormBody,
+            QWidget#TypoEmptyBody {
+                background-color: #FFFFFF;
+                border-radius: 10px;
+            }
+            QWidget#TypoFilesFlowHost, QWidget#TypoDraftFilesHost, QWidget#TypoQuickSvcsHost {
                 background-color: transparent;
             }
             QPushButton[typoFilter="true"] {
@@ -1373,22 +1403,18 @@ class TypographyTab(QWidget):
                 border-color: #198744;
                 color: #FFFFFF;
             }
-            QPushButton#PrimaryBtn {
-                background-color: #198744;
-                border: 1px solid #145A32;
-                border-radius: 6px;
-                color: #FFFFFF;
-                font-weight: 700;
-                padding: 0px 14px;
-            }
-            QPushButton#PrimaryBtn:hover {
-                background-color: #145A32;
-            }
-            QPushButton#PrimaryBtn:pressed {
-                background-color: #0E4325;
-            }
             """
         )
+
+    @staticmethod
+    def _clear_layout_widgets(layout) -> None:
+        while layout.count():
+            it = layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
     # ==================== REFRESH & QUEUE ====================
     def refresh_all(self) -> None:
@@ -1401,11 +1427,15 @@ class TypographyTab(QWidget):
                 if o and not o.get("deleted"):
                     self._render_order_detail(self._selected_order_uid)
                     return
-            # Auto-select first visible order if any
-            orders = self.cache_db.get_typo_orders(
-                status="" if self._status_filter == "all" else self._status_filter,
-                query=self.search_edit.text().strip(),
-            )
+            orders = self._query_filtered_orders()
+            if not orders and self._status_filter == "active":
+                # If no active orders exist, fall back gently to showing the latest order if any
+                all_orders = self.cache_db.get_typo_orders(status="", query=self.search_edit.text().strip())
+                if all_orders:
+                    self._status_filter = "all"
+                    self._flt_btns["all"].setChecked(True)
+                    self._rebuild_queue()
+                    orders = all_orders
             if orders:
                 self._selected_order_uid = str(orders[0]["order_uid"])
                 self._rebuild_queue()
@@ -1414,13 +1444,20 @@ class TypographyTab(QWidget):
                 self._selected_order_uid = ""
                 self.right_stack.setCurrentIndex(0)
 
+    def _query_filtered_orders(self) -> List[Dict[str, Any]]:
+        st = "" if self._status_filter == "all" else self._status_filter
+        return self.cache_db.get_typo_orders(
+            status=st,
+            query=self.search_edit.text().strip(),
+        )
+
     def _update_filter_counts(self) -> None:
         counts = self.cache_db.get_typo_status_counts()
+        active_cnt = int(counts.get("new", 0)) + int(counts.get("in_progress", 0))
         labels = [
-            ("all", "Все", counts["all"]),
-            ("new", "Новые", counts["new"]),
-            ("in_progress", "В работе", counts["in_progress"]),
-            ("done", "Готовы", counts["done"]),
+            ("active", "Активные", active_cnt),
+            ("done", "Готовы", int(counts.get("done", 0))),
+            ("all", "Все", int(counts.get("all", 0))),
         ]
         for code, lbl, cnt in labels:
             btn = self._flt_btns.get(code)
@@ -1434,23 +1471,25 @@ class TypographyTab(QWidget):
     def _rebuild_queue(self) -> None:
         while self.queue_lay.count() > 1:
             it = self.queue_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
-        orders = self.cache_db.get_typo_orders(
-            status="" if self._status_filter == "all" else self._status_filter,
-            query=self.search_edit.text().strip(),
-        )
+        orders = self._query_filtered_orders()
         if not orders:
-            empty = QLabel("Заказов в этом списке пока нет")
+            empty_txt = "Активных заказов нет" if self._status_filter == "active" else "Заказов пока нет"
+            empty = QLabel(empty_txt)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet("color: #7F8C8D; padding: 28px 8px; font-size: 9pt; background: transparent;")
             self.queue_lay.insertWidget(0, empty)
             return
 
+        my_uid = str(self.config.get_user_id() or "")
         for idx, o in enumerate(orders):
             uid = str(o.get("order_uid") or "")
-            card = _TypoOrderCard(o, selected=(uid == self._selected_order_uid), my_uid=str(self.config.get_user_id() or ""))
+            card = _TypoOrderCard(o, selected=(uid == self._selected_order_uid), my_uid=my_uid)
             card.clicked.connect(self._select_order)
             self.queue_lay.insertWidget(idx, card)
 
@@ -1459,7 +1498,7 @@ class TypographyTab(QWidget):
         self._rebuild_queue()
         self._render_order_detail(order_uid)
 
-    # ==================== ORDER DETAIL VIEW ====================
+    # ==================== ORDER DETAIL VIEW (VARIANT 1) ====================
     def _render_order_detail(self, order_uid: str) -> None:
         order = self.cache_db.get_typo_order(order_uid)
         if not order or order.get("deleted"):
@@ -1470,243 +1509,132 @@ class TypographyTab(QWidget):
         num = int(order.get("order_num") or 0)
         st = normalize_typo_status(order.get("status"))
 
-        self.det_title_lbl.setText(f"ЗАКАЗ №{num}")
+        self.det_title_lbl.setText(f"Заказ №{num}")
         self.det_urgent_lbl.setVisible(bool(order.get("urgent")))
-
-        self.det_status_box.blockSignals(True)
-        idx_s = self.det_status_box.findData(st)
-        self.det_status_box.setCurrentIndex(idx_s if idx_s >= 0 else 0)
-        self.det_status_box.blockSignals(False)
-
-        if st == "new":
-            self.det_quick_status_btn.setText("▶ Взять в работу")
-            self.det_quick_status_btn.setStyleSheet(
-                "QPushButton { background: #2E86C1; color: #FFFFFF; border: 1px solid #1B4F72; border-radius: 5px; padding: 0px 12px; font-weight: 700; }"
-                "QPushButton:hover { background: #2471A3; }"
-            )
-        elif st == "in_progress":
-            self.det_quick_status_btn.setText("✓ Готово")
-            self.det_quick_status_btn.setStyleSheet("")
-        else:
-            self.det_quick_status_btn.setText("↺ Вернуть в работу")
-            self.det_quick_status_btn.setStyleSheet(
-                "QPushButton { background: #F4F6F7; color: #2C3E50; border: 1px solid #BDC3C7; border-radius: 5px; padding: 0px 10px; font-weight: 600; }"
-                "QPushButton:hover { background: #EAEDED; }"
-            )
 
         client = str(order.get("client") or "—")
         if is_individual_client(client):
             client = FL_DISPLAY
         phone = str(order.get("phone") or "").strip()
-        phone_part = f"  •  тел. <b>{escape(phone)}</b>" if phone else ""
-        self.det_client_lbl.setText(f"Клиент: <b>{escape(client)}</b>{phone_part}")
-
         c_name = str(order.get("created_by_name") or "Сотрудник")
-        c_av = str(order.get("created_by_avatar") or "cap_master")
         c_at = str(order.get("created_at") or "")
-        self.det_creator_av.setPixmap(render_avatar_pixmap(c_av, size=24))
-        self.det_creator_lbl.setText(f"Принял: {c_name} ({c_at})")
+        short_at = c_at[-5:] if len(c_at) >= 5 else c_at
 
-        # Deadline confirmation banner
+        meta_bits = [f"<b>{escape(client)}</b>"]
+        if phone:
+            meta_bits.append(f"тел. {escape(phone)}")
+        meta_bits.append(f"Принял: {escape(c_name)} ({escape(short_at)})")
+        self.det_meta_lbl.setText("  •  ".join(meta_bits))
+
+        # Deadline banner
         dl_st = str(order.get("deadline_status") or "").strip().lower()
         dl_req = str(order.get("deadline_requested") or "").strip()
         dl_agr = str(order.get("deadline_agreed") or "").strip()
         dl_by = str(order.get("deadline_by") or "").strip()
 
         if dl_st == "pending" and st != "done":
-            req_show = escape(dl_req) if dl_req else "не указан (как готово)"
+            req_show = escape(dl_req) if dl_req else "как готово"
             self.det_deadline_frame.setStyleSheet(
                 "QFrame#TypoDeadlineCard { background: #FFF5E6; border: 1.5px solid #E67E22; border-radius: 8px; }"
             )
             self.det_deadline_lbl.setText(
-                f"<b style='color:#C0392B;'>⏳ Требуется подтверждение срока!</b>  "
-                f"Запрошено: <b>{req_show}</b>"
+                f"<b style='color:#C0392B;'>Подтвердите срок:</b> <b>{req_show}</b>"
             )
+            btn_acc_lbl = f"✓ Принять ({dl_req})" if (dl_req and len(dl_req) <= 18) else "✓ Принять срок"
+            self.btn_dl_accept.setText(btn_acc_lbl)
             self.btn_dl_accept.setVisible(True)
-            self.btn_dl_custom.setText("✎ Задать своё время")
+            self.btn_dl_custom.setText("Указать своё время")
             self.btn_dl_custom.setVisible(True)
             self.det_deadline_frame.setVisible(True)
-        elif dl_st == "accepted":
-            by_part = f" <span style='color:#566573;'>(подтвердил: {escape(dl_by)})</span>" if dl_by else ""
-            self.det_deadline_frame.setStyleSheet(
-                "QFrame#TypoDeadlineCard { background: #EAFAF1; border: 1px solid #82E0AA; border-radius: 8px; }"
-            )
-            self.det_deadline_lbl.setText(
-                f"<b style='color:#145A32;'>✓ Срок согласован:</b> <b>{escape(dl_agr or dl_req or 'Согласовано')}</b>{by_part}"
-            )
+        elif dl_st in ("accepted", "custom"):
+            by_part = f" ({escape(dl_by)})" if dl_by else ""
+            if dl_st == "accepted":
+                self.det_deadline_frame.setStyleSheet(
+                    "QFrame#TypoDeadlineCard { background: #EAFAF1; border: 1px solid #A9DFBF; border-radius: 7px; }"
+                )
+                self.det_deadline_lbl.setText(
+                    f"<b style='color:#145A32;'>✓ Срок согласован:</b> <b>{escape(dl_agr or dl_req or 'Согласовано')}</b>"
+                    f"<span style='color:#566573;'>{by_part}</span>"
+                )
+            else:
+                self.det_deadline_frame.setStyleSheet(
+                    "QFrame#TypoDeadlineCard { background: #EBF5FB; border: 1px solid #AED6F1; border-radius: 7px; }"
+                )
+                self.det_deadline_lbl.setText(
+                    f"<b style='color:#1B4F72;'>Время готовности:</b> <b>{escape(dl_agr)}</b>"
+                    f"<span style='color:#566573;'>{by_part}</span>"
+                )
             self.btn_dl_accept.setVisible(False)
-            self.btn_dl_custom.setText("Изменить время")
-            self.btn_dl_custom.setVisible(st != "done")
-            self.det_deadline_frame.setVisible(True)
-        elif dl_st == "custom":
-            by_part = f" <span style='color:#566573;'>(указал: {escape(dl_by)})</span>" if dl_by else ""
-            orig_part = f" <span style='color:#7F8C8D;'>[изначально: {escape(dl_req)}]</span>" if dl_req and dl_req != dl_agr else ""
-            self.det_deadline_frame.setStyleSheet(
-                "QFrame#TypoDeadlineCard { background: #EBF5FB; border: 1px solid #85C1E9; border-radius: 8px; }"
-            )
-            self.det_deadline_lbl.setText(
-                f"<b style='color:#1B4F72;'>🕒 Назначено время готовности:</b> <b>{escape(dl_agr)}</b>{by_part}{orig_part}"
-            )
-            self.btn_dl_accept.setVisible(False)
-            self.btn_dl_custom.setText("Изменить время")
+            self.btn_dl_custom.setText("Изменить")
             self.btn_dl_custom.setVisible(st != "done")
             self.det_deadline_frame.setVisible(True)
         elif dl_req:
             self.det_deadline_frame.setStyleSheet(
-                "QFrame#TypoDeadlineCard { background: #F5FAF7; border: 1px solid #D1E7D8; border-radius: 8px; }"
+                "QFrame#TypoDeadlineCard { background: #F5FAF7; border: 1px solid #D1E7D8; border-radius: 7px; }"
             )
-            self.det_deadline_lbl.setText(f"<b>🕒 Срок готовности:</b> {escape(dl_req)}")
+            self.det_deadline_lbl.setText(f"<b>Срок:</b> {escape(dl_req)}")
             self.btn_dl_accept.setVisible(False)
-            self.btn_dl_custom.setText("Изменить время")
+            self.btn_dl_custom.setText("Изменить")
             self.btn_dl_custom.setVisible(st != "done")
             self.det_deadline_frame.setVisible(True)
         else:
             self.det_deadline_frame.setVisible(False)
 
-        # Render files
-        while self.det_files_list_lay.count():
-            it = self.det_files_list_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-
+        # Render clickable file chips
+        self._clear_layout_widgets(self.det_files_flow)
         files = parse_json_list(order.get("files_json"))
-        self.det_files_title.setText(f"<b>ФАЙЛЫ ({len(files)})</b>")
+        self.det_files_title.setText(
+            f"<b>ФАЙЛЫ ({len(files)})</b> <span style='color:#7F8C8D;font-weight:400;'>(1 клик = открыть)</span>"
+            if files
+            else "<b>ФАЙЛЫ</b> <span style='color:#7F8C8D;font-weight:400;'>(перетащите сюда или нажмите «+ Файл»)</span>"
+        )
         missing_remote = 0
+        for f in files:
+            fuid = str(f.get("file_uid") or "")
+            fname = str(f.get("name") or "file")
+            fsize = int(f.get("size") or 0)
+            owner_uid = str(f.get("owner_uid") or "")
+            owner_name = str(f.get("owner_name") or "коллеги")
+            lpath = str(f.get("local_path") or "").strip()
+            has_local = bool(lpath and Path(lpath).is_file())
+            is_dl = (order_uid, fuid) in self._downloading_files
+            mbadge = str(f.get("meta_badge") or "").strip()
+            if not mbadge and has_local:
+                mbadge = str(inspect_typo_file(lpath).get("meta_badge") or "")
+            if not has_local:
+                missing_remote += 1
 
-        if not files:
-            empty_f = QLabel("Файлы не прикреплены — перетащите их прямо сюда или нажмите «+ Добавить файлы»")
-            empty_f.setStyleSheet("color: #7F8C8D; font-size: 8.8pt; padding: 6px 2px; background: transparent;")
-            self.det_files_list_lay.addWidget(empty_f)
-        else:
-            for f in files:
-                fuid = str(f.get("file_uid") or "")
-                fname = str(f.get("name") or "file")
-                fsize = int(f.get("size") or 0)
-                owner_uid = str(f.get("owner_uid") or "")
-                owner_name = str(f.get("owner_name") or "коллеги")
-                lpath = str(f.get("local_path") or "").strip()
-                has_local = bool(lpath and Path(lpath).is_file())
-                is_dl = (order_uid, fuid) in self._downloading_files
-
-                row_f = QFrame()
-                row_f.setStyleSheet(
-                    "QFrame { background: #FFFFFF; border: 1px solid #DCE6DF; border-radius: 6px; }"
+            chip = _TypoFileChip(
+                filename=fname,
+                size_bytes=fsize,
+                meta_badge=mbadge,
+                has_local=has_local,
+                is_downloading=is_dl,
+                owner_name=owner_name,
+                peer_online=(self._peer_online_by_uid(owner_uid) is not None),
+            )
+            if has_local:
+                chip.open_requested.connect(lambda p=lpath: _open_local_path(p))
+                chip.reveal_requested.connect(lambda p=lpath: _reveal_local_path(p))
+            else:
+                chip.open_requested.connect(
+                    lambda ou=order_uid, fu=fuid, fn=fname, ow=owner_uid: self._request_file_download(ou, fu, fn, ow, open_after=True)
                 )
-                rf_lay = QHBoxLayout(row_f)
-                rf_lay.setContentsMargins(9, 6, 9, 6)
-                rf_lay.setSpacing(8)
+            chip.remove_requested.connect(lambda fu=fuid: self._remove_file_from_current_order(fu))
+            self.det_files_flow.addWidget(chip)
 
-                mbadge = str(f.get("meta_badge") or "").strip()
-                if not mbadge and has_local:
-                    mbadge = str(inspect_typo_file(lpath).get("meta_badge") or "")
-                badge_html = ""
-                if mbadge:
-                    b_col = "#B9770E" if mbadge.startswith("?") else "#145A32"
-                    b_bg = "#FEF5E7" if mbadge.startswith("?") else "#E6F7EC"
-                    badge_html = f"  <span style='background:{b_bg};color:{b_col};font-size:8.2pt;font-weight:700;'>&nbsp;{escape(mbadge)}&nbsp;</span>"
-                name_lbl = QLabel(
-                    f"{_file_emoji(fname)} <b>{escape(fname)}</b> "
-                    f"<span style='color:#7F8C8D;font-size:8.4pt;'>({format_file_size(fsize)})</span>{badge_html}"
-                )
-                name_lbl.setTextFormat(Qt.TextFormat.RichText)
-                name_lbl.setStyleSheet("font-size: 9.2pt; color: #1C2833; background: transparent; border: none;")
-                rf_lay.addWidget(name_lbl, 1)
+        self.btn_det_download_all.setVisible(missing_remote > 1)
+        self.det_files_host.setVisible(bool(files))
 
-                if has_local:
-                    st_tag = QLabel("На этом ПК")
-                    st_tag.setStyleSheet(
-                        "QLabel { background: #EAFAF1; color: #145A32; border-radius: 4px; "
-                        "padding: 1px 6px; font-size: 8pt; font-weight: 600; border: none; }"
-                    )
-                    b_open = QPushButton("Открыть")
-                    b_open.setFixedHeight(24)
-                    b_open.setCursor(Qt.CursorShape.PointingHandCursor)
-                    b_open.setStyleSheet(
-                        "QPushButton { background: #198744; color: #FFFFFF; border: none; border-radius: 4px; padding: 0px 10px; font-size: 8.5pt; font-weight: 600; }"
-                        "QPushButton:hover { background: #145A32; }"
-                    )
-                    b_open.clicked.connect(lambda _=False, p=lpath: _open_local_path(p))
-
-                    b_dir = QPushButton("Папка")
-                    b_dir.setFixedHeight(24)
-                    b_dir.setCursor(Qt.CursorShape.PointingHandCursor)
-                    b_dir.clicked.connect(lambda _=False, p=lpath: _reveal_local_path(p))
-
-                    rf_lay.addWidget(st_tag)
-                    rf_lay.addWidget(b_open)
-                    rf_lay.addWidget(b_dir)
-                else:
-                    missing_remote += 1
-                    peer_on = self._peer_online_by_uid(owner_uid) is not None
-                    if is_dl:
-                        st_tag = QLabel("Скачивание...")
-                        st_tag.setStyleSheet(
-                            "QLabel { background: #FEF5E7; color: #B9770E; border-radius: 4px; padding: 1px 6px; font-size: 8pt; font-weight: 600; border: none; }"
-                        )
-                        rf_lay.addWidget(st_tag)
-                    else:
-                        if peer_on:
-                            st_tag = QLabel(f"У {owner_name} (онлайн)")
-                            st_tag.setStyleSheet(
-                                "QLabel { background: #EBF5FB; color: #1B4F72; border-radius: 4px; padding: 1px 6px; font-size: 8pt; font-weight: 600; border: none; }"
-                            )
-                        else:
-                            st_tag = QLabel(f"У {owner_name} (не в сети)")
-                            st_tag.setStyleSheet(
-                                "QLabel { background: #F2F4F4; color: #7F8C8D; border-radius: 4px; padding: 1px 6px; font-size: 8pt; border: none; }"
-                            )
-
-                        b_open_dl = QPushButton("Открыть")
-                        b_open_dl.setFixedHeight(24)
-                        b_open_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-                        b_open_dl.setToolTip("Скачать файл с компьютера коллеги по локальной сети и сразу открыть")
-                        b_open_dl.setStyleSheet(
-                            "QPushButton { background: #198744; color: #FFFFFF; border: none; border-radius: 4px; padding: 0px 10px; font-size: 8.5pt; font-weight: 600; }"
-                            "QPushButton:hover { background: #145A32; }"
-                        )
-                        b_open_dl.clicked.connect(
-                            lambda _=False, ou=order_uid, fu=fuid, fn=fname, ow=owner_uid: self._request_file_download(ou, fu, fn, ow, open_after=True)
-                        )
-
-                        b_dl = QPushButton("Скачать")
-                        b_dl.setFixedHeight(24)
-                        b_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-                        b_dl.clicked.connect(
-                            lambda _=False, ou=order_uid, fu=fuid, fn=fname, ow=owner_uid: self._request_file_download(ou, fu, fn, ow, open_after=False)
-                        )
-                        rf_lay.addWidget(st_tag)
-                        rf_lay.addWidget(b_open_dl)
-                        rf_lay.addWidget(b_dl)
-
-                b_rm = QToolButton()
-                b_rm.setText("×")
-                b_rm.setFixedSize(22, 22)
-                b_rm.setCursor(Qt.CursorShape.PointingHandCursor)
-                b_rm.setToolTip("Убрать файл из заказа")
-                b_rm.setStyleSheet(
-                    "QToolButton { background: transparent; color: #95A5A6; border: none; font-size: 11pt; font-weight: 700; }"
-                    "QToolButton:hover { color: #C0392B; }"
-                )
-                b_rm.clicked.connect(lambda _=False, fu=fuid: self._remove_file_from_current_order(fu))
-                rf_lay.addWidget(b_rm)
-
-                self.det_files_list_lay.addWidget(row_f)
-
-        self.btn_det_download_all.setVisible(missing_remote > 0)
-
-        # Render Works Checklist
-        while self.det_works_list_lay.count():
-            it = self.det_works_list_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-
+        # Render streamlined Works Checklist
+        self._clear_layout_widgets(self.det_works_list_lay)
         items = parse_json_list(order.get("items_json"))
         done_cnt = sum(1 for x in items if x.get("done"))
-        self.det_works_progress.setText(f"Выполнено: {done_cnt} из {len(items)}" if items else "")
+        self.det_works_progress.setText(f"({done_cnt} из {len(items)})" if items else "")
 
         if not items:
-            empty_w = QLabel("Работы не добавлены — нажмите «+ Добавить работу»")
-            empty_w.setStyleSheet("color: #7F8C8D; font-size: 8.8pt; padding: 6px 2px; background: transparent;")
+            empty_w = QLabel("Работы не указаны — нажмите «+ Работа»")
+            empty_w.setStyleSheet("color: #7F8C8D; font-size: 8.8pt; padding: 4px 2px; background: transparent;")
             self.det_works_list_lay.addWidget(empty_w)
         else:
             for idx, it in enumerate(items):
@@ -1719,9 +1647,9 @@ class TypographyTab(QWidget):
 
                 row_w = QFrame()
                 row_w.setStyleSheet(
-                    "QFrame { background: #F2FAF5; border: 1px solid #C5E4D0; border-radius: 6px; }"
+                    "QFrame { background: #F2FAF5; border: 1px solid #C5E4D0; border-radius: 7px; }"
                     if is_done
-                    else "QFrame { background: #FFFFFF; border: 1px solid #DCE6DF; border-radius: 6px; }"
+                    else "QFrame { background: #FFFFFF; border: 1px solid #DCE6DF; border-radius: 7px; }"
                 )
                 rw_lay = QHBoxLayout(row_w)
                 rw_lay.setContentsMargins(10, 6, 8, 6)
@@ -1742,23 +1670,22 @@ class TypographyTab(QWidget):
                 qty_sp.setRange(1, 99999)
                 qty_sp.setValue(max(1, qty))
                 qty_sp.setSuffix(f" {unit}")
-                qty_sp.setFixedHeight(24)
-                qty_sp.setMinimumWidth(86)
-                qty_sp.setToolTip("Изменить фактическое количество страниц / фото (сумма пересчитается автоматически)")
+                qty_sp.setFixedHeight(25)
+                qty_sp.setMinimumWidth(84)
                 qty_sp.editingFinished.connect(lambda i=idx, sp=qty_sp: self._update_work_item_qty(i, sp.value()))
 
                 p_lbl = QLabel(format_rub(sub) if sub > 0 else "—")
                 p_lbl.setMinimumWidth(68)
                 p_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 p_lbl.setStyleSheet(
-                    f"font-size: 9.4pt; font-weight: 700; color: {'#5D7366' if is_done else '#145A32'}; background: transparent; border: none;"
+                    f"font-size: 9.5pt; font-weight: 700; color: {'#5D7366' if is_done else '#145A32'}; background: transparent; border: none;"
                 )
 
                 b_rm_w = QToolButton()
                 b_rm_w.setText("×")
                 b_rm_w.setFixedSize(22, 22)
                 b_rm_w.setCursor(Qt.CursorShape.PointingHandCursor)
-                b_rm_w.setToolTip("Удалить работу из заказа")
+                b_rm_w.setToolTip("Удалить работу")
                 b_rm_w.setStyleSheet(
                     "QToolButton { background: transparent; color: #95A5A6; border: none; font-size: 11pt; font-weight: 700; }"
                     "QToolButton:hover { color: #C0392B; }"
@@ -1780,12 +1707,63 @@ class TypographyTab(QWidget):
 
         self.det_total_lbl.setText(f"Итого: {format_rub(calc_order_total(items))}")
 
-        hist = parse_json_list(order.get("history_json"))
-        if hist:
-            h_parts = [f"{h.get('ts', '')} — {h.get('text', '')} ({h.get('user', '')})" for h in hist[-4:]]
-            self.det_history_lbl.setText("История: " + "  •  ".join(h_parts))
+        # Single main action button at bottom right
+        if st == "done":
+            self.det_primary_action_btn.setText("↺ Вернуть в работу")
+            self.det_primary_action_btn.setStyleSheet(_SECONDARY_BTN_QSS)
+        elif st == "new" and dl_st == "pending":
+            self.det_primary_action_btn.setText("✓ Принять и в работу")
+            self.det_primary_action_btn.setStyleSheet(_PRIMARY_BTN_QSS)
+        elif st == "new":
+            self.det_primary_action_btn.setText("Взять в работу")
+            self.det_primary_action_btn.setStyleSheet(
+                "QPushButton { background-color: #2E86C1; border: 1px solid #1B4F72; border-radius: 6px; "
+                "color: #FFFFFF; font-weight: 700; padding: 0px 14px; }"
+                "QPushButton:hover { background-color: #2471A3; }"
+            )
         else:
-            self.det_history_lbl.setText("")
+            self.det_primary_action_btn.setText("✓ Заказ готов")
+            self.det_primary_action_btn.setStyleSheet(_PRIMARY_BTN_QSS)
+
+    def _show_detail_more_menu(self) -> None:
+        if not self._selected_order_uid:
+            return
+        order = self.cache_db.get_typo_order(self._selected_order_uid)
+        if not order:
+            return
+        menu = QMenu(self)
+        a_edit = QAction("Изменить заказ", menu)
+        a_edit.triggered.connect(self._edit_current_order)
+        menu.addAction(a_edit)
+
+        a_dir = QAction("Открыть папку заказа", menu)
+        a_dir.triggered.connect(self._open_current_order_folder)
+        menu.addAction(a_dir)
+
+        a_hist = QAction("История действий...", menu)
+        a_hist.triggered.connect(self._show_order_history_dialog)
+        menu.addAction(a_hist)
+
+        menu.addSeparator()
+        a_del = QAction("Удалить заказ", menu)
+        a_del.triggered.connect(self._delete_current_order)
+        menu.addAction(a_del)
+
+        pos = self.det_more_btn.mapToGlobal(QPoint(0, self.det_more_btn.height() + 2))
+        menu.exec(pos)
+
+    def _show_order_history_dialog(self) -> None:
+        if not self._selected_order_uid:
+            return
+        order = self.cache_db.get_typo_order(self._selected_order_uid)
+        if not order:
+            return
+        hist = parse_json_list(order.get("history_json"))
+        if not hist:
+            QMessageBox.information(self, "История заказа", "История действий по заказу пока пуста.")
+            return
+        lines = [f"• {h.get('ts', '')} — {h.get('text', '')} ({h.get('user', '')})" for h in hist]
+        QMessageBox.information(self, f"История заказа №{order.get('order_num', '')}", "\n".join(lines))
 
     # ==================== ORDER DETAIL MUTATIONS ====================
     def _commit_order_update(self, order: Dict[str, Any], history_action: str = "") -> None:
@@ -1798,7 +1776,7 @@ class TypographyTab(QWidget):
         if history_action:
             hist = parse_json_list(order.get("history_json"))
             hist.append({"ts": now_str[-5:], "user": prof["user_name"], "text": history_action})
-            order["history_json"] = json.dumps(hist[-15:], ensure_ascii=False)
+            order["history_json"] = json.dumps(hist[-20:], ensure_ascii=False)
 
         saved = self.cache_db.upsert_typo_order(order, from_remote=False)
 
@@ -1814,7 +1792,6 @@ class TypographyTab(QWidget):
             self._selected_order_uid = ""
             self.refresh_all()
 
-        # Prepare clean LAN broadcast payload (without local_path)
         broadcast_order = dict(saved)
         clean_files = []
         for f in parse_json_list(saved.get("files_json")):
@@ -1825,41 +1802,32 @@ class TypographyTab(QWidget):
 
         self.orders_changed.emit({"order": broadcast_order, "action": history_action})
 
-    def _on_detail_status_combo_changed(self, _idx: int) -> None:
-        if not self._selected_order_uid:
-            return
-        new_st = str(self.det_status_box.currentData() or "new")
-        order = self.cache_db.get_typo_order(self._selected_order_uid)
-        if not order or order.get("status") == new_st:
-            return
-        order["status"] = new_st
-        if new_st == "done":
-            its = parse_json_list(order.get("items_json"))
-            for x in its:
-                x["done"] = True
-            order["items_json"] = json.dumps(its, ensure_ascii=False)
-        self._commit_order_update(order, f"Статус «{TYPO_STATUS_LABELS.get(new_st, new_st)}»")
-
-    def _on_quick_status_clicked(self) -> None:
+    def _on_primary_action_clicked(self) -> None:
         if not self._selected_order_uid:
             return
         order = self.cache_db.get_typo_order(self._selected_order_uid)
         if not order:
             return
         cur = normalize_typo_status(order.get("status"))
+        dl_st = str(order.get("deadline_status") or "").strip().lower()
+        if cur == "new" and dl_st == "pending":
+            self._accept_order_deadline()
+            return
         if cur == "new":
-            nxt = "in_progress"
-        elif cur == "in_progress":
-            nxt = "done"
-        else:
-            nxt = "in_progress"
-        order["status"] = nxt
-        if nxt == "done":
+            order["status"] = "in_progress"
+            self._commit_order_update(order, "Взят в работу")
+            return
+        if cur == "in_progress":
+            order["status"] = "done"
             its = parse_json_list(order.get("items_json"))
             for x in its:
                 x["done"] = True
             order["items_json"] = json.dumps(its, ensure_ascii=False)
-        self._commit_order_update(order, f"Статус «{TYPO_STATUS_LABELS.get(nxt, nxt)}»")
+            self._commit_order_update(order, "Заказ готов")
+            return
+        # done -> reopen
+        order["status"] = "in_progress"
+        self._commit_order_update(order, "Возвращён в работу")
 
     def _accept_order_deadline(self) -> None:
         if not self._selected_order_uid:
@@ -1911,9 +1879,18 @@ class TypographyTab(QWidget):
             return
         items[item_idx]["done"] = bool(checked)
         order["items_json"] = json.dumps(items, ensure_ascii=False)
-        # Automatically move 'new' -> 'in_progress' when someone starts checking off works!
         act_txt = f"{'Выполнено' if checked else 'Снято'}: {items[item_idx].get('name', '')}"
-        if checked and order.get("status") == "new":
+        if checked and all(bool(x.get("done")) for x in items):
+            order["status"] = "done"
+            if str(order.get("deadline_status") or "").strip().lower() == "pending":
+                prof = self.config.get_user_profile()
+                order["deadline_status"] = "accepted"
+                order["deadline_agreed"] = str(order.get("deadline_requested") or "Выполнено")
+                order["deadline_by"] = prof["user_name"]
+            act_txt = "Все работы выполнены — Заказ готов"
+        elif checked and order.get("status") == "new":
+            order["status"] = "in_progress"
+        elif (not checked) and order.get("status") == "done":
             order["status"] = "in_progress"
         self._commit_order_update(order, act_txt)
 
@@ -2018,7 +1995,7 @@ class TypographyTab(QWidget):
             order["deleted"] = 1
             self._commit_order_update(order, "Удалил заказ")
 
-    # ==================== VARIANT B: LAN P2P FILE DOWNLOAD ====================
+    # ==================== LAN P2P FILE DOWNLOAD ====================
     def _request_file_download(
         self,
         order_uid: str,
@@ -2086,7 +2063,6 @@ class TypographyTab(QWidget):
             self._render_order_detail(order_uid)
 
     def resolve_local_file_for_peer(self, order_uid: str, file_uid: str) -> Optional[Path]:
-        """Thread-safe resolver called by LanChatService when a colleague pulls a file from our PC."""
         order = self.cache_db.get_typo_order(order_uid)
         if not order:
             return None
@@ -2119,14 +2095,84 @@ class TypographyTab(QWidget):
 
         return saved, action_txt
 
-    # ==================== NEW / EDIT ORDER FORM ====================
+    # ==================== QUICK NEW / EDIT ORDER FORM ====================
+    def _rebuild_quick_service_pills(self) -> None:
+        self._clear_layout_widgets(self.quick_svcs_flow)
+        all_svcs = self.cache_db.get_typo_services()
+        preferred_keywords = [
+            "10×15 глянц",
+            "а4 ч/б (80",
+            "а4 цветная (текст",
+            "а3 ч/б",
+            "ламинирование а4",
+            "сканирование а4",
+            "ксерокопия а4 ч/б",
+        ]
+        chosen: List[Dict[str, Any]] = []
+        used_ids: Set[int] = set()
+        for kw in preferred_keywords:
+            for s in all_svcs:
+                sid = int(s.get("id") or 0)
+                if sid not in used_ids and kw in str(s.get("name") or "").lower():
+                    chosen.append(s)
+                    used_ids.add(sid)
+                    break
+        for s in all_svcs:
+            if len(chosen) >= 7:
+                break
+            sid = int(s.get("id") or 0)
+            if sid not in used_ids:
+                chosen.append(s)
+                used_ids.add(sid)
+
+        for svc in chosen:
+            nm = str(svc.get("name") or "").strip()
+            short_nm = nm.replace("Печать ", "").replace(" (80 г/м²)", "").replace(" (текст / графика)", "")
+            if len(short_nm) > 22:
+                short_nm = short_nm[:20] + "…"
+            pr = int(svc.get("price") or 0)
+            lbl = f"{short_nm} ({pr} ₽)" if pr > 0 else short_nm
+            pb = QPushButton(lbl)
+            pb.setFixedHeight(26)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setToolTip(f"Добавить в заказ: {nm} ({format_rub(pr)}/{svc.get('unit') or 'шт'})")
+            pb.setStyleSheet(
+                "QPushButton { background: #FFFFFF; color: #145A32; border: 1px solid #82E0AA; "
+                "border-radius: 13px; padding: 0px 10px; font-size: 8.4pt; font-weight: 600; }"
+                "QPushButton:hover { background: #E6F7EC; border-color: #198744; }"
+            )
+            pb.clicked.connect(lambda _=False, s=dict(svc): self._quick_add_service(s))
+            self.quick_svcs_flow.addWidget(pb)
+
+    def _quick_add_service(self, svc: Dict[str, Any]) -> None:
+        name = str(svc.get("name") or "").strip()
+        if not name:
+            return
+        # If same service already in form list, simply increment its qty
+        for r in self._form_service_rows:
+            if r["ed_name"].text().strip().lower() == name.lower():
+                r["sp_qty"].setValue(int(r["sp_qty"].value()) + 1)
+                return
+        det_qty = self._detected_total_qty_from_draft_files()
+        self._append_form_service_row(
+            {
+                "item_uid": uuid.uuid4().hex[:10],
+                "name": name,
+                "qty": max(1, det_qty),
+                "unit": str(svc.get("unit") or "шт"),
+                "price": int(svc.get("price") or 0),
+                "done": False,
+            }
+        )
+
     def _start_new_order(self) -> None:
         self._editing_order_uid = ""
         self._draft_order_uid = uuid.uuid4().hex[:14]
         self._draft_files = []
         self._clear_form_service_rows()
+        self._rebuild_quick_service_pills()
 
-        self.form_title_lbl.setText("Новый заказ типографии")
+        self.form_title_lbl.setText("Новый заказ")
         self.btn_form_save.setText("+ Добавить в очередь")
         self.form_client_box.set_items(self.cache_db.get_all_orgs(by_frequency=True), keep_text=False)
         self.form_client_box.setText(FL_DISPLAY)
@@ -2150,6 +2196,7 @@ class TypographyTab(QWidget):
         self._draft_order_uid = self._editing_order_uid
         self._draft_files = parse_json_list(order.get("files_json"))
         self._clear_form_service_rows()
+        self._rebuild_quick_service_pills()
 
         self.form_title_lbl.setText(f"Редактировать заказ №{order.get('order_num', '')}")
         self.btn_form_save.setText("Сохранить изменения")
@@ -2205,42 +2252,28 @@ class TypographyTab(QWidget):
         self._apply_detected_qty_to_form()
 
     def _rebuild_draft_files_ui(self) -> None:
-        while self.form_files_lay.count():
-            it = self.form_files_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-
+        self._clear_layout_widgets(self.form_files_flow)
         if not self._draft_files:
-            lbl = QLabel("Файлы пока не выбраны")
-            lbl.setStyleSheet("color: #7F8C8D; font-size: 8.6pt; background: transparent;")
-            self.form_files_lay.addWidget(lbl)
+            self.form_files_host.setVisible(False)
             return
-
+        self.form_files_host.setVisible(True)
         for idx, f in enumerate(self._draft_files):
-            row = QWidget()
-            row.setStyleSheet("background: #FFFFFF; border: 1px solid #D5E2DA; border-radius: 5px;")
-            rl = QHBoxLayout(row)
-            rl.setContentsMargins(8, 4, 6, 4)
-            rl.setSpacing(6)
             nm = str(f.get("name") or "")
-            sz = format_file_size(int(f.get("size") or 0))
+            sz = int(f.get("size") or 0)
             mbadge = str(f.get("meta_badge") or "").strip()
-            b_html = ""
-            if mbadge:
-                b_col = "#B9770E" if mbadge.startswith("?") else "#145A32"
-                b_bg = "#FEF5E7" if mbadge.startswith("?") else "#E6F7EC"
-                b_html = f"  <span style='background:{b_bg};color:{b_col};font-weight:700;'>&nbsp;{escape(mbadge)}&nbsp;</span>"
-            t = QLabel(f"{_file_emoji(nm)} <b>{escape(nm)}</b> ({sz}){b_html}")
-            t.setTextFormat(Qt.TextFormat.RichText)
-            t.setStyleSheet("font-size: 8.8pt; color: #1C2833; border: none; background: transparent;")
-            b_rm = QToolButton()
-            b_rm.setText("×")
-            b_rm.setFixedSize(20, 20)
-            b_rm.setStyleSheet("QToolButton { border: none; color: #95A5A6; font-weight: 700; } QToolButton:hover { color: #C0392B; }")
-            b_rm.clicked.connect(lambda _=False, i=idx: self._remove_draft_file(i))
-            rl.addWidget(t, 1)
-            rl.addWidget(b_rm)
-            self.form_files_lay.addWidget(row)
+            lpath = str(f.get("local_path") or "").strip()
+            chip = _TypoFileChip(
+                filename=nm,
+                size_bytes=sz,
+                meta_badge=mbadge,
+                has_local=bool(lpath and Path(lpath).is_file()),
+                is_downloading=False,
+            )
+            if lpath and Path(lpath).is_file():
+                chip.open_requested.connect(lambda p=lpath: _open_local_path(p))
+                chip.reveal_requested.connect(lambda p=lpath: _reveal_local_path(p))
+            chip.remove_requested.connect(lambda i=idx: self._remove_draft_file(i))
+            self.form_files_flow.addWidget(chip)
 
     def _remove_draft_file(self, idx: int) -> None:
         if 0 <= idx < len(self._draft_files):
@@ -2249,10 +2282,7 @@ class TypographyTab(QWidget):
 
     def _clear_form_service_rows(self) -> None:
         self._form_service_rows.clear()
-        while self.form_works_lay.count():
-            it = self.form_works_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        self._clear_layout_widgets(self.form_works_lay)
 
     def _update_work_item_qty(self, item_idx: int, new_qty: int) -> None:
         if not self._selected_order_uid:
@@ -2294,7 +2324,7 @@ class TypographyTab(QWidget):
         row_w = QFrame()
         row_w.setStyleSheet("QFrame { background: #FFFFFF; border: 1px solid #DCE6DF; border-radius: 6px; }")
         rl = QHBoxLayout(row_w)
-        rl.setContentsMargins(6, 5, 6, 5)
+        rl.setContentsMargins(6, 4, 6, 4)
         rl.setSpacing(6)
 
         ed_name = QLineEdit(str(item.get("name") or ""))
@@ -2307,7 +2337,7 @@ class TypographyTab(QWidget):
         sp_qty.setFixedSize(72, 26)
 
         ed_unit = QLineEdit(str(item.get("unit") or "шт"))
-        ed_unit.setFixedSize(52, 26)
+        ed_unit.setFixedSize(50, 26)
         ed_unit.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         sp_price = QSpinBox()
@@ -2315,10 +2345,10 @@ class TypographyTab(QWidget):
         sp_price.setSingleStep(5)
         sp_price.setSuffix(" ₽")
         sp_price.setValue(max(0, int(item.get("price") or 0)))
-        sp_price.setFixedSize(94, 26)
+        sp_price.setFixedSize(92, 26)
 
         sub_lbl = QLabel("")
-        sub_lbl.setFixedWidth(74)
+        sub_lbl.setFixedWidth(72)
         sub_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         sub_lbl.setStyleSheet("font-weight: 700; color: #145A32; border: none; background: transparent;")
 
@@ -2359,6 +2389,8 @@ class TypographyTab(QWidget):
         w = row_meta.get("widget")
         if w is not None:
             self.form_works_lay.removeWidget(w)
+            w.hide()
+            w.setParent(None)
             w.deleteLater()
         self._recalc_form_total()
 
@@ -2398,7 +2430,7 @@ class TypographyTab(QWidget):
             QMessageBox.warning(
                 self,
                 "Проверка",
-                "Добавьте хотя бы одну работу из справочника или прикрепите файл клиента.",
+                "Добавьте хотя бы одну услугу или прикрепите файл клиента.",
             )
             return
 
@@ -2457,6 +2489,9 @@ class TypographyTab(QWidget):
                 "deadline_status": "pending",
                 "deadline_by": "",
             }
+            if self._status_filter == "done":
+                self._status_filter = "active"
+                self._flt_btns["active"].setChecked(True)
             self._selected_order_uid = self._draft_order_uid
             self._commit_order_update(order, "Создал заказ")
 
@@ -2468,4 +2503,5 @@ class TypographyTab(QWidget):
             main_tbl = self.config.get_main_table()
             if main_tbl:
                 self.cache_db.replace_pending_typo_services_sync(main_tbl["spreadsheet_id"], main_tbl["name"])
+            self._rebuild_quick_service_pills()
             self.services_changed.emit()

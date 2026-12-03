@@ -2189,7 +2189,9 @@ class CacheDB:
         params: List[Any] = []
         if not include_deleted:
             clauses.append("deleted = 0")
-        if status and status in ("new", "in_progress", "done"):
+        if status == "active":
+            clauses.append("status IN ('new', 'in_progress')")
+        elif status and status in ("new", "in_progress", "done"):
             clauses.append("status = ?")
             params.append(status)
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""

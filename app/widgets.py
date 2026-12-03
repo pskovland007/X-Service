@@ -1020,8 +1020,11 @@ class StarWearSelector(QWidget):
 
         while self._rec_grid.count():
             it = self._rec_grid.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         self._rec_checkboxes.clear()
 
         for idx, pname in enumerate(clean_list):
@@ -1078,6 +1081,8 @@ class StarWearSelector(QWidget):
                 pos.setX(max(avail.left() + 4, avail.right() - popup_w - 4))
             if pos.y() + h_needed > avail.bottom():
                 pos.setY(max(avail.top() + 4, anchor_btn.mapToGlobal(QPoint(0, 0)).y() - h_needed - 4))
+        self._rec_grid.invalidate()
+        self._rec_grid.activate()
         self._popup.setGeometry(pos.x(), pos.y(), popup_w, max(108, h_needed))
         self._popup.show()
         self._popup.raise_()
@@ -1716,8 +1721,11 @@ class RepairPopupButton(QWidget):
         prev = {cb.text().lower() for cb in self._checkboxes if cb.isChecked()} if keep_checked else set()
         while self._grid.count():
             item = self._grid.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         self._checkboxes.clear()
 
         idx = 0
