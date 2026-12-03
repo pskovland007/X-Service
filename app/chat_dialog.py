@@ -182,7 +182,10 @@ class ChatDialog(QDialog):
         self.cache_db = cache_db
         self._is_online: bool = bool(peer.get("online", True))
 
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint)
+        self.setWindowFlags(
+            (self.windowFlags() | Qt.WindowType.Window | Qt.WindowType.WindowMinMaxButtonsHint)
+            & ~Qt.WindowType.WindowContextHelpButtonHint
+        )
         self.setAcceptDrops(True)
         self.resize(470, 560)
         self.setMinimumSize(390, 420)
@@ -579,12 +582,14 @@ class ChatDialog(QDialog):
         p = Path(src_path)
         if not p.exists() or not p.is_file():
             return
-        if p.stat().st_size > 200 * 1024 * 1024:
-            self.show_send_error(f"Файл «{p.name}» больше 200 МБ.")
+        fsize = int(p.stat().st_size)
+        if fsize > 1024 * 1024 * 1024:
+            self.show_send_error(f"Файл «{p.name}» больше 1 ГБ.")
             return
-        # Copy into local chat_files so history link remains valid even if user moves original file
+        # Copy small/medium files (<= 50 MB) into chat_files so history links survive moving originals.
+        # Larger files (> 50 MB, up to 1 GB) stream directly from disk so UI never freezes on HDD!
         dest_dir = get_chat_files_dir()
-        if p.parent.resolve() != dest_dir.resolve():
+        if fsize <= 50 * 1024 * 1024 and p.parent.resolve() != dest_dir.resolve():
             dest = dest_dir / f"{p.stem}_{uuid.uuid4().hex[:5]}{p.suffix}"
             try:
                 shutil.copy2(p, dest)

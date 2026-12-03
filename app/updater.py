@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -12,6 +13,16 @@ from PySide6.QtCore import QThread, Signal
 
 from app.paths import get_app_dir, is_frozen
 from app.version import APP_VERSION, EXE_ASSET_NAME, GITHUB_REPO
+
+try:
+    from app.logger import get_logger
+
+    _LOG = get_logger("updater")
+except Exception:
+    _LOG = None
+
+# Prevents parallel background + manual Settings update downloads from colliding on the same .part/.new file (WinError 32!)
+_UPDATE_DOWNLOAD_LOCK = threading.Lock()
 
 PYINSTALLER_ENV_VARS = (
     "_MEIPASS",
@@ -56,6 +67,35 @@ def _sha256_file(path: Path) -> str:
                 break
             h.update(buf)
     return h.hexdigest().lower()
+
+
+def _safe_unlink(path: Path, retries: int = 4, delay: float = 0.25) -> None:
+    for i in range(max(1, retries)):
+        try:
+            if path.exists():
+                path.unlink()
+            return
+        except OSError:
+            if i + 1 < retries:
+                time.sleep(delay)
+
+
+def _safe_replace(src: Path, dst: Path, retries: int = 12, delay: float = 0.45) -> None:
+    """
+    Atomically replaces dst with src, retrying on Windows WinError 32/5
+    when antivirus briefly scans a freshly downloaded .exe/.part file.
+    """
+    last_exc: Optional[Exception] = None
+    for i in range(max(1, retries)):
+        try:
+            os.replace(str(src), str(dst))
+            return
+        except OSError as exc:
+            last_exc = exc
+            if i + 1 < retries:
+                time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
 
 
 def _fetch_expected_sha256(sha_url: str, headers: Dict[str, str]) -> str:
@@ -117,169 +157,178 @@ class UpdateCheckerThread(QThread):
         self.manual = manual
 
     def run(self) -> None:
+        acquired = _UPDATE_DOWNLOAD_LOCK.acquire(blocking=False)
+        if not acquired:
+            self.status_update.emit("Обновление уже загружается в фоновом режиме, ожидание завершения...")
+            _UPDATE_DOWNLOAD_LOCK.acquire()
         try:
-            self.status_update.emit("Проверка наличия новой версии на GitHub...")
-            data, err = _fetch_latest_release_info()
-            if not data:
-                self.check_failed.emit(err or "Не удалось получить информацию о релизе.")
-                return
-
-            tag_name = str(data.get("tag_name") or "").strip()
-            clean_new = tag_name.lstrip("vV")
-            if not clean_new:
-                self.check_failed.emit("Некорректный тег релиза на GitHub.")
-                return
-
-            if parse_version(clean_new) <= parse_version(APP_VERSION):
-                self.up_to_date.emit(APP_VERSION)
-                return
-
-            asset_name = _target_exe_asset_name()
-            download_url = ""
-            expected_size = 0
-            sha_url = ""
-            for asset in data.get("assets") or []:
-                aname = str(asset.get("name", "")).lower()
-                if aname == asset_name.lower():
-                    download_url = str(asset.get("browser_download_url") or "")
-                    expected_size = int(asset.get("size") or 0)
-                elif aname == f"{asset_name.lower()}.sha256":
-                    sha_url = str(asset.get("browser_download_url") or "")
-
-            if not download_url:
-                self.check_failed.emit(
-                    f"Найден релиз v{clean_new}, но файл {asset_name} ещё собирается или не прикреплён."
-                )
-                return
-
-            base_headers = {"User-Agent": f"X-Service-Updater/{APP_VERSION}"}
-            expected_sha = _fetch_expected_sha256(sha_url, base_headers)
-
-            target_new = get_app_dir() / f"{EXE_ASSET_NAME}.new"
-            tmp_part = get_app_dir() / f"{EXE_ASSET_NAME}.{clean_new}.part"
-
-            # Clean stale .part files from older versions
-            for old_part in get_app_dir().glob(f"{EXE_ASSET_NAME}*.part"):
-                if old_part != tmp_part:
-                    try:
-                        old_part.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-
-            # Already downloaded and verified?
-            if target_new.exists() and expected_size > 1_000_000 and target_new.stat().st_size == expected_size:
-                if (not expected_sha) or (_sha256_file(target_new) == expected_sha):
-                    self.download_progress.emit(clean_new, 100)
-                    self.update_ready.emit(clean_new, str(target_new))
-                    return
-                try:
-                    target_new.unlink(missing_ok=True)
-                except Exception:
-                    pass
-
-            self.status_update.emit(f"Найдена версия v{clean_new} — загрузка с поддержкой докачки...")
-            self.download_progress.emit(clean_new, 1)
-
-            max_attempts = 10
-            last_pct = 0
-            last_err = ""
-            total_bytes = expected_size
-
-            for attempt in range(1, max_attempts + 1):
-                existing = tmp_part.stat().st_size if tmp_part.exists() else 0
-                if total_bytes > 0 and existing > total_bytes:
-                    tmp_part.unlink(missing_ok=True)
-                    existing = 0
-                if total_bytes > 0 and existing == total_bytes:
-                    break
-
-                req_headers = dict(base_headers)
-                if existing > 0:
-                    req_headers["Range"] = f"bytes={existing}-"
-
-                try:
-                    with requests.get(
-                        download_url,
-                        headers=req_headers,
-                        stream=True,
-                        timeout=(15, 15),
-                    ) as dl:
-                        if dl.status_code == 416:
-                            tmp_part.unlink(missing_ok=True)
-                            continue
-                        if dl.status_code not in (200, 206):
-                            last_err = f"HTTP {dl.status_code}"
-                            time.sleep(min(4, attempt))
-                            continue
-
-                        if dl.status_code == 200:
-                            mode = "wb"
-                            downloaded = 0
-                            cl = int(dl.headers.get("Content-Length") or 0)
-                            if cl > 0:
-                                total_bytes = cl
-                        else:
-                            mode = "ab"
-                            downloaded = existing
-                            cr = str(dl.headers.get("Content-Range") or "")
-                            if "/" in cr:
-                                try:
-                                    total_bytes = int(cr.rsplit("/", 1)[1])
-                                except ValueError:
-                                    pass
-
-                        with open(tmp_part, mode) as f:
-                            for chunk in dl.iter_content(chunk_size=262144):
-                                if chunk:
-                                    f.write(chunk)
-                                    downloaded += len(chunk)
-                                    if total_bytes > 0:
-                                        pct = min(99, max(1, int(downloaded * 100 / total_bytes)))
-                                        if pct != last_pct:
-                                            last_pct = pct
-                                            self.download_progress.emit(clean_new, pct)
-
-                    if total_bytes > 0 and tmp_part.exists() and tmp_part.stat().st_size == total_bytes:
-                        break
-                    if total_bytes == 0 and tmp_part.exists() and tmp_part.stat().st_size > 1_000_000:
-                        break
-                    last_err = "Обрыв соединения, докачка..."
-                except Exception as exc:
-                    last_err = str(exc)
-
-                if attempt < max_attempts:
-                    self.status_update.emit(
-                        f"Докачка v{clean_new} (попытка {attempt + 1}/{max_attempts})..."
-                    )
-                    time.sleep(min(4, attempt))
-
-            if not tmp_part.exists() or tmp_part.stat().st_size < 1_000_000:
-                self.check_failed.emit(f"Не удалось завершить загрузку v{clean_new}: {last_err or 'обрыв сети'}")
-                return
-
-            actual_size = tmp_part.stat().st_size
-            if expected_size > 0 and actual_size != expected_size:
-                self.check_failed.emit(
-                    f"Файл v{clean_new} скачался не полностью ({actual_size} из {expected_size} байт). Повторите проверку — докачка продолжится с места обрыва."
-                )
-                return
-
-            if expected_sha:
-                self.status_update.emit(f"Проверка целостности v{clean_new} (SHA-256)...")
-                actual_sha = _sha256_file(tmp_part)
-                if actual_sha != expected_sha:
-                    tmp_part.unlink(missing_ok=True)
-                    self.check_failed.emit("Контрольная сумма SHA-256 не совпала (файл повреждён при передаче). Повторите загрузку.")
-                    return
-
-            if target_new.exists():
-                target_new.unlink(missing_ok=True)
-            tmp_part.rename(target_new)
-
-            self.download_progress.emit(clean_new, 100)
-            self.update_ready.emit(clean_new, str(target_new))
+            self._run_locked()
         except Exception as exc:
+            if _LOG is not None:
+                _LOG.warning("Ошибка проверки/загрузки обновления: %s", exc)
             self.check_failed.emit(f"Ошибка при проверке обновления: {exc}")
+        finally:
+            _UPDATE_DOWNLOAD_LOCK.release()
+
+    def _run_locked(self) -> None:
+        self.status_update.emit("Проверка наличия новой версии на GitHub...")
+        data, err = _fetch_latest_release_info()
+        if not data:
+            self.check_failed.emit(err or "Не удалось получить информацию о релизе.")
+            return
+
+        tag_name = str(data.get("tag_name") or "").strip()
+        clean_new = tag_name.lstrip("vV")
+        if not clean_new:
+            self.check_failed.emit("Некорректный тег релиза на GitHub.")
+            return
+
+        if parse_version(clean_new) <= parse_version(APP_VERSION):
+            self.up_to_date.emit(APP_VERSION)
+            return
+
+        asset_name = _target_exe_asset_name()
+        download_url = ""
+        expected_size = 0
+        sha_url = ""
+        for asset in data.get("assets") or []:
+            aname = str(asset.get("name", "")).lower()
+            if aname == asset_name.lower():
+                download_url = str(asset.get("browser_download_url") or "")
+                expected_size = int(asset.get("size") or 0)
+            elif aname == f"{asset_name.lower()}.sha256":
+                sha_url = str(asset.get("browser_download_url") or "")
+
+        if not download_url:
+            self.check_failed.emit(
+                f"Найден релиз v{clean_new}, но файл {asset_name} ещё собирается или не прикреплён."
+            )
+            return
+
+        base_headers = {"User-Agent": f"X-Service-Updater/{APP_VERSION}"}
+        expected_sha = _fetch_expected_sha256(sha_url, base_headers)
+
+        app_dir = get_app_dir()
+        target_new = app_dir / f"{EXE_ASSET_NAME}.new"
+        tmp_part = app_dir / f"{EXE_ASSET_NAME}.{clean_new}.part"
+
+        # Clean stale .part files from older versions
+        for old_part in app_dir.glob(f"{EXE_ASSET_NAME}*.part"):
+            if old_part != tmp_part:
+                _safe_unlink(old_part, retries=2, delay=0.15)
+
+        # Already downloaded and verified (e.g. by background worker just seconds ago)?
+        if target_new.exists() and expected_size > 1_000_000:
+            try:
+                if target_new.stat().st_size == expected_size:
+                    if (not expected_sha) or (_sha256_file(target_new) == expected_sha):
+                        self.download_progress.emit(clean_new, 100)
+                        self.update_ready.emit(clean_new, str(target_new))
+                        return
+                _safe_unlink(target_new)
+            except OSError:
+                pass
+
+        self.status_update.emit(f"Найдена версия v{clean_new} — загрузка с поддержкой докачки...")
+        self.download_progress.emit(clean_new, 1)
+
+        max_attempts = 10
+        last_pct = 0
+        last_err = ""
+        total_bytes = expected_size
+
+        for attempt in range(1, max_attempts + 1):
+            existing = tmp_part.stat().st_size if tmp_part.exists() else 0
+            if total_bytes > 0 and existing > total_bytes:
+                _safe_unlink(tmp_part)
+                existing = 0
+            if total_bytes > 0 and existing == total_bytes:
+                break
+
+            req_headers = dict(base_headers)
+            if existing > 0:
+                req_headers["Range"] = f"bytes={existing}-"
+
+            try:
+                with requests.get(
+                    download_url,
+                    headers=req_headers,
+                    stream=True,
+                    timeout=(15, 15),
+                ) as dl:
+                    if dl.status_code == 416:
+                        _safe_unlink(tmp_part)
+                        continue
+                    if dl.status_code not in (200, 206):
+                        last_err = f"HTTP {dl.status_code}"
+                        time.sleep(min(4, attempt))
+                        continue
+
+                    if dl.status_code == 200:
+                        mode = "wb"
+                        downloaded = 0
+                        cl = int(dl.headers.get("Content-Length") or 0)
+                        if cl > 0:
+                            total_bytes = cl
+                    else:
+                        mode = "ab"
+                        downloaded = existing
+                        cr = str(dl.headers.get("Content-Range") or "")
+                        if "/" in cr:
+                            try:
+                                total_bytes = int(cr.rsplit("/", 1)[1])
+                            except ValueError:
+                                pass
+
+                    with open(tmp_part, mode) as f:
+                        for chunk in dl.iter_content(chunk_size=262144):
+                            if chunk:
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if total_bytes > 0:
+                                    pct = min(99, max(1, int(downloaded * 100 / total_bytes)))
+                                    if pct != last_pct:
+                                        last_pct = pct
+                                        self.download_progress.emit(clean_new, pct)
+
+                if total_bytes > 0 and tmp_part.exists() and tmp_part.stat().st_size == total_bytes:
+                    break
+                if total_bytes == 0 and tmp_part.exists() and tmp_part.stat().st_size > 1_000_000:
+                    break
+                last_err = "Обрыв соединения, докачка..."
+            except Exception as exc:
+                last_err = str(exc)
+
+            if attempt < max_attempts:
+                self.status_update.emit(
+                    f"Докачка v{clean_new} (попытка {attempt + 1}/{max_attempts})..."
+                )
+                time.sleep(min(4, attempt))
+
+        if not tmp_part.exists() or tmp_part.stat().st_size < 1_000_000:
+            self.check_failed.emit(f"Не удалось завершить загрузку v{clean_new}: {last_err or 'обрыв сети'}")
+            return
+
+        actual_size = tmp_part.stat().st_size
+        if expected_size > 0 and actual_size != expected_size:
+            self.check_failed.emit(
+                f"Файл v{clean_new} скачался не полностью ({actual_size} из {expected_size} байт). Повторите проверку — докачка продолжится с места обрыва."
+            )
+            return
+
+        if expected_sha:
+            self.status_update.emit(f"Проверка целостности v{clean_new} (SHA-256)...")
+            actual_sha = _sha256_file(tmp_part)
+            if actual_sha != expected_sha:
+                _safe_unlink(tmp_part)
+                self.check_failed.emit("Контрольная сумма SHA-256 не совпала (файл повреждён при передаче). Повторите загрузку.")
+                return
+
+        self.status_update.emit(f"Подготовка файла v{clean_new}...")
+        _safe_replace(tmp_part, target_new, retries=12, delay=0.45)
+
+        self.download_progress.emit(clean_new, 100)
+        self.update_ready.emit(clean_new, str(target_new))
 
 
 def _ps_escape(s: str) -> str:

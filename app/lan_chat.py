@@ -18,7 +18,7 @@ _LOG = get_logger("lan_chat")
 
 DEFAULT_CHAT_PORT = 48732
 MAX_HEADER_BYTES = 65536
-MAX_FILE_BYTES = 200 * 1024 * 1024  # 200 MB cap for print-ready PDFs/photos
+MAX_FILE_BYTES = 1024 * 1024 * 1024  # 1 GB cap for large print-ready files/archives over LAN
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 
 
@@ -50,7 +50,7 @@ def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
     chunks = []
     remaining = n
     while remaining > 0:
-        chunk = sock.recv(min(65536, remaining))
+        chunk = sock.recv(min(262144, remaining))
         if not chunk:
             return None
         chunks.append(chunk)
@@ -161,7 +161,7 @@ class LanChatService(QObject):
 
     def _handle_client(self, conn: socket.socket, addr) -> None:
         try:
-            conn.settimeout(30.0)
+            conn.settimeout(60.0)
             len_raw = _recv_exact(conn, 4)
             if not len_raw:
                 return
@@ -197,6 +197,10 @@ class LanChatService(QObject):
 
             file_size = int(hdr.get("file_size") or 0)
             if file_size < 0 or file_size > MAX_FILE_BYTES:
+                try:
+                    conn.sendall(b'{"ok":false,"error":"limit"}')
+                except Exception:
+                    pass
                 return
 
             saved_path = ""
@@ -206,7 +210,7 @@ class LanChatService(QObject):
                 remaining = file_size
                 with open(target, "wb") as fp:
                     while remaining > 0:
-                        chunk = conn.recv(min(65536, remaining))
+                        chunk = conn.recv(min(262144, remaining))
                         if not chunk:
                             try:
                                 target.unlink(missing_ok=True)
@@ -297,7 +301,7 @@ class LanChatService(QObject):
                 return
             file_size = int(fpath_obj.stat().st_size)
             if file_size > MAX_FILE_BYTES:
-                self.send_finished.emit(msg_uid, False, "Файл превышает ограничение 200 МБ")
+                self.send_finished.emit(msg_uid, False, "Файл превышает ограничение 1 ГБ")
                 return
             file_name = fpath_obj.name
 
@@ -323,15 +327,15 @@ class LanChatService(QObject):
             sock.sendall(hdr_bytes)
 
             if fpath_obj is not None and file_size > 0:
-                sock.settimeout(45.0)
+                sock.settimeout(60.0)
                 with open(fpath_obj, "rb") as fp:
                     while True:
-                        buf = fp.read(65536)
+                        buf = fp.read(262144)
                         if not buf:
                             break
                         sock.sendall(buf)
 
-            sock.settimeout(6.0)
+            sock.settimeout(20.0)
             ack = sock.recv(128)
             if b"true" in ack:
                 self.send_finished.emit(msg_uid, True, "")
@@ -405,7 +409,7 @@ class LanChatService(QObject):
         fsize = int(fpath.stat().st_size)
         if fsize > MAX_FILE_BYTES:
             err_hdr = json.dumps(
-                {"ok": False, "error": "Файл превышает лимит 200 МБ"},
+                {"ok": False, "error": "Файл превышает лимит 1 ГБ"},
                 ensure_ascii=False,
             ).encode("utf-8")
             try:
@@ -425,7 +429,7 @@ class LanChatService(QObject):
             conn.sendall(resp_hdr)
             with open(fpath, "rb") as fp:
                 while True:
-                    chunk = fp.read(65536)
+                    chunk = fp.read(262144)
                     if not chunk:
                         break
                     conn.sendall(chunk)

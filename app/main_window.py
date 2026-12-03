@@ -1833,7 +1833,10 @@ class MainWindow(QMainWindow):
         if win is None:
             p_copy = dict(peer)
             p_copy["online"] = online
-            win = ChatDialog(p_copy, self.config, self.cache_db, parent=self)
+            # parent=None keeps open chat windows visible even when MainWindow minimizes or hides to tray
+            win = ChatDialog(p_copy, self.config, self.cache_db, parent=None)
+            if not self._base_app_icon.isNull():
+                win.setWindowIcon(self._base_app_icon)
             win.send_payload_requested.connect(self._on_chat_send_requested)
             win.marked_read.connect(lambda _u: self._refresh_online_avatars())
             win.sound_toggled.connect(self._sync_chat_sound_buttons)
@@ -1843,6 +1846,8 @@ class MainWindow(QMainWindow):
 
         self.cache_db.mark_chat_read(uid)
         self._refresh_online_avatars()
+        if win.isMinimized():
+            win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
         win.show()
         win.raise_()
         win.activateWindow()
