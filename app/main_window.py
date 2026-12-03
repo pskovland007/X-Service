@@ -500,6 +500,166 @@ class _TabStripWidget(QWidget):
         p.end()
 
 
+class _SilentTrayToast(QFrame):
+    """
+    Completely silent branded notification popup anchored near the taskbar clock.
+    Replaces QSystemTrayIcon.showMessage() so Windows 10/11 NEVER plays its own system chime
+    on top of our ICQ / Typography Bubble sounds, and never steals keyboard focus.
+    """
+
+    toast_clicked = Signal(str, str)  # kind, peer_uid
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._kind: str = ""
+        self._peer_uid: str = ""
+
+        self.setObjectName("SilentTrayToast")
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedWidth(332)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 10, 0)
+        outer.setSpacing(10)
+
+        self._accent_bar = QFrame()
+        self._accent_bar.setFixedWidth(5)
+        self._accent_bar.setStyleSheet("QFrame { background-color: #198744; border: none; }")
+        outer.addWidget(self._accent_bar)
+
+        self._icon_lbl = QLabel()
+        self._icon_lbl.setFixedSize(36, 36)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl.setStyleSheet("background: transparent; border: none;")
+        outer.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 10, 0, 10)
+        text_col.setSpacing(3)
+
+        self._title_lbl = QLabel("")
+        self._title_lbl.setStyleSheet(
+            "font-size: 9.8pt; font-weight: 700; color: #145A32; background: transparent; border: none;"
+        )
+        self._msg_lbl = QLabel("")
+        self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setStyleSheet(
+            "font-size: 9pt; color: #2C3E50; background: transparent; border: none;"
+        )
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._msg_lbl)
+        outer.addLayout(text_col, 1)
+
+        self._btn_close = QToolButton()
+        self._btn_close.setText("×")
+        self._btn_close.setFixedSize(22, 22)
+        self._btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_close.setToolTip("Скрыть уведомление")
+        self._btn_close.setStyleSheet(
+            "QToolButton { background: transparent; color: #7F8C8D; border: none; font-size: 12pt; font-weight: 700; }"
+            "QToolButton:hover { color: #1C2833; background: #ECF0F1; border-radius: 4px; }"
+        )
+        self._btn_close.clicked.connect(self.hide)
+        outer.addWidget(self._btn_close, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+
+        self._auto_hide_timer = QTimer(self)
+        self._auto_hide_timer.setSingleShot(True)
+        self._auto_hide_timer.timeout.connect(self.hide)
+
+        self._apply_accent("#198744", "#145A32")
+
+    def _apply_accent(self, bar_hex: str, title_hex: str) -> None:
+        self.setStyleSheet(
+            f"QFrame#SilentTrayToast {{ background-color: #FFFFFF; border: 1.5px solid {bar_hex}; border-radius: 8px; }}"
+        )
+        self._accent_bar.setStyleSheet(
+            f"QFrame {{ background-color: {bar_hex}; border: none; border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}"
+        )
+        self._title_lbl.setStyleSheet(
+            f"font-size: 9.8pt; font-weight: 700; color: {title_hex}; background: transparent; border: none;"
+        )
+
+    def show_toast(
+        self,
+        title: str,
+        message: str,
+        pixmap: Optional[QPixmap] = None,
+        kind: str = "",
+        peer_uid: str = "",
+        urgent: bool = False,
+        timeout_ms: int = 5500,
+    ) -> None:
+        self._kind = str(kind or "")
+        self._peer_uid = str(peer_uid or "")
+        if urgent:
+            self._apply_accent("#E74C3C", "#922B21")
+        elif kind == "typo":
+            self._apply_accent("#2874A6", "#1B4F72")
+        else:
+            self._apply_accent("#198744", "#145A32")
+
+        self._title_lbl.setText(str(title or APP_NAME))
+        msg_clean = str(message or "").strip()
+        if len(msg_clean) > 120:
+            msg_clean = msg_clean[:117] + "..."
+        self._msg_lbl.setText(msg_clean)
+
+        if pixmap is not None and not pixmap.isNull():
+            self._icon_lbl.setPixmap(
+                pixmap.scaled(
+                    34,
+                    34,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self._icon_lbl.setVisible(True)
+        else:
+            self._icon_lbl.setVisible(False)
+
+        self.adjustSize()
+        tw = max(332, self.width())
+        th = max(68, self.sizeHint().height())
+        self.resize(tw, th)
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = avail.right() - tw - 14
+            y = avail.bottom() - th - 14
+            self.move(max(avail.left() + 8, x), max(avail.top() + 8, y))
+
+        self.show()
+        self.raise_()
+        self._auto_hide_timer.start(max(2000, int(timeout_ms)))
+
+    def enterEvent(self, event) -> None:
+        self._auto_hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.isVisible():
+            self._auto_hide_timer.start(2200)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._auto_hide_timer.stop()
+            kind = self._kind
+            peer_uid = self._peer_uid
+            self.hide()
+            self.toast_clicked.emit(kind, peer_uid)
+            return
+        super().mousePressEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets: SheetsClient):
         super().__init__()
@@ -537,6 +697,7 @@ class MainWindow(QMainWindow):
         self._tray_hint_shown: bool = False
         self._tray_icon: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
+        self._tray_toast: Optional[_SilentTrayToast] = None
         self._last_tray_alert_kind: str = ""
         self._last_tray_alert_peer_uid: str = ""
         self._log = get_logger("main_window")
@@ -1951,6 +2112,7 @@ class MainWindow(QMainWindow):
                     message=preview,
                     kind="chat",
                     peer_uid=peer_uid,
+                    avatar_id=peer_avatar,
                 )
 
         self._refresh_online_avatars()
@@ -2229,6 +2391,7 @@ class MainWindow(QMainWindow):
                     title=f"Типография: {urg_txt}заказ №{num}",
                     message=f"{client or 'Клиент'} (от {sender})",
                     kind="typo",
+                    urgent=is_urgent,
                 )
 
     def _clear_typo_alert(self) -> None:
@@ -3124,17 +3287,58 @@ class MainWindow(QMainWindow):
             parts.append("Онлайн" if self._is_online else "Офлайн")
         self._tray_icon.setToolTip("  •  ".join(parts))
 
-    def _show_tray_notification(self, title: str, message: str, kind: str = "", peer_uid: str = "") -> None:
-        if self._tray_icon is None or not self._tray_icon.isVisible():
-            return
+    def _show_tray_notification(
+        self,
+        title: str,
+        message: str,
+        kind: str = "",
+        peer_uid: str = "",
+        avatar_id: str = "",
+        urgent: bool = False,
+    ) -> None:
         self._last_tray_alert_kind = kind
         self._last_tray_alert_peer_uid = peer_uid
         try:
-            msg_icon_ns = getattr(QSystemTrayIcon, "MessageIcon", QSystemTrayIcon)
-            info_ic = getattr(msg_icon_ns, "Information", 1)
-            self._tray_icon.showMessage(str(title or APP_NAME), str(message or ""), info_ic, 5000)
-        except Exception:
-            pass
+            if self._tray_toast is None:
+                self._tray_toast = _SilentTrayToast(parent=None)
+                self._tray_toast.toast_clicked.connect(self._on_silent_toast_clicked)
+
+            pix: Optional[QPixmap] = None
+            if avatar_id:
+                try:
+                    pix = render_avatar_icon(avatar_id, size=34).pixmap(34, 34)
+                except Exception:
+                    pix = None
+            if (pix is None or pix.isNull()) and not self._base_app_icon.isNull():
+                pix = self._base_app_icon.pixmap(34, 34)
+
+            self._tray_toast.show_toast(
+                title=title,
+                message=message,
+                pixmap=pix,
+                kind=kind,
+                peer_uid=peer_uid,
+                urgent=urgent,
+                timeout_ms=6000 if urgent else 5200,
+            )
+        except Exception as exc:
+            self._log.debug("Ошибка показа всплывающего уведомления: %s", exc)
+
+    def _on_silent_toast_clicked(self, kind: str, peer_uid: str) -> None:
+        self._last_tray_alert_kind = kind
+        self._last_tray_alert_peer_uid = peer_uid
+        if kind == "chat":
+            if peer_uid:
+                for p in self._online_peers:
+                    if str(p.get("uid") or "") == peer_uid:
+                        self._open_chat_with_peer(dict(p), online=True)
+                        return
+            self._open_first_unread_chat()
+        elif kind == "typo":
+            self.restore_from_tray()
+            self._open_typo_from_alert()
+        else:
+            self.restore_from_tray()
 
     def _on_tray_activated(self, reason) -> None:
         act_ns = getattr(QSystemTrayIcon, "ActivationReason", QSystemTrayIcon)
@@ -3206,6 +3410,12 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+        if self._tray_toast is not None:
+            try:
+                self._tray_toast.hide()
+                self._tray_toast.close()
+            except Exception:
+                pass
         if self._tray_icon is not None:
             try:
                 self._tray_icon.hide()

@@ -183,8 +183,12 @@ class ChatDialog(QDialog):
         self._is_online: bool = bool(peer.get("online", True))
 
         self.setWindowFlags(
-            (self.windowFlags() | Qt.WindowType.Window | Qt.WindowType.WindowMinMaxButtonsHint)
-            & ~Qt.WindowType.WindowContextHelpButtonHint
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
         )
         self.setAcceptDrops(True)
         self.resize(470, 560)
