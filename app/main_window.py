@@ -43,7 +43,7 @@ from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
-from app.paths import get_app_dir, get_icon_ico, get_icon_png
+from app.paths import get_app_dir, get_chat_sound_wav, get_icon_ico, get_icon_png, get_typo_sound_wav
 from app.price_tab import PriceTab
 from app.printers_tab import PrintersSearchTab, PrintersTab
 from app.reports_tab import ReportsTab
@@ -1795,10 +1795,23 @@ class MainWindow(QMainWindow):
             try:
                 import winsound
 
+                wav_path = get_chat_sound_wav()
+                if wav_path is not None and wav_path.is_file():
+                    winsound.PlaySound(
+                        str(wav_path),
+                        winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                    )
+                    return
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
                 return
             except Exception:
-                pass
+                try:
+                    import winsound
+
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                    return
+                except Exception:
+                    pass
         QApplication.beep()
 
     def _open_chat_with_peer(self, peer: Dict[str, Any], online: bool = True) -> None:
@@ -2094,8 +2107,21 @@ class MainWindow(QMainWindow):
             )
 
     def _play_typo_new_order_sound(self, urgent: bool = False) -> None:
-        """Distinct ascending chime for new Typography orders (runs in daemon thread so UI never blocks)."""
+        """Distinct ascending chime for new Typography orders (or custom typo_sound.wav next to .exe)."""
         if sys.platform.startswith("win"):
+            custom_wav = get_typo_sound_wav()
+            if custom_wav is not None and custom_wav.is_file():
+                try:
+                    import winsound
+
+                    winsound.PlaySound(
+                        str(custom_wav),
+                        winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                    )
+                    return
+                except Exception:
+                    pass
+
             def _beep_worker(is_urg: bool = bool(urgent)) -> None:
                 try:
                     import winsound
@@ -2901,7 +2927,9 @@ class MainWindow(QMainWindow):
             else:
                 others.append((ip, port))
         candidates.extend(others)
-        self._lan_chat.download_typo_file_async(candidates, order_uid, file_uid, file_name)
+        ord_obj = self.cache_db.get_typo_order(order_uid)
+        dest_dir = self.typo_tab.get_order_dir_for_order(ord_obj, fallback_uid=order_uid)
+        self._lan_chat.download_typo_file_async(candidates, order_uid, file_uid, file_name, dest_dir=dest_dir)
 
     def _on_typo_remote_event(self, event_data: Dict[str, Any]) -> None:
         if isinstance(event_data, dict) and str(event_data.get("kind") or "") == "sheet_sync_hint":

@@ -94,22 +94,85 @@ def _reveal_local_path(path_str: str) -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.parent if p.is_file() else p)))
 
 
-def _copy_file_into_order_dir(src_path: str, order_uid: str) -> Optional[Tuple[Path, str, int]]:
+def _resolve_order_folder(order: Optional[Dict[str, Any]], fallback_uid: str = "", create: bool = True) -> Path:
+    if isinstance(order, dict) and order:
+        ouid = str(order.get("order_uid") or fallback_uid or "order")
+        onum = int(order.get("order_num") or 0)
+        # If order already has an existing local file on disk (e.g. legacy order), keep using its folder
+        for f in parse_json_list(order.get("files_json")):
+            lp = str(f.get("local_path") or "").strip()
+            if lp and Path(lp).is_file():
+                par = Path(lp).parent
+                if not par.name.startswith("_черновик_"):
+                    return par
+        return get_typo_order_dir(
+            ouid,
+            order_num=onum,
+            client=str(order.get("client") or ""),
+            phone=str(order.get("phone") or ""),
+            created_at=str(order.get("created_at") or ""),
+            create=create,
+        )
+    return get_typo_order_dir(fallback_uid or "order", create=create)
+
+
+def _copy_file_into_order_dir(
+    src_path: str,
+    order_uid: str,
+    dest_dir: Optional[Path] = None,
+) -> Optional[Tuple[Path, str, int]]:
     src = Path(src_path)
     if not src.exists() or not src.is_file():
         return None
-    dest_dir = get_typo_order_dir(order_uid)
+    target_dir = dest_dir if dest_dir is not None else get_typo_order_dir(order_uid)
+    target_dir.mkdir(parents=True, exist_ok=True)
     clean_name = sanitize_typo_filename(src.name)
-    if src.parent.resolve() == dest_dir.resolve():
+    if src.parent.resolve() == target_dir.resolve():
         return src, src.name, int(src.stat().st_size)
 
-    target = dest_dir / clean_name
+    target = target_dir / clean_name
     if target.exists():
         stem = target.stem
         suf = target.suffix
-        target = dest_dir / f"{stem}_{uuid.uuid4().hex[:5]}{suf}"
+        target = target_dir / f"{stem}_{uuid.uuid4().hex[:5]}{suf}"
     shutil.copy2(src, target)
     return target, clean_name, int(target.stat().st_size)
+
+
+def _relocate_draft_files_to_final_dir(
+    files: List[Dict[str, Any]],
+    final_dir: Path,
+) -> List[Dict[str, Any]]:
+    """Moves files attached during New Order drafting from _черновик_* into YYYY-MM-DD/№N — Клиент."""
+    final_dir.mkdir(parents=True, exist_ok=True)
+    dirs_to_cleanup: Set[Path] = set()
+    updated: List[Dict[str, Any]] = []
+    for f in files:
+        fc = dict(f)
+        lp = str(fc.get("local_path") or "").strip()
+        if lp:
+            src = Path(lp)
+            if src.is_file():
+                try:
+                    if src.parent.resolve() != final_dir.resolve() and src.parent.name.startswith("_черновик_"):
+                        dest = final_dir / src.name
+                        if dest.exists():
+                            dest = final_dir / f"{src.stem}_{uuid.uuid4().hex[:5]}{src.suffix}"
+                        old_parent = src.parent
+                        shutil.move(str(src), str(dest))
+                        fc["local_path"] = str(dest)
+                        dirs_to_cleanup.add(old_parent)
+                except Exception:
+                    pass
+        updated.append(fc)
+
+    for d in dirs_to_cleanup:
+        try:
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+        except Exception:
+            pass
+    return updated
 
 
 class _TypoServiceEditDialog(QDialog):
@@ -649,6 +712,9 @@ class TypographyTab(QWidget):
         self._build_ui()
         self._apply_styles()
         self.refresh_all()
+
+    def get_order_dir_for_order(self, order: Optional[Dict[str, Any]], fallback_uid: str = "") -> Path:
+        return _resolve_order_folder(order, fallback_uid=fallback_uid, create=True)
 
     def set_online_peers(self, peers: List[Dict[str, Any]]) -> None:
         self._online_peers = list(peers or [])
@@ -1636,8 +1702,9 @@ class TypographyTab(QWidget):
         prof = self.config.get_user_profile()
         files = parse_json_list(order.get("files_json"))
         added = 0
+        order_dir = _resolve_order_folder(order, fallback_uid=self._selected_order_uid, create=True)
         for p in paths:
-            copied = _copy_file_into_order_dir(p, self._selected_order_uid)
+            copied = _copy_file_into_order_dir(p, self._selected_order_uid, dest_dir=order_dir)
             if copied is not None:
                 dest_path, clean_name, fsize = copied
                 info = inspect_typo_file(str(dest_path))
@@ -1674,7 +1741,8 @@ class TypographyTab(QWidget):
     def _open_current_order_folder(self) -> None:
         if not self._selected_order_uid:
             return
-        d = get_typo_order_dir(self._selected_order_uid)
+        order = self.cache_db.get_typo_order(self._selected_order_uid)
+        d = _resolve_order_folder(order, fallback_uid=self._selected_order_uid, create=True)
         _open_local_path(str(d))
 
     def _delete_current_order(self) -> None:
@@ -1854,8 +1922,10 @@ class TypographyTab(QWidget):
 
     def _add_draft_files(self, paths: List[str]) -> None:
         prof = self.config.get_user_profile()
+        existing_ord = self.cache_db.get_typo_order(self._editing_order_uid) if self._editing_order_uid else None
+        dest_dir = _resolve_order_folder(existing_ord, fallback_uid=self._draft_order_uid, create=True)
         for p in paths:
-            copied = _copy_file_into_order_dir(p, self._draft_order_uid)
+            copied = _copy_file_into_order_dir(p, self._draft_order_uid, dest_dir=dest_dir)
             if copied is not None:
                 dest_path, clean_name, fsize = copied
                 info = inspect_typo_file(str(dest_path))
@@ -2090,11 +2160,22 @@ class TypographyTab(QWidget):
             self._commit_order_update(order, "Изменил заказ")
         else:
             onum = self.cache_db.next_typo_order_num()
+            phone_val = self.form_phone_edit.text().strip()
+            final_dir = get_typo_order_dir(
+                self._draft_order_uid,
+                order_num=onum,
+                client=client,
+                phone=phone_val,
+                created_at=now_str,
+                create=bool(self._draft_files),
+            )
+            if self._draft_files:
+                self._draft_files = _relocate_draft_files_to_final_dir(self._draft_files, final_dir)
             order = {
                 "order_uid": self._draft_order_uid,
                 "order_num": onum,
                 "client": client,
-                "phone": self.form_phone_edit.text().strip(),
+                "phone": phone_val,
                 "urgent": 1 if self.form_urgent_chk.isChecked() else 0,
                 "status": "new",
                 "items_json": json.dumps(items_out, ensure_ascii=False),

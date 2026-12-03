@@ -12,7 +12,7 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from app.cache_db import CacheDB
-from app.config import AppConfig
+from app.config import AppConfig, sync_autostart_command_if_enabled
 from app.main_window import MainWindow
 from app.paths import get_icon_ico, get_icon_png
 from app.sheets_api import SheetsClient
@@ -75,10 +75,16 @@ def main() -> int:
     cache_db = CacheDB()
     sheets = SheetsClient(config)
 
+    start_minimized = any(str(arg or "").strip().lower() in ("--minimized", "-m") for arg in sys.argv[1:])
+    sync_autostart_command_if_enabled()
+
     window = MainWindow(config, cache_db, sheets)
     if not app_icon.isNull():
         window.setWindowIcon(app_icon)
-    window.show()
+    if start_minimized:
+        window.showMinimized()
+    else:
+        window.show()
     try:
         import pyi_splash
 

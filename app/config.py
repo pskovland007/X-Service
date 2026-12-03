@@ -127,16 +127,33 @@ AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "X-Service"
 
 
-def get_autostart_command() -> str:
-    """Returns the command line registered in HKCU\...\Run for Windows autostart."""
+def get_autostart_command(minimized: bool = True) -> str:
+    """Returns the command line registered in HKCU\\...\\Run for Windows autostart (minimized by default)."""
+    flag = " --minimized" if minimized else ""
     if getattr(sys, "frozen", False):
-        return f'"{Path(sys.executable).resolve()}"'
+        return f'"{Path(sys.executable).resolve()}"{flag}'
     try:
         script_path = Path(sys.argv[0]).resolve()
-        return f'"{Path(sys.executable).resolve()}" "{script_path}"'
+        return f'"{Path(sys.executable).resolve()}" "{script_path}"{flag}'
     except Exception:
-        return f'"{sys.executable}"'
+        return f'"{sys.executable}"{flag}'
 
+
+def sync_autostart_command_if_enabled() -> None:
+    """Automatically refreshes an existing Windows autostart entry (e.g. adding --minimized or after moving .exe)."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_READ) as key:
+            cur_val, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+        cur_str = str(cur_val or "").strip()
+        desired = get_autostart_command(minimized=True)
+        if cur_str and cur_str != desired:
+            set_windows_autostart(True)
+    except Exception:
+        pass
 
 def is_windows_autostart_enabled() -> bool:
     """Checks whether X-Service is currently enabled in HKCU Windows Run registry (no admin required)."""

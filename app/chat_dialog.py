@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QImage, QPixmap
+from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -83,10 +83,11 @@ def _reveal_in_folder(path_str: str) -> None:
 
 
 class _ChatInputEdit(QTextEdit):
-    """Multi-line chat input: Enter sends, Shift+Enter inserts newline, Ctrl+V pastes clipboard screenshots!"""
+    """Multi-line chat input: Enter sends, Shift+Enter inserts newline, Ctrl+V pastes screenshots, drops files!"""
 
     send_requested = Signal()
     image_pasted = Signal(QImage)
+    files_dropped = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -124,6 +125,36 @@ class _ChatInputEdit(QTextEdit):
             self.send_requested.emit()
             return
         super().keyPressEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        md = event.mimeData()
+        if md is not None and (md.hasUrls() or md.hasImage()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        md = event.mimeData()
+        if md is not None and (md.hasUrls() or md.hasImage()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        md = event.mimeData()
+        if md is not None and md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+            if paths:
+                self.files_dropped.emit(paths)
+                event.acceptProposedAction()
+                return
+        if md is not None and md.hasImage():
+            img = md.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                self.image_pasted.emit(img)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
 
 
 class ChatDialog(QDialog):
@@ -237,8 +268,21 @@ class ChatDialog(QDialog):
         self.feed_lay.setSpacing(8)
         self.feed_lay.addStretch(1)
 
+        self.scroll.setAcceptDrops(False)
+        self.scroll.viewport().setAcceptDrops(False)
+        self.feed_body.setAcceptDrops(False)
         self.scroll.setWidget(self.feed_body)
         root.addWidget(self.scroll, 1)
+
+        # ---- Visual Drag & Drop highlight banner ----
+        self.drop_hint_lbl = QLabel("Отпустите файл(ы), чтобы отправить коллеге")
+        self.drop_hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.drop_hint_lbl.setVisible(False)
+        self.drop_hint_lbl.setStyleSheet(
+            "QLabel { background: #E6F7EC; color: #145A32; border: 1.5px dashed #198744; "
+            "border-radius: 7px; padding: 7px 10px; font-weight: 700; font-size: 9.2pt; }"
+        )
+        root.addWidget(self.drop_hint_lbl)
 
         # ---- Delivery status notice (subtle) ----
         self.err_lbl = QLabel("")
@@ -298,6 +342,7 @@ class ChatDialog(QDialog):
         self.input_edit = _ChatInputEdit()
         self.input_edit.send_requested.connect(self._send_text)
         self.input_edit.image_pasted.connect(self._send_pasted_image)
+        self.input_edit.files_dropped.connect(self._handle_dropped_paths)
 
         self.btn_send = QPushButton("Отправить")
         self.btn_send.setObjectName("PrimaryBtn")
@@ -534,8 +579,8 @@ class ChatDialog(QDialog):
         p = Path(src_path)
         if not p.exists() or not p.is_file():
             return
-        if p.stat().st_size > 50 * 1024 * 1024:
-            self.show_send_error(f"Файл «{p.name}» больше 50 МБ.")
+        if p.stat().st_size > 200 * 1024 * 1024:
+            self.show_send_error(f"Файл «{p.name}» больше 200 МБ.")
             return
         # Copy into local chat_files so history link remains valid even if user moves original file
         dest_dir = get_chat_files_dir()
@@ -641,20 +686,61 @@ class ChatDialog(QDialog):
             self.cache_db.clear_chat_file_paths(deleted_ids)
             self.reload_history()
 
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
-
-    def dropEvent(self, event: QDropEvent) -> None:
+    def _handle_dropped_paths(self, paths: List[str]) -> None:
+        self.drop_hint_lbl.setVisible(False)
+        if not paths:
+            return
         if not self._is_online:
             self.show_send_error("Сотрудник сейчас не в сети — файлы нельзя отправить.")
             return
-        for url in event.mimeData().urls():
-            if url.isLocalFile():
-                self._send_file_path(url.toLocalFile())
-        event.acceptProposedAction()
+        sent_any = False
+        skipped_dirs = 0
+        for raw in paths:
+            p = Path(raw)
+            if p.is_dir():
+                skipped_dirs += 1
+                continue
+            if p.is_file():
+                self._send_file_path(str(p))
+                sent_any = True
+        if skipped_dirs and not sent_any:
+            self.show_send_error("Можно перетаскивать файлы (целые папки лучше сначала сжать в ZIP).")
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        md = event.mimeData()
+        if md is not None and (md.hasUrls() or md.hasImage()):
+            self.drop_hint_lbl.setVisible(True)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        md = event.mimeData()
+        if md is not None and (md.hasUrls() or md.hasImage()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self.drop_hint_lbl.setVisible(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.drop_hint_lbl.setVisible(False)
+        md = event.mimeData()
+        if md is not None and md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+            if paths:
+                self._handle_dropped_paths(paths)
+                event.acceptProposedAction()
+                return
+        if md is not None and md.hasImage():
+            img = md.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                self._send_pasted_image(img)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():

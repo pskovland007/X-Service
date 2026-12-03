@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, Signal
 
-from app.paths import get_chat_files_dir, get_typo_order_dir
+from app.paths import get_chat_files_dir, get_typo_files_dir, get_typo_order_dir
 
 DEFAULT_CHAT_PORT = 48732
 MAX_HEADER_BYTES = 65536
@@ -294,7 +294,7 @@ class LanChatService(QObject):
                 return
             file_size = int(fpath_obj.stat().st_size)
             if file_size > MAX_FILE_BYTES:
-                self.send_finished.emit(msg_uid, False, "Файл превышает ограничение 50 МБ")
+                self.send_finished.emit(msg_uid, False, "Файл превышает ограничение 200 МБ")
                 return
             file_name = fpath_obj.name
 
@@ -358,15 +358,22 @@ class LanChatService(QObject):
             except Exception:
                 fpath = None
 
-        # Fallback: look directly inside our local typo_files/<order_uid>/ directory
+        # Fallback: look in legacy order dir (without creating empty folder) or search typo_files
         if fpath is None and order_uid:
-            odir = get_typo_order_dir(order_uid)
-            if req_name and (odir / req_name).is_file():
-                fpath = odir / req_name
-            elif file_uid:
-                for p in odir.glob(f"{file_uid}_*"):
-                    if p.is_file():
-                        fpath = p
+            odir = get_typo_order_dir(order_uid, create=False)
+            if odir.is_dir():
+                if req_name and (odir / req_name).is_file():
+                    fpath = odir / req_name
+                elif file_uid:
+                    for p in odir.glob(f"{file_uid}_*"):
+                        if p.is_file():
+                            fpath = p
+                            break
+            if fpath is None and req_name:
+                root_dir = get_typo_files_dir()
+                for cand in root_dir.rglob(req_name):
+                    if cand.is_file():
+                        fpath = cand
                         break
 
         if fpath is None or not fpath.is_file():

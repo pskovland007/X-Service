@@ -424,7 +424,7 @@ class SettingsDialog(QDialog):
         pwd_row.addStretch()
         form.addRow("Пароль на прайс:", pwd_row)
 
-        self.chk_autostart = QCheckBox("Запускать Х-Сервис автоматически при входе в Windows")
+        self.chk_autostart = QCheckBox("Запускать Х-Сервис в свёрнутом виде при входе в Windows")
         self.chk_autostart.setToolTip(
             "Программа будет сама открываться при включении компьютера (удобно для быстрого старта на Windows 7 и 11)"
         )
