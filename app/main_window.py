@@ -67,13 +67,17 @@ from app.widgets import (
     ROLE_IS_BILLED,
     ROLE_IS_END_CLIENT,
     ROLE_IS_NEW_CLIENT,
+    ROLE_DAY_HEADER,
+    ROLE_DAY_HEADER_COUNT,
     ROLE_IS_NEW_DAY,
     ROLE_PENDING,
     ROLE_WEAR,
     StyledTableDelegate,
     TableGearOverlay,
     UnifiedSelectBox,
+    format_russian_day_banner,
     make_alert_icon,
+    make_toolbar_gear_button,
     make_badged_app_icon,
     make_bell_icon,
     make_clean_files_icon,
@@ -95,10 +99,11 @@ SEARCH_PALETTE = {
 
 
 class GlobalSearchModel(QAbstractTableModel):
-    HEADERS = ["Файл", "Лист", "Клиент", "Картридж", "№", "Вып. работа", "Мастер", "Дата", "Износ"]
+    HEADERS = ["Файл", "Лист", "Клиент", "Картридж", "№", "Вып. работа", "Мастер", "Износ"]
 
     def __init__(self, prefs: Dict[str, Any], parent=None):
         super().__init__(parent)
+        self._raw_rows: List[Dict[str, Any]] = []
         self._rows: List[Dict[str, Any]] = []
         self._meta: List[Dict[str, Any]] = []
         self._prefs: Dict[str, Any] = prefs
@@ -110,68 +115,114 @@ class GlobalSearchModel(QAbstractTableModel):
 
     def set_rows(self, rows: List[Dict[str, Any]]) -> None:
         self.beginResetModel()
-        self._rows = rows
-        self._recompute_group_meta()
+        self._raw_rows = list(rows or [])
+        self._build_display_rows()
         self.endResetModel()
 
-    def _recompute_group_meta(self) -> None:
+    def _build_display_rows(self) -> None:
+        display: List[Dict[str, Any]] = []
         meta: List[Dict[str, Any]] = []
-        parity = 0
-        prev_scope = ""
-        prev_day = ""
-        prev_client = ""
 
-        for i, rec in enumerate(self._rows):
+        groups: List[Tuple[str, str, List[Dict[str, Any]]]] = []
+        for rec in self._raw_rows:
             scope = f"{rec.get('file_id')}|{rec.get('sheet_name')}"
-            d_key = date_sort_key(str(rec.get("date_str") or ""))
-            c_key = _norm_org_key(str(rec.get("org") or ""))
-            org_exp = int(rec.get("org_explicit", -1))
-
-            is_new_day = (i > 0) and (scope != prev_scope or (bool(d_key and prev_day and d_key != prev_day)))
-
-            if i == 0 or is_new_day:
-                is_new_client = True
-            elif org_exp == 1:
-                is_new_client = True
-            elif org_exp == 0:
-                is_new_client = False
+            raw_d = normalize_date_str(str(rec.get("date_str") or ""))
+            d_key = date_sort_key(raw_d) if raw_d else ""
+            g_key = f"{scope}|{d_key}"
+            if groups and groups[-1][0] == g_key:
+                groups[-1][2].append(rec)
             else:
-                is_new_client = c_key != prev_client
+                groups.append((g_key, raw_d, [rec]))
 
-            if i > 0 and is_new_client:
-                parity = 1 - parity
-            if is_new_day:
-                parity = 0
-
-            meta.append(
+        for _g_key, d_str, grp_recs in groups:
+            banner_lbl = format_russian_day_banner(d_str)
+            fn_lbl = str(grp_recs[0].get("file_name") or "").strip()
+            sh_lbl = str(grp_recs[0].get("sheet_name") or "").strip()
+            if fn_lbl or sh_lbl:
+                scope_lbl = f"{fn_lbl} / {sh_lbl}" if (fn_lbl and sh_lbl) else (fn_lbl or sh_lbl)
+                banner_lbl = f"{banner_lbl}  •  {scope_lbl}"
+            display.append(
                 {
-                    "is_new_day": is_new_day,
-                    "is_new_client": is_new_client,
-                    "is_end_client": False,
-                    "parity": parity,
+                    "_is_day_header": True,
+                    "date_str": d_str,
+                    "header_label": banner_lbl,
+                    "day_count": len(grp_recs),
                 }
             )
-            prev_scope = scope
-            prev_day = d_key
-            prev_client = c_key
+            meta.append(
+                {
+                    "is_day_header": True,
+                    "is_new_day": False,
+                    "is_new_client": False,
+                    "is_end_client": False,
+                    "parity": 0,
+                }
+            )
 
-        for i in range(len(meta)):
-            if i == len(meta) - 1 or meta[i + 1]["is_new_client"]:
-                meta[i]["is_end_client"] = True
+            parity = 0
+            prev_client = ""
+            day_start_idx = len(meta)
+            for idx_in_day, rec in enumerate(grp_recs):
+                c_key = _norm_org_key(str(rec.get("org") or ""))
+                org_exp = int(rec.get("org_explicit", -1))
+                if idx_in_day == 0:
+                    is_new_client = True
+                elif org_exp == 1:
+                    is_new_client = True
+                elif org_exp == 0:
+                    is_new_client = False
+                else:
+                    is_new_client = c_key != prev_client
+
+                if idx_in_day > 0 and is_new_client:
+                    parity = 1 - parity
+
+                display.append(rec)
+                meta.append(
+                    {
+                        "is_day_header": False,
+                        "is_new_day": False,
+                        "is_new_client": is_new_client,
+                        "is_end_client": False,
+                        "parity": parity,
+                    }
+                )
+                prev_client = c_key
+
+            day_end_idx = len(meta)
+            for k in range(day_start_idx, day_end_idx):
+                if k == day_end_idx - 1 or meta[k + 1]["is_new_client"]:
+                    meta[k]["is_end_client"] = True
+
+        self._rows = display
         self._meta = meta
 
-    def is_new_day_row(self, row: int) -> bool:
+    def is_day_header_row(self, row: int) -> bool:
         if 0 <= row < len(self._meta):
-            return bool(self._meta[row]["is_new_day"])
+            return bool(self._meta[row].get("is_day_header", False))
+        return False
+
+    def is_new_day_row(self, row: int) -> bool:
         return False
 
     def all_rows(self) -> List[Dict[str, Any]]:
-        return list(self._rows)
+        return list(self._raw_rows)
 
     def row_at(self, row: int) -> Optional[Dict[str, Any]]:
         if 0 <= row < len(self._rows):
-            return self._rows[row]
+            r = self._rows[row]
+            if r.get("_is_day_header"):
+                return None
+            return r
         return None
+
+    def flags(self, index: QModelIndex):
+        _item_flag = getattr(Qt, "ItemFlag", Qt)
+        if not index.isValid():
+            return _item_flag.NoItemFlags
+        if self.is_day_header_row(index.row()):
+            return _item_flag.ItemIsEnabled
+        return super().flags(index)
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self._rows)
@@ -190,6 +241,14 @@ class GlobalSearchModel(QAbstractTableModel):
         row_idx = index.row()
         rec = self._rows[row_idx]
         m = self._meta[row_idx] if row_idx < len(self._meta) else {}
+
+        if rec.get("_is_day_header"):
+            if role == ROLE_DAY_HEADER:
+                return str(rec.get("header_label") or "")
+            if role == ROLE_DAY_HEADER_COUNT:
+                return int(rec.get("day_count") or 0)
+            return None
+
         col = index.column()
 
         if role == Qt.ItemDataRole.DisplayRole:
@@ -211,11 +270,6 @@ class GlobalSearchModel(QAbstractTableModel):
                 return rec.get("work", "")
             if col == 6:
                 return rec.get("master", "")
-            if col == 7:
-                cur_d = normalize_date_str(str(rec.get("date_str") or ""))
-                if row_idx > 0 and not m.get("is_new_day", False):
-                    return ""
-                return cur_d
             return ""
 
         if role == Qt.ItemDataRole.FontRole:
@@ -230,8 +284,10 @@ class GlobalSearchModel(QAbstractTableModel):
             f.setPointSizeF(pt)
             return f
 
+        if role == ROLE_DAY_HEADER:
+            return ""
         if role == ROLE_IS_NEW_DAY:
-            return bool(m.get("is_new_day", False))
+            return False
         if role == ROLE_IS_NEW_CLIENT:
             return bool(m.get("is_new_client", True))
         if role == ROLE_IS_END_CLIENT:
@@ -255,7 +311,6 @@ class GlobalSearchModel(QAbstractTableModel):
             return comment if comment else None
 
         return None
-
 
 class SyncWorker(QThread):
     progress = Signal(str)
@@ -713,6 +768,7 @@ class MainWindow(QMainWindow):
         self._last_tray_alert_peer_uid: str = ""
         self._log = get_logger("main_window")
         self._search_prefs: Dict[str, Any] = config.get_table_prefs("search", is_search=True)
+        self._search_custom_gap_rows = set()
 
         self._base_app_icon: QIcon = self._load_base_app_icon()
         self._alert_app_icon: QIcon = make_badged_app_icon(self._base_app_icon)
@@ -1091,6 +1147,10 @@ class MainWindow(QMainWindow):
             QTableView#SearchTable QHeaderView::section:first {{
                 border-top-left-radius: 5px;
             }}
+            QTableView#SearchTable QHeaderView::section:last {{
+                border-top-right-radius: 5px;
+                border-right: none;
+            }}
             """
         )
         lay = QVBoxLayout(page)
@@ -1140,8 +1200,12 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self.sheet_filter_combo)
         search_row.addWidget(self.chk_only_unbilled, 0, Qt.AlignmentFlag.AlignVCenter)
         search_row.addWidget(self.chk_only_comments, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.btn_search_table_settings = make_toolbar_gear_button(self)
+        self.btn_search_table_settings.clicked.connect(self._open_search_table_settings)
+
         search_row.addWidget(btn_info)
         search_row.addWidget(btn_print)
+        search_row.addWidget(self.btn_search_table_settings)
         lay.addLayout(search_row)
 
         self.search_model = GlobalSearchModel(self._search_prefs, self)
@@ -1157,7 +1221,7 @@ class MainWindow(QMainWindow):
         self.search_delegate = StyledTableDelegate(
             client_col=2,
             cart_col=3,
-            wear_col=8,
+            wear_col=7,
             palette_cfg=SEARCH_PALETTE,
             prefs=self._search_prefs,
             parent=self.search_table,
@@ -1170,12 +1234,9 @@ class MainWindow(QMainWindow):
         setup_persistent_header(
             self.search_table.horizontalHeader(),
             self.config,
-            table_key="global_search_table_v2",
-            default_widths=[90, 70, 250, 180, 80, 250, 90, 95, 100],
+            table_key="global_search_table_v3",
+            default_widths=[90, 70, 250, 185, 80, 290, 90, 100],
         )
-
-        self.search_gear = TableGearOverlay(self.search_table, header_hex="#145A32")
-        self.search_gear.clicked.connect(self._open_search_table_settings)
 
         lay.addWidget(self.search_table, 1)
         return page
@@ -1212,12 +1273,12 @@ class MainWindow(QMainWindow):
                     hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
 
             if not stretch_on:
-                saved = self.config.get_column_widths("global_search_table_v2")
+                saved = self.config.get_column_widths("global_search_table_v3")
                 if len(saved) == col_count:
                     for c, w in enumerate(saved):
                         hdr.resizeSection(c, max(30, int(w)))
 
-            hidden = set(int(c) for c in (prefs.get("hidden_columns") or []))
+            hidden = set(int(c) for c in (prefs.get("hidden_columns") or []) if 0 <= int(c) < col_count)
             for c in range(col_count):
                 self.search_table.setColumnHidden(c, c in hidden)
         finally:
@@ -1225,7 +1286,6 @@ class MainWindow(QMainWindow):
 
         self._apply_search_row_heights()
         self.search_table.viewport().update()
-        QTimer.singleShot(0, self.search_gear.reposition)
 
     def _apply_search_row_heights(self) -> None:
         base = DENSITY_ROW_HEIGHT.get(str(self._search_prefs.get("density", "normal")), 29)
@@ -1233,12 +1293,25 @@ class MainWindow(QMainWindow):
         row_h = max(22, int(round(base * scale)))
         if self._search_prefs.get("word_wrap", False):
             row_h = max(row_h, int(round(row_h * 1.25)))
+        hdr_h = max(25, int(round(27 * scale)))
 
         self.search_table.verticalHeader().setDefaultSectionSize(row_h)
-        gap_px = StyledTableDelegate.DAY_GAP_PX if self._search_prefs.get("day_gap", True) else 0
-        for r in range(self.search_model.rowCount()):
-            extra = gap_px if (gap_px and self.search_model.is_new_day_row(r)) else 0
-            self.search_table.setRowHeight(r, row_h + extra)
+        self.search_table.clearSpans()
+        col_cnt = self.search_model.columnCount()
+        hidden = set(int(c) for c in (self._search_prefs.get("hidden_columns") or []) if 0 <= int(c) < col_cnt)
+        vis_cols = [c for c in range(col_cnt) if c not in hidden]
+        first_vis = vis_cols[0] if vis_cols else 0
+        span_len = max(1, col_cnt - first_vis)
+
+        row_cnt = self.search_model.rowCount()
+        new_hdr_rows = {r for r in range(row_cnt) if self.search_model.is_day_header_row(r)}
+        for r in self._search_custom_gap_rows - new_hdr_rows:
+            if r < row_cnt:
+                self.search_table.setRowHeight(r, row_h)
+        for r in new_hdr_rows:
+            self.search_table.setSpan(r, first_vis, 1, span_len)
+            self.search_table.setRowHeight(r, hdr_h)
+        self._search_custom_gap_rows = new_hdr_rows
 
     def _populate_masters(self) -> None:
         cur = str(self.config.get("current_master", "Костя"))
@@ -1750,6 +1823,7 @@ class MainWindow(QMainWindow):
             only_unbilled=self.chk_only_unbilled.isChecked(),
             limit=1500,
         )
+        self._search_custom_gap_rows.clear()
         self.search_model.set_rows(rows)
         self._apply_search_row_heights()
         if rows:
@@ -1819,10 +1893,13 @@ class MainWindow(QMainWindow):
             QTableView#SearchTable QHeaderView::section:first {{
                 border-top-left-radius: 5px;
             }}
+            QTableView#SearchTable QHeaderView::section:last {{
+                border-top-right-radius: 5px;
+                border-right: none;
+            }}
             """
         )
         self.search_delegate.palette_cfg = dict(pal)
-        self.search_gear.apply_color(pal["header"])
         self.search_table.viewport().update()
 
     def _on_tab_selection_summary(self, count: int, total_rub: int) -> None:

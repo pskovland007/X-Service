@@ -66,6 +66,8 @@ from app.widgets import (
     TableGearOverlay,
     UnifiedDatePicker,
     UnifiedSelectBox,
+    format_russian_day_banner,
+    make_toolbar_gear_button,
     parse_flexible_date,
     setup_persistent_header,
 )
@@ -515,52 +517,6 @@ class PrinterInfoDialog(QDialog):
         updated["cost"] = self.ed_cost.text().strip()
         self.record_edited.emit(updated)
         self.accept()
-
-
-_RU_MONTHS_GEN = (
-    "",
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-)
-_RU_WEEKDAYS = (
-    "",
-    "понедельник",
-    "вторник",
-    "среда",
-    "четверг",
-    "пятница",
-    "суббота",
-    "воскресенье",
-)
-
-
-def format_russian_day_banner(date_str: str) -> str:
-    """Formats '02.12.2026' -> 'Сегодня, 2 декабря 2026 (среда)' for Variant 1 day-header rows."""
-    norm = normalize_date_str(date_str)
-    qd = parse_flexible_date(norm)
-    if not qd or not qd.isValid():
-        return norm or "Без даты"
-    m_name = _RU_MONTHS_GEN[qd.month()] if 1 <= qd.month() <= 12 else str(qd.month())
-    wd = _RU_WEEKDAYS[qd.dayOfWeek()] if 1 <= qd.dayOfWeek() <= 7 else ""
-    today = QDate.currentDate()
-    base = f"{qd.day()} {m_name} {qd.year()}"
-    if wd:
-        base = f"{base} ({wd})"
-    if qd == today:
-        return f"Сегодня, {base}"
-    if qd == today.addDays(-1):
-        return f"Вчера, {base}"
-    return base
 
 
 class PrintersTableModel(QAbstractTableModel):
@@ -1062,9 +1018,13 @@ class PrintersTab(QWidget):
         self.count_label = QLabel("0")
         self.count_label.setStyleSheet("color: #566573; font-weight: 600; padding: 0 3px;")
 
+        self.btn_table_settings = make_toolbar_gear_button(self)
+        self.btn_table_settings.clicked.connect(self._open_table_settings)
+
         tb.addWidget(self.btn_info)
         tb.addWidget(self.btn_print)
         tb.addWidget(self.btn_sync)
+        tb.addWidget(self.btn_table_settings)
         tb.addWidget(self.count_label)
         root.addLayout(tb)
 
@@ -1101,9 +1061,6 @@ class PrintersTab(QWidget):
             table_key=self._col_widths_key,
             default_widths=[170, 92, 175, 118, 72, 310, 96, 108],
         )
-
-        self.gear_overlay = TableGearOverlay(self.table_view, header_hex=self.palette_cfg["header"])
-        self.gear_overlay.clicked.connect(self._open_table_settings)
 
         root.addWidget(self.table_view, 1)
 
@@ -1148,6 +1105,10 @@ class PrintersTab(QWidget):
             }}
             QTableView#PrintersTable QHeaderView::section:first {{
                 border-top-left-radius: 5px;
+            }}
+            QTableView#PrintersTable QHeaderView::section:last {{
+                border-top-right-radius: 5px;
+                border-right: none;
             }}
             """
         )
@@ -1857,7 +1818,6 @@ class PrintersTab(QWidget):
 
         self._apply_row_heights()
         self.table_view.viewport().update()
-        QTimer.singleShot(0, self.gear_overlay.reposition)
 
     def _apply_row_heights(self) -> None:
         base = DENSITY_ROW_HEIGHT.get(str(self._table_prefs.get("density", "normal")), 29)
@@ -1973,6 +1933,10 @@ class PrintersSearchTab(QWidget):
             QTableView#PrintersSearchTable QHeaderView::section:first {{
                 border-top-left-radius: 5px;
             }}
+            QTableView#PrintersSearchTable QHeaderView::section:last {{
+                border-top-right-radius: 5px;
+                border-right: none;
+            }}
             """
         )
 
@@ -2010,8 +1974,12 @@ class PrintersSearchTab(QWidget):
         row.addWidget(self.sheet_combo)
         row.addWidget(QLabel("Мастер:"))
         row.addWidget(self.master_combo)
+        self.btn_table_settings = make_toolbar_gear_button(self)
+        self.btn_table_settings.clicked.connect(self._open_settings)
+
         row.addWidget(btn_info)
         row.addWidget(btn_print)
+        row.addWidget(self.btn_table_settings)
         lay.addLayout(row)
 
         self.model = PrintersTableModel(self._prefs, show_sheet_col=True, parent=self)
@@ -2044,9 +2012,6 @@ class PrintersSearchTab(QWidget):
             table_key="search_printers_table_v3",
             default_widths=[76, 160, 88, 165, 112, 68, 295, 92, 102],
         )
-
-        self.gear = TableGearOverlay(self.table, header_hex=self._palette_cfg["header"])
-        self.gear.clicked.connect(self._open_settings)
 
         lay.addWidget(self.table, 1)
 
@@ -2106,7 +2071,6 @@ class PrintersSearchTab(QWidget):
     def apply_palette(self, palette_cfg: Dict[str, str]) -> None:
         self._palette_cfg = dict(palette_cfg)
         self.delegate.palette_cfg = self._palette_cfg
-        self.gear.apply_color(self._palette_cfg["header"])
         self.setStyleSheet(
             f"""
             PrintersSearchTab {{ background-color: {self._palette_cfg['bg']}; }}
@@ -2126,6 +2090,7 @@ class PrintersSearchTab(QWidget):
                 border-right: 1px solid {self._palette_cfg['header_sep']};
             }}
             QTableView#PrintersSearchTable QHeaderView::section:first {{ border-top-left-radius: 5px; }}
+            QTableView#PrintersSearchTable QHeaderView::section:last {{ border-top-right-radius: 5px; border-right: none; }}
             """
         )
         self.table.viewport().update()
@@ -2210,7 +2175,6 @@ class PrintersSearchTab(QWidget):
 
         self._apply_row_heights()
         self.table.viewport().update()
-        QTimer.singleShot(0, self.gear.reposition)
 
     def _apply_row_heights(self) -> None:
         base = DENSITY_ROW_HEIGHT.get(str(self._prefs.get("density", "normal")), 29)

@@ -77,6 +77,52 @@ def parse_flexible_date(date_str: str) -> Optional[QDate]:
     qd = QDate(y, mo, d)
     return qd if qd.isValid() else None
 
+_RU_MONTHS_GEN = (
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+_RU_WEEKDAYS = (
+    "",
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+
+
+def format_russian_day_banner(date_str: str) -> str:
+    """Formats '02.12.2026' -> 'Сегодня, 2 декабря 2026 (среда)' for table day-header rows."""
+    norm = normalize_date_str(date_str)
+    qd = parse_flexible_date(norm)
+    if not qd or not qd.isValid():
+        return norm or "Без даты"
+    m_name = _RU_MONTHS_GEN[qd.month()] if 1 <= qd.month() <= 12 else str(qd.month())
+    wd = _RU_WEEKDAYS[qd.dayOfWeek()] if 1 <= qd.dayOfWeek() <= 7 else ""
+    today = QDate.currentDate()
+    base = f"{qd.day()} {m_name} {qd.year()}"
+    if wd:
+        base = f"{base} ({wd})"
+    if qd == today:
+        return f"Сегодня, {base}"
+    if qd == today.addDays(-1):
+        return f"Вчера, {base}"
+    return base
+
+
 
 def _star_polygon(cx: float, cy: float, r_outer: float, r_inner: float) -> QPolygonF:
     pts = []
@@ -466,6 +512,24 @@ def make_gear_icon(color_hex: str = "#FFFFFF", size: int = 16) -> QIcon:
     p.end()
 
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_toolbar_gear_button(parent: Optional[QWidget] = None) -> QPushButton:
+    """Compact 28x28 toolbar gear button so table headers end cleanly on their last column."""
+    btn = QPushButton(parent)
+    btn.setObjectName("ToolbarGearBtn")
+    btn.setIcon(make_gear_icon("#34495E", size=15))
+    btn.setIconSize(QSize(15, 15))
+    btn.setFixedSize(28, 28)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setToolTip("Настройки отображения таблицы (обновляются на лету)")
+    btn.setStyleSheet(
+        "QPushButton#ToolbarGearBtn { background-color: #FFFFFF; border: 1px solid #C8D6CE; "
+        "border-radius: 5px; padding: 0px; }"
+        "QPushButton#ToolbarGearBtn:hover { background-color: #EBF5FB; border-color: #2874A6; }"
+        "QPushButton#ToolbarGearBtn:pressed { background-color: #D6EAF8; }"
+    )
+    return btn
 
 
 def make_plus_icon(color_hex: str = "#145A32", size: int = 12) -> QIcon:
@@ -877,7 +941,9 @@ class StarWearSelector(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setIcon(make_stars_icon(val, star_size=15, gap=3))
             btn.setIconSize(QSize(56, 19))
+            btn.setMinimumWidth(68)
             btn.setFixedHeight(28)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setProperty("starBtn", True)
             btn.clicked.connect(lambda checked, v=val: self._on_btn_clicked(v, checked))
             self._buttons[val] = btn
