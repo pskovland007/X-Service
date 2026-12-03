@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -79,6 +80,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "profile_configured": False,
     "chat_sound_enabled": True,
     "autostart_windows": False,
+    "minimize_to_tray": True,
     "last_backup_date": "",
     # Branded A4 Price List Print defaults (all editable in Print dialog!)
     "price_print_org": "ЭКСЕЛЕНТ-ПСКОВ",
@@ -210,6 +212,7 @@ def get_local_machine_id() -> str:
 
 class AppConfig:
     def __init__(self):
+        self._lock = threading.RLock()
         self.path: Path = get_config_path()
         self.data: Dict[str, Any] = deepcopy(DEFAULT_CONFIG)
         self.cloned_machine_reset: bool = False
@@ -260,24 +263,37 @@ class AppConfig:
             self.save()
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.data, ensure_ascii=False, indent=2)
-        tmp_path = self.path.with_suffix(".json.tmp")
-        try:
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, self.path)
-        except Exception:
-            self.path.write_text(payload, encoding="utf-8")
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            snapshot = deepcopy(self.data)
+            payload = json.dumps(snapshot, ensure_ascii=False, indent=2)
+            tid = threading.get_ident()
+            tmp_path = self.path.with_name(f"{self.path.stem}.{os.getpid()}.{tid}.tmp")
+            try:
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, self.path)
+            except Exception:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except Exception:
+                    pass
+                self.path.write_text(payload, encoding="utf-8")
 
     def get(self, key: str, default: Any = None) -> Any:
-        return self.data.get(key, default)
+        with self._lock:
+            val = self.data.get(key, default)
+            if isinstance(val, (list, dict)):
+                return deepcopy(val)
+            return val
 
     def set(self, key: str, value: Any, autosave: bool = True) -> None:
-        if key == "credentials_path":
-            value = make_portable_path(str(value or ""))
-        self.data[key] = value
-        if autosave:
-            self.save()
+        with self._lock:
+            if key == "credentials_path":
+                value = make_portable_path(str(value or ""))
+            self.data[key] = deepcopy(value) if isinstance(value, (list, dict)) else value
+            if autosave:
+                self.save()
 
     def resolve_credentials_path(self) -> Path:
         raw = (self.data.get("credentials_path") or "credentials.json").strip()
@@ -404,17 +420,19 @@ class AppConfig:
         return merged
 
     def pop_reserved_number(self) -> Optional[int]:
-        nums = self.get_reserved_numbers()
-        if not nums:
-            return None
-        first = nums.pop(0)
-        self.data["reserved_numbers"] = nums
-        self.save()
-        return first
+        with self._lock:
+            nums = self.get_reserved_numbers()
+            if not nums:
+                return None
+            first = nums.pop(0)
+            self.data["reserved_numbers"] = nums
+            self.save()
+            return first
 
     def clear_reserved_numbers(self) -> None:
-        self.data["reserved_numbers"] = []
-        self.save()
+        with self._lock:
+            self.data["reserved_numbers"] = []
+            self.save()
 
     def get_column_widths(self, table_key: str, fallback_key: str = "") -> List[int]:
         cw = self.data.get("column_widths") or {}
@@ -425,28 +443,31 @@ class AppConfig:
         return [int(v) for v in vals if isinstance(v, (int, float)) and int(v) >= 24]
 
     def set_column_widths(self, table_key: str, widths: List[int]) -> None:
-        cw = dict(self.data.get("column_widths") or {})
-        cw[table_key] = [max(24, int(w)) for w in widths]
-        self.data["column_widths"] = cw
-        self.save()
+        with self._lock:
+            cw = dict(self.data.get("column_widths") or {})
+            cw[table_key] = [max(24, int(w)) for w in widths]
+            self.data["column_widths"] = cw
+            self.save()
 
     def get_table_prefs(self, pref_key: str, is_search: bool = False) -> Dict[str, Any]:
         all_p = self.data.get("table_prefs") or {}
         return merge_table_prefs(all_p.get(pref_key), is_search=is_search)
 
     def set_table_prefs(self, pref_key: str, prefs: Dict[str, Any]) -> None:
-        all_p = dict(self.data.get("table_prefs") or {})
-        all_p[pref_key] = prefs
-        self.data["table_prefs"] = all_p
-        self.save()
+        with self._lock:
+            all_p = dict(self.data.get("table_prefs") or {})
+            all_p[pref_key] = prefs
+            self.data["table_prefs"] = all_p
+            self.save()
 
     def get_user_id(self) -> str:
-        uid = str(self.data.get("user_id") or "").strip()
-        if not uid:
-            uid = uuid.uuid4().hex[:12]
-            self.data["user_id"] = uid
-            self.save()
-        return uid
+        with self._lock:
+            uid = str(self.data.get("user_id") or "").strip()
+            if not uid:
+                uid = uuid.uuid4().hex[:12]
+                self.data["user_id"] = uid
+                self.save()
+            return uid
 
     def get_user_profile(self) -> Dict[str, Any]:
         uid = self.get_user_id()
@@ -460,12 +481,13 @@ class AppConfig:
         }
 
     def set_user_profile(self, name: str, avatar_id: str) -> None:
-        self.get_user_id()
-        self.data["machine_id"] = get_local_machine_id()
-        self.data["user_name"] = (name or "").strip() or "Сотрудник"
-        self.data["user_avatar"] = (avatar_id or "").strip() or "cap_master"
-        self.data["profile_configured"] = True
-        self.save()
+        with self._lock:
+            self.get_user_id()
+            self.data["machine_id"] = get_local_machine_id()
+            self.data["user_name"] = (name or "").strip() or "Сотрудник"
+            self.data["user_avatar"] = (avatar_id or "").strip() or "cap_master"
+            self.data["profile_configured"] = True
+            self.save()
 
     def reset_workstation_identity(self, autosave: bool = True) -> str:
         """

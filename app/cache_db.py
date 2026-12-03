@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import os
 import uuid
 import json
@@ -31,15 +32,30 @@ class CacheDB:
         self.db_path = db_path or get_db_path()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(str(self.db_path), timeout=25.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS records (
@@ -288,6 +304,12 @@ class CacheDB:
             if "receipt_lower" not in prn_cols:
                 conn.execute("ALTER TABLE printer_records ADD COLUMN receipt_lower TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_printers_receipt ON printer_records(receipt_lower)")
+
+            op_cols = {row["name"] for row in conn.execute("PRAGMA table_info(pending_ops)").fetchall()}
+            if "attempts" not in op_cols:
+                conn.execute("ALTER TABLE pending_ops ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "last_error" not in op_cols:
+                conn.execute("ALTER TABLE pending_ops ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
 
             # Auto-normalize any legacy slash/ISO dates already stored in cache.db
             bad_dates = conn.execute(
@@ -770,6 +792,15 @@ class CacheDB:
     def delete_pending_op(self, op_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM pending_ops WHERE id = ?", (op_id,))
+
+    def record_pending_op_failure(self, op_id: int, error_msg: str) -> int:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE pending_ops SET attempts = COALESCE(attempts, 0) + 1, last_error = ? WHERE id = ?",
+                (str(error_msg or "")[:300], int(op_id)),
+            )
+            row = conn.execute("SELECT attempts FROM pending_ops WHERE id = ?", (int(op_id),)).fetchone()
+            return int(row["attempts"]) if row is not None else 0
 
     def has_pending_ops_for_file(self, file_id: str) -> bool:
         with self._connect() as conn:

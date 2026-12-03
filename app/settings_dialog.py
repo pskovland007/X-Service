@@ -435,6 +435,14 @@ class SettingsDialog(QDialog):
             self.chk_autostart.setEnabled(False)
         form.addRow("Автозапуск:", self.chk_autostart)
 
+        self.chk_min_to_tray = QCheckBox("Сворачивать в системный трей при закрытии окна (×)")
+        self.chk_min_to_tray.setToolTip(
+            "При нажатии крестика программа остаётся работать в трее рядом с часами, "
+            "принимает чат и заказы Типографии. Полный выход — через правый клик по значку в трее."
+        )
+        self.chk_min_to_tray.setChecked(bool(config.get("minimize_to_tray", True)))
+        form.addRow("Системный трей:", self.chk_min_to_tray)
+
         tw_lay.addWidget(work_box)
 
         # Updates Box on Page 0
@@ -1461,6 +1469,7 @@ class SettingsDialog(QDialog):
         self.config.set("price_password", self.pwd_edit.text().strip() or "1234", autosave=False)
         want_autostart = bool(self.chk_autostart.isChecked())
         self.config.set("autostart_windows", want_autostart, autosave=False)
+        self.config.set("minimize_to_tray", bool(self.chk_min_to_tray.isChecked()), autosave=False)
         if save:
             self.config.save()
             if os.name == "nt":
@@ -1472,10 +1481,44 @@ class SettingsDialog(QDialog):
                         f"Не удалось изменить параметр автозапуска:\n{err_auto}",
                     )
 
+    def _can_safely_close(self) -> bool:
+        if self._archive_worker is not None and self._archive_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Идёт загрузка архивов",
+                "Подождите, пожалуйста, завершения загрузки архивов из Google — "
+                "закрытие окна во время записи в базу может повредить кэш.",
+            )
+            return False
+        if self._update_worker is not None and self._update_worker.isRunning():
+            try:
+                self._update_worker.status_update.disconnect()
+                self._update_worker.download_progress.disconnect()
+                self._update_worker.update_ready.disconnect()
+                self._update_worker.up_to_date.disconnect()
+                self._update_worker.check_failed.disconnect()
+            except Exception:
+                pass
+            self._update_worker.wait(1200)
+        return True
+
+    def reject(self) -> None:
+        if not self._can_safely_close():
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if not self._can_safely_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _cancel_and_close(self) -> None:
         self.reject()
 
     def _save_and_close(self) -> None:
+        if not self._can_safely_close():
+            return
         self._sync_tabs_and_colors_draft()
         if self._tab_vis_checks and not any(cb.isChecked() for cb in self._tab_vis_checks.values()):
             QMessageBox.warning(

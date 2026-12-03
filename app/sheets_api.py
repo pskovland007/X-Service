@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import socket
+import threading
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -32,6 +33,9 @@ def _get_credentials_cls():
 from app.cache_db import CacheDB
 from app.config import AppConfig
 from app.date_utils import normalize_date_str
+from app.logger import get_logger
+
+_LOG = get_logger("sheets_api")
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -343,27 +347,30 @@ def _retry_on_quota(
 class SheetsClient:
     def __init__(self, config: AppConfig):
         self.config = config
+        self._lock = threading.RLock()
         self.last_changed_file_ids = set()
         self.last_flushed_file_ids = set()
         self._gc: Optional[Any] = None
         self._cred_path_used: Optional[str] = None
 
     def _get_client(self) -> Any:
-        cred_path = self.config.resolve_credentials_path()
-        if not cred_path.exists():
-            raise FileNotFoundError(
-                f"Файл ключа не найден:\n{cred_path}\n\n"
-                "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
-            )
-        if self._gc is None or self._cred_path_used != str(cred_path):
-            creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
-            self._gc = _get_gspread().authorize(creds)
-            self._cred_path_used = str(cred_path)
-        return self._gc
+        with self._lock:
+            cred_path = self.config.resolve_credentials_path()
+            if not cred_path.exists():
+                raise FileNotFoundError(
+                    f"Файл ключа не найден:\n{cred_path}\n\n"
+                    "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
+                )
+            if self._gc is None or self._cred_path_used != str(cred_path):
+                creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
+                self._gc = _get_gspread().authorize(creds)
+                self._cred_path_used = str(cred_path)
+            return self._gc
 
     def reset_client(self) -> None:
-        self._gc = None
-        self._cred_path_used = None
+        with self._lock:
+            self._gc = None
+            self._cred_path_used = None
 
     def open_spreadsheet(self, spreadsheet_id: str) -> Any:
         gc = self._get_client()
@@ -390,21 +397,21 @@ class SheetsClient:
         try:
             ws = sh.worksheet(active_year)
         except _get_gspread().WorksheetNotFound:
-            ws = sh.add_worksheet(title=active_year, rows=1000, cols=6)
-            ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
+            ws = _retry_on_quota(lambda: sh.add_worksheet(title=active_year, rows=1000, cols=6))
+            _retry_on_quota(lambda: ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED"))
             return ws
 
-        first_row = ws.row_values(1)
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
         if not first_row or all(not c.strip() for c in first_row):
-            ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED")
+            _retry_on_quota(lambda: ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED"))
         return ws
 
     def ensure_details_sheet(self, sh: Any) -> Any:
         try:
             ws = sh.worksheet(DETAILS_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = sh.add_worksheet(title=DETAILS_SHEET_NAME, rows=1000, cols=len(DETAILS_HEADERS))
-            ws.update(range_name="A1:J1", values=[DETAILS_HEADERS], value_input_option="USER_ENTERED")
+            ws = _retry_on_quota(lambda: sh.add_worksheet(title=DETAILS_SHEET_NAME, rows=1000, cols=len(DETAILS_HEADERS)))
+            _retry_on_quota(lambda: ws.update(range_name="A1:J1", values=[DETAILS_HEADERS], value_input_option="USER_ENTERED"))
         return ws
 
     def _read_details_map(
@@ -747,7 +754,7 @@ class SheetsClient:
                 ["inkjet_parts", json.dumps(self.config.get("inkjet_parts", []), ensure_ascii=False)],
                 ["masters", json.dumps(self.config.get("masters", []), ensure_ascii=False)],
             ]
-            ws.update(range_name="A1:B6", values=default_rows, value_input_option="USER_ENTERED")
+            _retry_on_quota(lambda: ws.update(range_name="A1:B6", values=default_rows, value_input_option="USER_ENTERED"))
         return ws
 
     def _ensure_counter_sheet(self, sh: Any) -> Any:
@@ -873,9 +880,9 @@ class SheetsClient:
             if merged != remote_list or key not in smap:
                 payload = json.dumps(merged, ensure_ascii=False)
                 if key in smap:
-                    ws.update_cell(smap[key][0], 2, payload)
+                    _retry_on_quota(lambda r_i=smap[key][0], pl=payload: ws.update_cell(r_i, 2, pl))
                 else:
-                    ws.append_row([key, payload], value_input_option="USER_ENTERED")
+                    _retry_on_quota(lambda k=key, pl=payload: ws.append_row([k, pl], value_input_option="USER_ENTERED"))
 
     def _find_last_effective_org_and_date(self, ws: Any) -> Tuple[str, str]:
         values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
@@ -925,7 +932,7 @@ class SheetsClient:
             sheet_date,
         ]
 
-        resp = ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:F1")
+        resp = _retry_on_quota(lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:F1"))
         row_num = 0
         try:
             updated_range = resp.get("updates", {}).get("updatedRange", "")
@@ -1002,7 +1009,7 @@ class SheetsClient:
 
         prev_org, prev_date = "", ""
         if row_num > 2:
-            above = ws.get(f"A2:F{row_num - 1}", value_render_option="FORMATTED_VALUE") or []
+            above = _retry_on_quota(lambda: ws.get(f"A2:F{row_num - 1}", value_render_option="FORMATTED_VALUE")) or []
             for r in above:
                 pad = list(r) + [""] * max(0, 6 - len(r))
                 if pad[0].strip():
@@ -1031,7 +1038,7 @@ class SheetsClient:
             record.get("master", ""),
             "" if same_day else rec_date,
         ]
-        ws.update(range_name=f"A{row_num}:F{row_num}", values=[row_values], value_input_option="USER_ENTERED")
+        _retry_on_quota(lambda: ws.update(range_name=f"A{row_num}:F{row_num}", values=[row_values], value_input_option="USER_ENTERED"))
         self._upsert_details_row(sh, sheet_name, row_num, record)
 
     def delete_work_record(
@@ -1044,7 +1051,7 @@ class SheetsClient:
             return
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
-        ws.delete_rows(row_num)
+        _retry_on_quota(lambda: ws.delete_rows(row_num))
 
         try:
             ws_det = sh.worksheet(DETAILS_SHEET_NAME)
@@ -1104,7 +1111,7 @@ class SheetsClient:
                     }
                 }
             )
-        sh.batch_update({"requests": requests_body})
+        _retry_on_quota(lambda: sh.batch_update({"requests": requests_body}))
 
     # ---- Price Sheet Sync (`Прайс` in Main Spreadsheet) ----
     def ensure_price_sheet(self, sh: Any) -> Any:
@@ -1468,31 +1475,46 @@ class SheetsClient:
             )
             return ws
 
+    def _safe_overwrite_sheet_table(self, ws: Any, last_col: str, rows_out: List[List[Any]], value_input_option: str = "RAW") -> None:
+        """
+        Zero-data-loss table rewrite: writes new rows directly over existing cells first,
+        then clears ONLY trailing leftover rows below len(rows_out) — NEVER leaves a blank sheet!
+        """
+        existing_col_a = _retry_on_quota(lambda: ws.get("A1:A", value_render_option="FORMATTED_VALUE")) or []
+        prev_len = len(existing_col_a)
+        new_len = len(rows_out)
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A1:{last_col}{new_len}",
+                values=rows_out,
+                value_input_option=value_input_option,
+            )
+        )
+        if prev_len > new_len:
+            _retry_on_quota(lambda: ws.batch_clear([f"A{new_len + 1}:{last_col}{prev_len}"]))
+
     def push_typo_services_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
         if not main_table:
             return 0
-        items = cache_db.get_typo_services()
-        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
-        ws = self.ensure_typo_services_sheet(sh)
-        rows_out: List[List[Any]] = [self.TYPO_SERVICES_HEADERS]
-        for it in items:
-            rows_out.append(
-                [
-                    str(it.get("category") or ""),
-                    str(it.get("name") or ""),
-                    str(it.get("unit") or "шт"),
-                    str(int(it.get("price") or 0)),
-                ]
-            )
-        ws.clear()
-        _retry_on_quota(
-            lambda: ws.update(
-                range_name=f"A1:D{len(rows_out)}",
-                values=rows_out,
-                value_input_option="USER_ENTERED",
-            )
-        )
-        return len(items)
+        with self._lock:
+            items = cache_db.get_typo_services()
+            sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+            ws = self.ensure_typo_services_sheet(sh)
+            rows_out: List[List[Any]] = [self.TYPO_SERVICES_HEADERS]
+            for it in items:
+                rows_out.append(
+                    [
+                        str(it.get("category") or ""),
+                        str(it.get("name") or ""),
+                        str(it.get("unit") or "шт"),
+                        str(int(it.get("price") or 0)),
+                    ]
+                )
+            needed = max(len(rows_out) + 20, 100)
+            if ws.row_count < needed:
+                _retry_on_quota(lambda: ws.resize(rows=needed, cols=len(self.TYPO_SERVICES_HEADERS)))
+            self._safe_overwrite_sheet_table(ws, "D", rows_out, value_input_option="USER_ENTERED")
+            return len(items)
 
     def sync_typo_services_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
         if not main_table:
@@ -1542,63 +1564,108 @@ class SheetsClient:
             )
             return ws
 
+    @staticmethod
+    def _parse_typo_order_rows(values: List[List[str]]) -> List[Dict[str, Any]]:
+        from app.typo_data import normalize_typo_status
+
+        parsed: List[Dict[str, Any]] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 18 - len(row))
+            uid = padded[0].strip()
+            if not uid:
+                continue
+            try:
+                onum = int(re.sub(r"[^0-9]", "", padded[1]) or "0")
+            except ValueError:
+                onum = 0
+            try:
+                uts = float(padded[15].strip() or "0")
+            except ValueError:
+                uts = 0.0
+            parsed.append(
+                {
+                    "order_uid": uid,
+                    "order_num": onum,
+                    "client": padded[2].strip(),
+                    "phone": padded[3].strip(),
+                    "urgent": padded[4].strip().lower() in ("да", "1", "true", "yes", "+"),
+                    "status": normalize_typo_status(padded[5]),
+                    "items_json": padded[6].strip() or "[]",
+                    "files_json": padded[7].strip() or "[]",
+                    "comment": padded[8].strip(),
+                    "created_by_uid": padded[9].strip(),
+                    "created_by_name": padded[10].strip(),
+                    "created_by_avatar": padded[11].strip() or "cap_master",
+                    "created_at": padded[12].strip(),
+                    "updated_by_name": padded[13].strip(),
+                    "updated_at": padded[14].strip(),
+                    "updated_ts": uts,
+                    "history_json": padded[16].strip() or "[]",
+                    "deleted": padded[17].strip().lower() in ("1", "да", "true", "yes"),
+                }
+            )
+        return parsed
+
     def push_typo_orders_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
         from app.typo_data import TYPO_STATUS_LABELS, parse_json_list
 
         if not main_table:
             return 0
-        orders = cache_db.get_typo_orders(include_deleted=True, limit=400)
-        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
-        ws = self.ensure_typo_orders_sheet(sh)
+        with self._lock:
+            sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+            ws = self.ensure_typo_orders_sheet(sh)
 
-        rows_out: List[List[Any]] = [self.TYPO_ORDERS_HEADERS]
-        for o in sorted(orders, key=lambda x: int(x.get("order_num") or 0)):
-            # Strip PC-specific local_path before pushing to Google Sheets
-            files_clean = []
-            for f in parse_json_list(o.get("files_json")):
-                fc = dict(f)
-                fc.pop("local_path", None)
-                files_clean.append(fc)
+            # Merge any newer remote orders first so two PCs working offline/in parallel NEVER overwrite each other!
+            try:
+                remote_vals = _retry_on_quota(lambda: ws.get("A2:R", value_render_option="FORMATTED_VALUE")) or []
+                if remote_vals:
+                    remote_parsed = self._parse_typo_order_rows(remote_vals)
+                    if remote_parsed:
+                        cache_db.merge_remote_typo_orders(remote_parsed)
+            except Exception as merge_exc:
+                _LOG.warning("Не удалось предварительно слить Типографию перед выгрузкой: %s", merge_exc)
 
-            st_code = str(o.get("status") or "new")
-            rows_out.append(
-                [
-                    str(o.get("order_uid") or ""),
-                    str(int(o.get("order_num") or 0)),
-                    str(o.get("client") or ""),
-                    str(o.get("phone") or ""),
-                    "Да" if o.get("urgent") else "",
-                    TYPO_STATUS_LABELS.get(st_code, "Новый"),
-                    str(o.get("items_json") or "[]"),
-                    json.dumps(files_clean, ensure_ascii=False),
-                    str(o.get("comment") or ""),
-                    str(o.get("created_by_uid") or ""),
-                    str(o.get("created_by_name") or ""),
-                    str(o.get("created_by_avatar") or "cap_master"),
-                    str(o.get("created_at") or ""),
-                    str(o.get("updated_by_name") or ""),
-                    str(o.get("updated_at") or ""),
-                    str(float(o.get("updated_ts") or 0.0)),
-                    str(o.get("history_json") or "[]"),
-                    "1" if o.get("deleted") else "",
-                ]
-            )
+            orders = cache_db.get_typo_orders(include_deleted=True, limit=400)
+            rows_out: List[List[Any]] = [self.TYPO_ORDERS_HEADERS]
+            for o in sorted(orders, key=lambda x: int(x.get("order_num") or 0)):
+                files_clean = []
+                for f in parse_json_list(o.get("files_json")):
+                    fc = dict(f)
+                    fc.pop("local_path", None)
+                    files_clean.append(fc)
 
-        needed = max(len(rows_out) + 50, 200)
-        if ws.row_count < needed:
-            ws.resize(rows=needed, cols=len(self.TYPO_ORDERS_HEADERS))
-        elif ws.col_count < len(self.TYPO_ORDERS_HEADERS):
-            ws.resize(rows=ws.row_count, cols=len(self.TYPO_ORDERS_HEADERS))
+                st_code = str(o.get("status") or "new")
+                rows_out.append(
+                    [
+                        str(o.get("order_uid") or ""),
+                        str(int(o.get("order_num") or 0)),
+                        str(o.get("client") or ""),
+                        str(o.get("phone") or ""),
+                        "Да" if o.get("urgent") else "",
+                        TYPO_STATUS_LABELS.get(st_code, "Новый"),
+                        str(o.get("items_json") or "[]"),
+                        json.dumps(files_clean, ensure_ascii=False),
+                        str(o.get("comment") or ""),
+                        str(o.get("created_by_uid") or ""),
+                        str(o.get("created_by_name") or ""),
+                        str(o.get("created_by_avatar") or "cap_master"),
+                        str(o.get("created_at") or ""),
+                        str(o.get("updated_by_name") or ""),
+                        str(o.get("updated_at") or ""),
+                        str(float(o.get("updated_ts") or 0.0)),
+                        str(o.get("history_json") or "[]"),
+                        "1" if o.get("deleted") else "",
+                    ]
+                )
 
-        ws.clear()
-        _retry_on_quota(
-            lambda: ws.update(
-                range_name=f"A1:R{len(rows_out)}",
-                values=rows_out,
-                value_input_option="RAW",
-            )
-        )
-        return len(orders)
+            needed = max(len(rows_out) + 50, 200)
+            if ws.row_count < needed:
+                _retry_on_quota(lambda: ws.resize(rows=needed, cols=len(self.TYPO_ORDERS_HEADERS)))
+            elif ws.col_count < len(self.TYPO_ORDERS_HEADERS):
+                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(self.TYPO_ORDERS_HEADERS)))
+
+            self._safe_overwrite_sheet_table(ws, "R", rows_out, value_input_option="RAW")
+            return len(orders)
 
     def sync_typo_orders_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
         from app.typo_data import normalize_typo_status
@@ -2050,6 +2117,10 @@ class SheetsClient:
         _retry_on_quota(lambda: ws.delete_rows(row_num))
 
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
+        with self._lock:
+            return self._flush_pending_ops_locked(cache_db)
+
+    def _flush_pending_ops_locked(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         self.last_flushed_file_ids = set()
         ops = cache_db.get_pending_ops()
         if not ops:
@@ -2168,8 +2239,26 @@ class SheetsClient:
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1
             except Exception as exc:
+                err_txt = str(exc)
+                status = _extract_api_status(exc)
+                low_err = err_txt.lower()
+                is_transient = (
+                    status in (0, 429, 500, 502, 503, 504)
+                    and not isinstance(exc, (ValueError, KeyError, TypeError))
+                    and ("worksheetnotfound" not in low_err)
+                    and ("exceeds grid limits" not in low_err)
+                )
+                _LOG.warning("Ошибка отправки pending_op #%s (%s): %s", op["id"], op_type, err_txt)
+                if is_transient:
+                    remaining = cache_db.count_pending_ops()
+                    return flushed, remaining, err_txt
+                attempts = cache_db.record_pending_op_failure(op["id"], err_txt)
+                if attempts >= 5:
+                    _LOG.error("Удаляем заблокированную операцию #%s (%s) после %d неудачных попыток: %s", op["id"], op_type, attempts, err_txt)
+                    cache_db.delete_pending_op(op["id"])
+                    continue
                 remaining = cache_db.count_pending_ops()
-                return flushed, remaining, str(exc)
+                return flushed, remaining, err_txt
 
         for sid, sname in deleted_sheets:
             tbl = tables_by_id.get(sid)

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QTabBar,
     QTableView,
     QToolButton,
@@ -43,6 +44,7 @@ from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
 from app.info_dialog import InfoDialog
+from app.logger import get_logger
 from app.paths import get_app_dir, get_chat_sound_wav, get_icon_ico, get_icon_png, get_typo_sound_wav
 from app.price_tab import PriceTab
 from app.printers_tab import PrintersSearchTab, PrintersTab
@@ -531,6 +533,13 @@ class MainWindow(QMainWindow):
         self._handling_tab_move: bool = False
         self._pending_update_path: str = ""
         self._restart_triggered: bool = False
+        self._really_quit: bool = False
+        self._tray_hint_shown: bool = False
+        self._tray_icon: Optional[QSystemTrayIcon] = None
+        self._tray_menu: Optional[QMenu] = None
+        self._last_tray_alert_kind: str = ""
+        self._last_tray_alert_peer_uid: str = ""
+        self._log = get_logger("main_window")
         self._search_prefs: Dict[str, Any] = config.get_table_prefs("search", is_search=True)
 
         self._base_app_icon: QIcon = self._load_base_app_icon()
@@ -564,6 +573,7 @@ class MainWindow(QMainWindow):
         self._search_debounce.timeout.connect(self._run_search)
 
         self._build_ui()
+        self._setup_tray_icon()
         self._apply_search_prefs(self._search_prefs)
         self._rebuild_tabs()
         if self.pages_stack.currentWidget() is self.search_page:
@@ -1142,6 +1152,7 @@ class MainWindow(QMainWindow):
 
     def _restart_for_ui_scale(self) -> None:
         self._restart_triggered = True
+        self._really_quit = True
         try:
             self.close()
         except Exception:
@@ -1929,6 +1940,13 @@ class MainWindow(QMainWindow):
                 QApplication.alert(self, 0)
             except Exception:
                 pass
+            if not self.isVisible() or self.isMinimized() or not self.isActiveWindow():
+                self._show_tray_notification(
+                    title=f"Чат: {peer_name}",
+                    message=preview,
+                    kind="chat",
+                    peer_uid=peer_uid,
+                )
 
         self._refresh_online_avatars()
 
@@ -2201,6 +2219,12 @@ class MainWindow(QMainWindow):
             self._typo_unread_last_client = client
             self._typo_unread_urgent = self._typo_unread_urgent or is_urgent
             self._update_all_alert_indicators()
+            if not self.isVisible() or self.isMinimized() or not self.isActiveWindow():
+                self._show_tray_notification(
+                    title=f"Типография: {urg_txt}заказ №{num}",
+                    message=f"{client or 'Клиент'} (от {sender})",
+                    kind="typo",
+                )
 
     def _clear_typo_alert(self) -> None:
         self._typo_unread_count = 0
@@ -2230,6 +2254,10 @@ class MainWindow(QMainWindow):
             self._style_typo_alert_status_btn(self._unread_pulse_phase)
         if self._typo_unread_count > 0:
             self._update_typo_tab_alert_visual()
+        if self._tray_icon is not None and self._tray_icon.isVisible():
+            ic = self._alert_app_icon if (self._unread_pulse_phase % 2 == 0) else self._base_app_icon
+            if not ic.isNull():
+                self._tray_icon.setIcon(ic)
 
     def _update_all_alert_indicators(self) -> None:
         chat_cnt = int(self._chat_unread_total or 0)
@@ -2278,6 +2306,7 @@ class MainWindow(QMainWindow):
                 app_inst = QApplication.instance()
                 if app_inst is not None:
                     app_inst.setWindowIcon(self._base_app_icon)
+        self._refresh_tray_visual()
 
     def _update_unread_indicators(self, unread_map: Dict[str, int]) -> None:
         self._chat_unread_total = sum(int(v or 0) for v in (unread_map or {}).values())
@@ -3004,6 +3033,11 @@ class MainWindow(QMainWindow):
         ok, msg = apply_update_and_restart(self._pending_update_path)
         if ok:
             self._restart_triggered = True
+            self._really_quit = True
+            try:
+                self.close()
+            except Exception:
+                pass
             QApplication.quit()
             QTimer.singleShot(450, lambda: os._exit(0))
         else:
@@ -3023,7 +3057,132 @@ class MainWindow(QMainWindow):
         ):
             self._clear_typo_alert()
 
+    def has_active_tray(self) -> bool:
+        return bool(self._tray_icon is not None and self._tray_icon.isVisible())
+
+    def _setup_tray_icon(self) -> None:
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            icon = self._base_app_icon if not self._base_app_icon.isNull() else self.windowIcon()
+            tray = QSystemTrayIcon(icon, self)
+            tray.setToolTip(f"{APP_NAME} v{APP_VERSION}")
+
+            menu = QMenu(self)
+            act_open = menu.addAction("Открыть Х-Сервис")
+            f_bold = act_open.font()
+            f_bold.setBold(True)
+            act_open.setFont(f_bold)
+            act_open.triggered.connect(self.restore_from_tray)
+
+            act_sync = menu.addAction("Синхронизировать сейчас")
+            act_sync.triggered.connect(lambda: self._start_sync(silent=False))
+
+            menu.addSeparator()
+            act_quit = menu.addAction("Выход")
+            act_quit.triggered.connect(self.quit_application)
+
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._on_tray_activated)
+            tray.messageClicked.connect(self._on_tray_message_clicked)
+            tray.show()
+
+            self._tray_menu = menu
+            self._tray_icon = tray
+
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.setQuitOnLastWindowClosed(False)
+                if hasattr(app_inst, "commitDataRequest"):
+                    try:
+                        app_inst.commitDataRequest.connect(lambda _sm: setattr(self, "_really_quit", True))
+                    except Exception:
+                        pass
+            self._refresh_tray_visual()
+        except Exception as exc:
+            self._log.warning("Не удалось инициализировать системный трей: %s", exc)
+            self._tray_icon = None
+
+    def _refresh_tray_visual(self) -> None:
+        if self._tray_icon is None or not self._tray_icon.isVisible():
+            return
+        total = int(self._chat_unread_total or 0) + int(self._typo_unread_count or 0)
+        ic = self._alert_app_icon if (total > 0 and not self._alert_app_icon.isNull()) else self._base_app_icon
+        if not ic.isNull():
+            self._tray_icon.setIcon(ic)
+        parts = [f"{APP_NAME} v{APP_VERSION}"]
+        if self._chat_unread_total > 0:
+            parts.append(f"Чат: {self._chat_unread_total}")
+        if self._typo_unread_count > 0:
+            parts.append(f"Типография: {self._typo_unread_count}")
+        if total == 0:
+            parts.append("Онлайн" if self._is_online else "Офлайн")
+        self._tray_icon.setToolTip("  •  ".join(parts))
+
+    def _show_tray_notification(self, title: str, message: str, kind: str = "", peer_uid: str = "") -> None:
+        if self._tray_icon is None or not self._tray_icon.isVisible():
+            return
+        self._last_tray_alert_kind = kind
+        self._last_tray_alert_peer_uid = peer_uid
+        try:
+            msg_icon_ns = getattr(QSystemTrayIcon, "MessageIcon", QSystemTrayIcon)
+            info_ic = getattr(msg_icon_ns, "Information", 1)
+            self._tray_icon.showMessage(str(title or APP_NAME), str(message or ""), info_ic, 5000)
+        except Exception:
+            pass
+
+    def _on_tray_activated(self, reason) -> None:
+        act_ns = getattr(QSystemTrayIcon, "ActivationReason", QSystemTrayIcon)
+        trigger_v = getattr(act_ns, "Trigger", None)
+        dbl_v = getattr(act_ns, "DoubleClick", None)
+        if reason in (trigger_v, dbl_v):
+            self.restore_from_tray()
+
+    def _on_tray_message_clicked(self) -> None:
+        self.restore_from_tray()
+        if self._last_tray_alert_kind == "chat":
+            uid = self._last_tray_alert_peer_uid
+            if uid:
+                for p in self._online_peers:
+                    if str(p.get("uid") or "") == uid:
+                        self._open_chat_with_peer(dict(p), online=True)
+                        return
+            self._open_first_unread_chat()
+        elif self._last_tray_alert_kind == "typo":
+            self._open_typo_from_alert()
+
+    def restore_from_tray(self) -> None:
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_application(self) -> None:
+        self._really_quit = True
+        self.close()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()
+
     def closeEvent(self, event) -> None:
+        # Minimize to system tray on X button if enabled (unless exiting via tray menu, restart, or OS shutdown)
+        if (
+            not self._really_quit
+            and not self._restart_triggered
+            and bool(self.config.get("minimize_to_tray", True))
+            and self.has_active_tray()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._show_tray_notification(
+                    APP_NAME,
+                    "Программа свернулась в системный трей и продолжает принимать сообщения и заказы.",
+                )
+            return
+
         if getattr(self, "_lan_presence", None) is not None:
             self._lan_presence.stop()
         if getattr(self, "_lan_chat", None) is not None:
@@ -3033,6 +3192,21 @@ class MainWindow(QMainWindow):
                 cw.close()
             except Exception:
                 pass
+
+        # Wait briefly for any in-flight sync/network QThread so pending_ops & cache.db never get half-written
+        for w in list(self._workers):
+            try:
+                if w is not None and w.isRunning():
+                    w.wait(4000)
+            except Exception:
+                pass
+
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
+
         # Flush any pending column-width debounces across all tables & Price tab
         search_flush = getattr(self.search_table.horizontalHeader(), "_flush_column_widths", None)
         if callable(search_flush):
@@ -3048,17 +3222,18 @@ class MainWindow(QMainWindow):
         norm = self.normalGeometry()
         is_max = self.isMaximized()
         geom_rect = norm if (is_max and norm.width() >= 920 and norm.height() >= 600) else self.geometry()
-        self.config.set(
-            "window_geometry",
-            {
-                "x": int(geom_rect.x()),
-                "y": int(geom_rect.y()),
-                "width": int(geom_rect.width()),
-                "height": int(geom_rect.height()),
-                "maximized": is_max,
-            },
-            autosave=False,
-        )
+        if geom_rect.width() >= 600 and geom_rect.height() >= 400:
+            self.config.set(
+                "window_geometry",
+                {
+                    "x": int(geom_rect.x()),
+                    "y": int(geom_rect.y()),
+                    "width": int(geom_rect.width()),
+                    "height": int(geom_rect.height()),
+                    "maximized": is_max,
+                },
+                autosave=False,
+            )
         cur_tab_key = self._tab_key_for_widget(self.pages_stack.currentWidget())
         if cur_tab_key:
             self.config.set("last_active_tab", cur_tab_key, autosave=False)
@@ -3068,3 +3243,6 @@ class MainWindow(QMainWindow):
         if self._pending_update_path and not self._restart_triggered:
             apply_update_silently_on_exit(self._pending_update_path)
         event.accept()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()

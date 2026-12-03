@@ -83,6 +83,12 @@ def get_backups_dir() -> Path:
     return get_app_dir() / "backups"
 
 
+def get_logs_dir() -> Path:
+    d = get_app_dir() / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def get_chat_files_dir() -> Path:
     d = get_app_dir() / "chat_files"
     d.mkdir(parents=True, exist_ok=True)

@@ -11,7 +11,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, Signal
 
+from app.logger import get_logger
 from app.paths import get_chat_files_dir, get_typo_files_dir, get_typo_order_dir
+
+_LOG = get_logger("lan_chat")
 
 DEFAULT_CHAT_PORT = 48732
 MAX_HEADER_BYTES = 65536
@@ -371,10 +374,21 @@ class LanChatService(QObject):
                             break
             if fpath is None and req_name:
                 root_dir = get_typo_files_dir()
-                for cand in root_dir.rglob(req_name):
-                    if cand.is_file():
-                        fpath = cand
-                        break
+                try:
+                    date_dirs = sorted(
+                        (d for d in root_dir.iterdir() if d.is_dir()),
+                        key=lambda p: p.name,
+                        reverse=True,
+                    )[:21]
+                    for dd in date_dirs:
+                        for cand in dd.rglob(req_name):
+                            if cand.is_file():
+                                fpath = cand
+                                break
+                        if fpath is not None:
+                            break
+                except Exception as exc:
+                    _LOG.debug("Ошибка поиска файла типографии %s: %s", req_name, exc)
 
         if fpath is None or not fpath.is_file():
             err_hdr = json.dumps(
@@ -437,27 +451,32 @@ class LanChatService(QObject):
         packet["sender_avatar"] = self._avatar
         hdr_bytes = json.dumps(packet, ensure_ascii=False).encode("utf-8")
 
-        def _worker() -> None:
-            for ip, port in targets:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        def _send_one(ip: str, port: int) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(1.5)
+                sock.connect((ip, port))
+                sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                sock.sendall(hdr_bytes)
                 try:
-                    sock.settimeout(3.5)
-                    sock.connect((ip, port))
-                    sock.sendall(struct.pack("!I", len(hdr_bytes)))
-                    sock.sendall(hdr_bytes)
-                    try:
-                        sock.recv(64)
-                    except Exception:
-                        pass
+                    sock.recv(64)
                 except Exception:
                     pass
-                finally:
-                    try:
-                        sock.close()
-                    except Exception:
-                        pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
-        threading.Thread(target=_worker, name="LanTypoBroadcast", daemon=True).start()
+        for ip, port in targets:
+            threading.Thread(
+                target=_send_one,
+                args=(ip, port),
+                name="LanTypoBroadcast",
+                daemon=True,
+            ).start()
 
     def download_typo_file_async(
         self,
