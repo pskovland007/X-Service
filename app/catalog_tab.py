@@ -1,9 +1,12 @@
-from typing import Any, Dict, List
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -13,6 +16,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -22,20 +28,244 @@ from PySide6.QtWidgets import (
 from app.cache_db import CacheDB
 from app.config import AppConfig
 
+_PART_TO_PRICE_KEY: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("Барабан", "drum", ("барабан", "фотовал", "drum")),
+    ("Ракель", "blade", ("ракел", "blade")),
+    ("Ролик заряда", "pcr", ("ролик заряда", "вал заряда", "pcr")),
+    ("Дозирующее", "doctor", ("дозир", "доз.", "doctor")),
+    ("Магнитный вал", "mag_roller", ("магнит", "mag")),
+    ("Чип", "chip", ("чип", "chip")),
+]
+
+
+def _norm_key(s: str) -> str:
+    return re.sub(r"[^a-zа-я0-9]+", "", str(s or "").lower())
+
+
+def _model_tokens(s: str) -> List[str]:
+    raw = str(s or "").lower()
+    toks = re.findall(r"[a-zа-я0-9]+", raw)
+    stop = {
+        "hp", "canon", "kyocera", "samsung", "xerox", "brother", "pantum", "ricoh", "lexmark", "oki", "epson",
+        "tk", "ce", "cf", "cb", "q", "mlt", "pc", "tl", "tn", "dr", "cartridge", "картридж",
+    }
+    return [t for t in toks if len(t) >= 2 and t not in stop]
+
+
+def _parse_repairs_json(raw: Any) -> Dict[str, Dict[str, Any]]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {}
+
+
+def find_matching_price_item(
+    model_name: str,
+    price_items: List[Dict[str, Any]],
+    manual_links: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """
+    Finds matching price_items entry for `model_name`.
+    Returns (item_or_None, is_manual_link).
+    """
+    if not model_name or not price_items:
+        return None, False
+
+    links = manual_links or {}
+    m_low = model_name.strip().lower()
+    linked_cart = str(links.get(m_low) or links.get(model_name.strip()) or "").strip()
+    if linked_cart:
+        lk_norm = _norm_key(linked_cart)
+        for it in price_items:
+            c_txt = str(it.get("cartridge") or "").strip()
+            if c_txt.lower() == linked_cart.lower() or _norm_key(c_txt) == lk_norm:
+                return it, True
+
+    m_norm = _norm_key(model_name)
+    m_toks = _model_tokens(model_name)
+
+    best_item: Optional[Dict[str, Any]] = None
+    best_score = 0
+
+    for it in price_items:
+        if str(it.get("category") or "") in ("repair_office", "repair_pc"):
+            continue
+        cart_txt = str(it.get("cartridge") or "").strip()
+        if not cart_txt:
+            continue
+        c_norm = _norm_key(cart_txt)
+        if not c_norm:
+            continue
+
+        if c_norm == m_norm:
+            return it, False
+
+        # Split aliases like "CE285A / 85A / 725"
+        aliases = [a.strip() for a in re.split(r"[/,;]+", cart_txt) if a.strip()]
+        for al in aliases:
+            al_norm = _norm_key(al)
+            if al_norm == m_norm:
+                return it, False
+            if len(m_norm) >= 3 and al_norm.endswith(m_norm) and len(al_norm) <= len(m_norm) + 3:
+                if 90 > best_score:
+                    best_score = 90
+                    best_item = it
+
+        if len(m_norm) >= 3 and (m_norm in c_norm or c_norm in m_norm):
+            if 75 > best_score:
+                best_score = 75
+                best_item = it
+                continue
+
+        if m_toks:
+            c_low = cart_txt.lower()
+            matched_toks = [t for t in m_toks if len(t) >= 3 and t in c_low]
+            if matched_toks and len(matched_toks) == len([t for t in m_toks if len(t) >= 3]):
+                sc = 60 + min(25, len(matched_toks) * 10)
+                if sc > best_score:
+                    best_score = sc
+                    best_item = it
+
+    return best_item, False
+
+
+class _NoFocusDelegate(QStyledItemDelegate):
+    """Eliminates the dotted/square focus frame drawn around the active cell on Windows 7 & 11."""
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        super().paint(painter, opt, index)
+
+
+class _PriceLinkPickerDialog(QDialog):
+    """Searchable picker to manually link a cartridge model in Catalog to a Price list row."""
+
+    def __init__(self, model_name: str, price_items: List[Dict[str, Any]], current_cart: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Привязать «{model_name}» к Прайсу")
+        self.resize(660, 460)
+        self._all_items = [
+            it for it in (price_items or [])
+            if str(it.get("category") or "") not in ("repair_office", "repair_pc")
+        ]
+        self._filtered: List[Dict[str, Any]] = []
+        self.selected_item: Optional[Dict[str, Any]] = None
+        self.clear_requested: bool = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        lbl = QLabel(
+            f"Выберите позицию из Прайса для модели <b>{model_name}</b> "
+            f"(будет использоваться в Справочниках и в Отчёте по клиенту):"
+        )
+        lbl.setWordWrap(True)
+        root.addWidget(lbl)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setFixedHeight(28)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setPlaceholderText("Поиск по модели, бренду или принтеру...")
+        self.search_edit.setText(current_cart or model_name)
+        self.search_edit.textChanged.connect(self._reload)
+        root.addWidget(self.search_edit)
+
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["Бренд", "Картридж в Прайсе", "Принтеры", "Заправка (₽)"])
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.setItemDelegate(_NoFocusDelegate(self.tbl))
+        self.tbl.doubleClicked.connect(self._accept_sel)
+
+        hdr = self.tbl.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        root.addWidget(self.tbl, 1)
+
+        bot = QHBoxLayout()
+        b_unlink = QPushButton("Сбросить привязку")
+        b_unlink.setFixedHeight(28)
+        b_unlink.clicked.connect(self._unlink)
+        b_cancel = QPushButton("Отмена")
+        b_cancel.setFixedHeight(28)
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("Привязать")
+        b_ok.setObjectName("PrimaryBtn")
+        b_ok.setFixedHeight(28)
+        b_ok.clicked.connect(self._accept_sel)
+        bot.addWidget(b_unlink)
+        bot.addStretch(1)
+        bot.addWidget(b_cancel)
+        bot.addWidget(b_ok)
+        root.addLayout(bot)
+
+        self._reload()
+
+    def _reload(self) -> None:
+        q = self.search_edit.text().strip().lower()
+        out = []
+        for it in self._all_items:
+            hay = " ".join(
+                [
+                    str(it.get("brand") or ""),
+                    str(it.get("cartridge") or ""),
+                    str(it.get("printers") or ""),
+                ]
+            ).lower()
+            if not q or q in hay:
+                out.append(it)
+        self._filtered = out
+        self.tbl.setRowCount(len(out))
+        for r, it in enumerate(out):
+            self.tbl.setItem(r, 0, QTableWidgetItem(str(it.get("brand") or "")))
+            self.tbl.setItem(r, 1, QTableWidgetItem(str(it.get("cartridge") or "")))
+            self.tbl.setItem(r, 2, QTableWidgetItem(str(it.get("printers") or "")))
+            rp = int(it.get("refill_price") or 0)
+            p_it = QTableWidgetItem(f"{rp} ₽" if rp > 0 else "—")
+            p_it.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            self.tbl.setItem(r, 3, p_it)
+        if out:
+            self.tbl.selectRow(0)
+
+    def _unlink(self) -> None:
+        self.clear_requested = True
+        self.selected_item = None
+        self.accept()
+
+    def _accept_sel(self) -> None:
+        row = self.tbl.currentRow()
+        if 0 <= row < len(self._filtered):
+            self.selected_item = self._filtered[row]
+            self.accept()
+
 
 class CatalogTab(QWidget):
     """
     Unified 3-panel 'Справочники' editor inside Settings:
-      - Lazy-initialized on first open + fast display cap (400 rows, expandable) for instant UI response
-      - 'Расходные материалы': Name + Category (Laser / Inkjet) only
-      - 'Картриджи': Model + Type + Per-cartridge consumable Price & COGS editor
-      - 'Работы (Принтеры)': Work name + Guide Price & COGS
-      - 'Клиенты': Ctrl/Shift multi-select, bulk delete & merge duplicates
+      - Clean no-focus-square table styling
+      - 'Картриджи': Merge duplicates (summing counts + records), Switch Laser/Inkjet,
+        Per-cartridge Price & COGS + Bidirectional link with Price list
+      - 'Клиенты': Merge duplicates (summing counts + records), bulk delete
+      - 'Расходные материалы', 'Тонеры', 'Работы (Принтеры)', 'Производители', 'Работы (Типография)'
     """
 
     catalog_changed = Signal()
     toners_changed = Signal()
     typo_services_changed = Signal()
+    price_changed = Signal()
 
     DEFAULT_DISPLAY_LIMIT = 400
 
@@ -66,6 +296,19 @@ class CatalogTab(QWidget):
         if not self._initialized_data:
             self._initialized_data = True
             self.refresh_all()
+
+    def _get_price_links(self) -> Dict[str, str]:
+        raw = self.config.get("model_price_links")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _set_price_link(self, model_name: str, price_cartridge: str) -> None:
+        links = self._get_price_links()
+        key = model_name.strip().lower()
+        if price_cartridge.strip():
+            links[key] = price_cartridge.strip()
+        else:
+            links.pop(key, None)
+        self.config.set("model_price_links", links)
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
@@ -131,7 +374,7 @@ class CatalogTab(QWidget):
         h_lay.setSpacing(2)
         ht = QLabel("Мультивыбор:")
         ht.setStyleSheet("font-weight: 700; font-size: 8.5pt; color: #7D6608; border: none; background: transparent;")
-        hb = QLabel("• Ctrl + клик — несколько строк\n• Shift + клик — диапазон\n• Удобно для массового удаления")
+        hb = QLabel("• Ctrl + клик — несколько строк\n• Shift + клик — диапазон\n• Удобно для объединения и удаления")
         hb.setWordWrap(True)
         hb.setStyleSheet("font-size: 8.2pt; color: #5D6D7E; border: none; background: transparent;")
         h_lay.addWidget(ht)
@@ -187,6 +430,7 @@ class CatalogTab(QWidget):
         self.table.horizontalHeader().setDefaultAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
+        self.table.setItemDelegate(_NoFocusDelegate(self.table))
         self.table.setStyleSheet(
             """
             QTableWidget {
@@ -197,9 +441,15 @@ class CatalogTab(QWidget):
                 gridline-color: #E5ECE9;
                 selection-background-color: #D4EFDF;
                 selection-color: #145A32;
+                outline: 0;
             }
             QTableWidget::item {
                 padding: 2px 8px;
+                border: none;
+            }
+            QTableWidget::item:focus {
+                outline: none;
+                border: none;
             }
             """
         )
@@ -211,7 +461,7 @@ class CatalogTab(QWidget):
         # ==================== RIGHT PANE: Contextual Editor & Actions ====================
         right_card = QFrame()
         right_card.setObjectName("CatRightPane")
-        right_card.setFixedWidth(274)
+        right_card.setFixedWidth(286)
         right_card.setStyleSheet(
             """
             QFrame#CatRightPane {
@@ -223,7 +473,7 @@ class CatalogTab(QWidget):
         )
         r_lay = QVBoxLayout(right_card)
         r_lay.setContentsMargins(12, 10, 12, 10)
-        r_lay.setSpacing(7)
+        r_lay.setSpacing(6)
 
         self.ed_header_lbl = QLabel("ДЕЙСТВИЯ")
         self.ed_header_lbl.setStyleSheet("font-size: 8.8pt; font-weight: 700; color: #1B4F72;")
@@ -231,28 +481,40 @@ class CatalogTab(QWidget):
 
         self.ed_sel_info = QLabel("Выберите строку или несколько (Ctrl / Shift)")
         self.ed_sel_info.setWordWrap(True)
-        self.ed_sel_info.setStyleSheet("font-size: 8.6pt; color: #566573;")
+        self.ed_sel_info.setStyleSheet("font-size: 8.5pt; color: #566573;")
         r_lay.addWidget(self.ed_sel_info)
 
         self.btn_del_sel = QPushButton("Удалить выбранные")
-        self.btn_del_sel.setFixedHeight(30)
+        self.btn_del_sel.setFixedHeight(28)
         self.btn_del_sel.setStyleSheet(
-            "QPushButton { background-color: #FDEDEC; color: #922B21; border: 1px solid #F1948A; font-weight: 600; }"
+            "QPushButton { background-color: #FDEDEC; color: #922B21; border: 1px solid #F1948A; font-weight: 600; border-radius: 5px; }"
             "QPushButton:hover { background-color: #FADBD8; }"
             "QPushButton:disabled { background-color: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
         )
         self.btn_del_sel.clicked.connect(self._delete_selected)
         r_lay.addWidget(self.btn_del_sel)
 
-        self.btn_ctx_bulk = QPushButton("Переключить Лазер ↔ Стр.")
-        self.btn_ctx_bulk.setFixedHeight(30)
-        self.btn_ctx_bulk.setStyleSheet(
-            "QPushButton { background-color: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; font-weight: 600; }"
+        # Dedicated Merge button for BOTH Cartridges & Clients!
+        self.btn_merge_sel = QPushButton("Объединить выбранные...")
+        self.btn_merge_sel.setFixedHeight(28)
+        self.btn_merge_sel.setToolTip("Объединить дубликаты в одно название с суммированием статистики")
+        self.btn_merge_sel.setStyleSheet(
+            "QPushButton { background-color: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; font-weight: 600; border-radius: 5px; }"
+            "QPushButton:hover { background-color: #D4EFDF; }"
+            "QPushButton:disabled { background-color: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
+        )
+        self.btn_merge_sel.clicked.connect(self._merge_selected_duplicates)
+        r_lay.addWidget(self.btn_merge_sel)
+
+        self.btn_switch_laser = QPushButton("Переключить Лазер ↔ Стр.")
+        self.btn_switch_laser.setFixedHeight(28)
+        self.btn_switch_laser.setStyleSheet(
+            "QPushButton { background-color: #EBF5FB; color: #1B4F72; border: 1px solid #85C1E9; font-weight: 600; border-radius: 5px; }"
             "QPushButton:hover { background-color: #D6EAF8; }"
             "QPushButton:disabled { background-color: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
         )
-        self.btn_ctx_bulk.clicked.connect(self._run_ctx_bulk_action)
-        r_lay.addWidget(self.btn_ctx_bulk)
+        self.btn_switch_laser.clicked.connect(self._toggle_selected_models_type)
+        r_lay.addWidget(self.btn_switch_laser)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -260,17 +522,17 @@ class CatalogTab(QWidget):
         r_lay.addWidget(sep)
 
         self.lbl_name = QLabel("Название:")
-        self.lbl_name.setStyleSheet("font-size: 8.8pt; font-weight: 600; color: #34495E;")
+        self.lbl_name.setStyleSheet("font-size: 8.6pt; font-weight: 600; color: #34495E;")
         self.ed_name = QLineEdit()
-        self.ed_name.setFixedHeight(28)
+        self.ed_name.setFixedHeight(27)
         self.ed_name.setPlaceholderText("Введите название...")
         r_lay.addWidget(self.lbl_name)
         r_lay.addWidget(self.ed_name)
 
         self.lbl_type = QLabel("Тип:")
-        self.lbl_type.setStyleSheet("font-size: 8.8pt; font-weight: 600; color: #34495E;")
+        self.lbl_type.setStyleSheet("font-size: 8.6pt; font-weight: 600; color: #34495E;")
         self.ed_type_combo = QComboBox()
-        self.ed_type_combo.setFixedHeight(28)
+        self.ed_type_combo.setFixedHeight(27)
         self.ed_type_combo.currentIndexChanged.connect(self._on_type_combo_changed)
         r_lay.addWidget(self.lbl_type)
         r_lay.addWidget(self.ed_type_combo)
@@ -281,17 +543,17 @@ class CatalogTab(QWidget):
         self.model_part_host.setStyleSheet("QWidget#CatModelPartHost { background: transparent; }")
         mp_lay = QVBoxLayout(self.model_part_host)
         mp_lay.setContentsMargins(0, 2, 0, 0)
-        mp_lay.setSpacing(4)
+        mp_lay.setSpacing(3)
         lbl_mp = QLabel("Расходник / услуга для этой модели:")
-        lbl_mp.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #1B4F72;")
+        lbl_mp.setStyleSheet("font-size: 8.4pt; font-weight: 600; color: #1B4F72;")
         self.ed_model_part_combo = QComboBox()
-        self.ed_model_part_combo.setFixedHeight(28)
+        self.ed_model_part_combo.setFixedHeight(27)
         self.ed_model_part_combo.currentTextChanged.connect(self._load_selected_model_part_price)
         mp_lay.addWidget(lbl_mp)
         mp_lay.addWidget(self.ed_model_part_combo)
         r_lay.addWidget(self.model_part_host)
 
-        # ---- Price & COGS inputs (visible in 'Картриджи' and 'Работы (Принтеры)' ONLY!) ----
+        # ---- Price & COGS inputs ----
         self.price_host = QWidget()
         self.price_host.setObjectName("CatPriceHost")
         self.price_host.setStyleSheet("QWidget#CatPriceHost { background: transparent; }")
@@ -300,24 +562,24 @@ class CatalogTab(QWidget):
         p_lay.setSpacing(8)
 
         c1 = QVBoxLayout()
-        c1.setSpacing(3)
+        c1.setSpacing(2)
         lp1 = QLabel("Цена (₽):")
-        lp1.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #145A32;")
+        lp1.setStyleSheet("font-size: 8.4pt; font-weight: 600; color: #145A32;")
         self.ed_price = QSpinBox()
         self.ed_price.setRange(0, 500000)
         self.ed_price.setSingleStep(50)
-        self.ed_price.setFixedHeight(28)
+        self.ed_price.setFixedHeight(27)
         c1.addWidget(lp1)
         c1.addWidget(self.ed_price)
 
         c2 = QVBoxLayout()
-        c2.setSpacing(3)
+        c2.setSpacing(2)
         lp2 = QLabel("Себестоим. (₽):")
-        lp2.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #7D6608;")
+        lp2.setStyleSheet("font-size: 8.4pt; font-weight: 600; color: #7D6608;")
         self.ed_cogs = QSpinBox()
         self.ed_cogs.setRange(0, 500000)
         self.ed_cogs.setSingleStep(50)
-        self.ed_cogs.setFixedHeight(28)
+        self.ed_cogs.setFixedHeight(27)
         c2.addWidget(lp2)
         c2.addWidget(self.ed_cogs)
 
@@ -325,7 +587,61 @@ class CatalogTab(QWidget):
         p_lay.addLayout(c2, 1)
         r_lay.addWidget(self.price_host)
 
-        # ---- Typography service fields: Category + Unit + Price (NO COGS!) ----
+        # ---- Price List Link & Sync Box (visible ONLY in 'Картриджи') ----
+        self.price_sync_box = QFrame()
+        self.price_sync_box.setObjectName("CatPriceSyncBox")
+        self.price_sync_box.setStyleSheet(
+            "QFrame#CatPriceSyncBox { background-color: #FFFFFF; border: 1px solid #D5E2DA; border-radius: 6px; }"
+        )
+        ps_lay = QVBoxLayout(self.price_sync_box)
+        ps_lay.setContentsMargins(8, 6, 8, 6)
+        ps_lay.setSpacing(5)
+
+        self.price_link_lbl = QLabel("Прайс: выберите модель")
+        self.price_link_lbl.setWordWrap(True)
+        self.price_link_lbl.setStyleSheet("font-size: 8.2pt; color: #34495E; background: transparent; border: none;")
+        ps_lay.addWidget(self.price_link_lbl)
+
+        ps_row1 = QHBoxLayout()
+        ps_row1.setSpacing(5)
+        self.btn_pull_price = QPushButton("← Из Прайса")
+        self.btn_pull_price.setFixedHeight(25)
+        self.btn_pull_price.setToolTip("Загрузить цены заправки и деталей из Прайса для этой модели")
+        self.btn_pull_price.setStyleSheet(
+            "QPushButton { background: #EBF5FB; color: #1B4F72; border: 1px solid #AED6F1; border-radius: 4px; font-size: 8.2pt; font-weight: 600; }"
+            "QPushButton:hover { background: #D6EAF8; }"
+            "QPushButton:disabled { background: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
+        )
+        self.btn_pull_price.clicked.connect(self._pull_from_price_list)
+
+        self.btn_push_price = QPushButton("В Прайс →")
+        self.btn_push_price.setFixedHeight(25)
+        self.btn_push_price.setToolTip("Сохранить цену из этого окна прямо в Прайс (или создать новую позицию в Прайсе)")
+        self.btn_push_price.setStyleSheet(
+            "QPushButton { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; border-radius: 4px; font-size: 8.2pt; font-weight: 600; }"
+            "QPushButton:hover { background: #D4EFDF; }"
+            "QPushButton:disabled { background: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
+        )
+        self.btn_push_price.clicked.connect(self._push_to_price_list)
+
+        ps_row1.addWidget(self.btn_pull_price, 1)
+        ps_row1.addWidget(self.btn_push_price, 1)
+        ps_lay.addLayout(ps_row1)
+
+        self.btn_link_price = QPushButton("Привязать к модели в Прайсе...")
+        self.btn_link_price.setFixedHeight(24)
+        self.btn_link_price.setToolTip("Указать вручную, какой строке Прайса соответствует этот картридж")
+        self.btn_link_price.setStyleSheet(
+            "QPushButton { background: #F8F9F9; color: #2C3E50; border: 1px solid #CFD8DC; border-radius: 4px; font-size: 8.1pt; }"
+            "QPushButton:hover { background: #EAECEE; }"
+            "QPushButton:disabled { color: #95A5A6; }"
+        )
+        self.btn_link_price.clicked.connect(self._link_model_to_price)
+        ps_lay.addWidget(self.btn_link_price)
+
+        r_lay.addWidget(self.price_sync_box)
+
+        # ---- Typography service fields ----
         self.typo_fields_host = QWidget()
         self.typo_fields_host.setObjectName("CatTypoFieldsHost")
         self.typo_fields_host.setStyleSheet("QWidget#CatTypoFieldsHost { background: transparent; }")
@@ -337,7 +653,7 @@ class CatalogTab(QWidget):
         lbl_tcat.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #34495E;")
         self.ed_typo_cat = QComboBox()
         self.ed_typo_cat.setEditable(True)
-        self.ed_typo_cat.setFixedHeight(28)
+        self.ed_typo_cat.setFixedHeight(27)
         tf_lay.addWidget(lbl_tcat)
         tf_lay.addWidget(self.ed_typo_cat)
 
@@ -345,24 +661,24 @@ class CatalogTab(QWidget):
         tu_row.setSpacing(8)
 
         uc1 = QVBoxLayout()
-        uc1.setSpacing(3)
+        uc1.setSpacing(2)
         lbl_tu = QLabel("Ед. изм.:")
         lbl_tu.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #34495E;")
         self.ed_typo_unit = QComboBox()
         self.ed_typo_unit.setEditable(True)
-        self.ed_typo_unit.setFixedHeight(28)
+        self.ed_typo_unit.setFixedHeight(27)
         self.ed_typo_unit.addItems(["шт", "стр", "лист", "экз", "компл", "м²", "усл"])
         uc1.addWidget(lbl_tu)
         uc1.addWidget(self.ed_typo_unit)
 
         uc2 = QVBoxLayout()
-        uc2.setSpacing(3)
+        uc2.setSpacing(2)
         lbl_tp = QLabel("Цена (₽):")
         lbl_tp.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: #145A32;")
         self.ed_typo_price = QSpinBox()
         self.ed_typo_price.setRange(0, 500000)
         self.ed_typo_price.setSingleStep(10)
-        self.ed_typo_price.setFixedHeight(28)
+        self.ed_typo_price.setFixedHeight(27)
         uc2.addWidget(lbl_tp)
         uc2.addWidget(self.ed_typo_price)
 
@@ -372,12 +688,12 @@ class CatalogTab(QWidget):
         self.typo_fields_host.setVisible(False)
         r_lay.addWidget(self.typo_fields_host)
 
-        # Summary of configured prices for the currently selected cartridge model
+        # Summary of configured prices
         self.model_prices_summary = QLabel("")
         self.model_prices_summary.setWordWrap(True)
         self.model_prices_summary.setStyleSheet(
-            "font-size: 8.2pt; color: #566573; background: #FFFFFF; "
-            "border: 1px solid #E5E8E8; border-radius: 5px; padding: 5px 7px;"
+            "font-size: 8pt; color: #566573; background: #FFFFFF; "
+            "border: 1px solid #E5E8E8; border-radius: 5px; padding: 4px 6px;"
         )
         self.model_prices_summary.setVisible(False)
         r_lay.addWidget(self.model_prices_summary)
@@ -386,11 +702,11 @@ class CatalogTab(QWidget):
         act_row.setSpacing(6)
         self.btn_add = QPushButton("+ Добавить")
         self.btn_add.setObjectName("PrimaryBtn")
-        self.btn_add.setFixedHeight(32)
+        self.btn_add.setFixedHeight(30)
         self.btn_add.clicked.connect(self._add_item)
 
         self.btn_save = QPushButton("Сохранить")
-        self.btn_save.setFixedHeight(32)
+        self.btn_save.setFixedHeight(30)
         self.btn_save.clicked.connect(self._save_selected_item)
 
         act_row.addWidget(self.btn_add, 1)
@@ -466,6 +782,31 @@ class CatalogTab(QWidget):
             self._populate_model_parts_combo(bool(self.ed_type_combo.currentData()))
             self._load_selected_model_part_price()
 
+    def _refresh_price_link_status(self, model_name: str) -> None:
+        if self._active_section != "models":
+            return
+        if not model_name:
+            self.price_link_lbl.setText("Прайс: выберите модель")
+            self.btn_pull_price.setEnabled(False)
+            self.btn_push_price.setEnabled(False)
+            self.btn_link_price.setEnabled(False)
+            return
+        items = self.cache_db.get_price_items()
+        matched, is_manual = find_matching_price_item(model_name, items, self._get_price_links())
+        self.btn_link_price.setEnabled(True)
+        self.btn_push_price.setEnabled(True)
+        if matched is not None:
+            tag = "привязано" if is_manual else "найдено"
+            rp = int(matched.get("refill_price") or 0)
+            rp_txt = f" • {rp} ₽" if rp > 0 else ""
+            self.price_link_lbl.setText(
+                f"<b>Прайс ({tag}):</b> {matched.get('brand') or ''} {matched.get('cartridge') or ''}{rp_txt}"
+            )
+            self.btn_pull_price.setEnabled(True)
+        else:
+            self.price_link_lbl.setText("<span style='color:#B9770E;'>В Прайсе не найдено — можно привязать или добавить</span>")
+            self.btn_pull_price.setEnabled(False)
+
     def _load_selected_model_part_price(self, *_args) -> None:
         if self._active_section != "models":
             return
@@ -476,6 +817,7 @@ class CatalogTab(QWidget):
         self.ed_price.setValue(int(vals.get("price") or 0))
         self.ed_cogs.setValue(int(vals.get("cogs") or 0))
         self._refresh_model_prices_summary(pmap)
+        self._refresh_price_link_status(model_nm)
 
     def _refresh_model_prices_summary(self, pmap: Dict[str, Dict[str, int]]) -> None:
         if self._active_section != "models":
@@ -490,7 +832,7 @@ class CatalogTab(QWidget):
             p = int(vals.get("price") or 0)
             c = int(vals.get("cogs") or 0)
             lines.append(f"<b>{nm}:</b> {p} ₽ (себ. {c} ₽)")
-        self.model_prices_summary.setText("<br>".join(lines[:6]) + ("<br>…" if len(lines) > 6 else ""))
+        self.model_prices_summary.setText("<br>".join(lines[:5]) + ("<br>…" if len(lines) > 5 else ""))
         self.model_prices_summary.setVisible(True)
 
     def _populate_typo_categories(self) -> None:
@@ -522,17 +864,18 @@ class CatalogTab(QWidget):
         self.ed_price.setValue(0)
         self.ed_cogs.setValue(0)
         self.ed_typo_price.setValue(0)
-        self.ed_typo_price.setValue(0)
         self.model_prices_summary.setVisible(False)
         self.typo_fields_host.setVisible(False)
+        self.price_sync_box.setVisible(sec == "models")
 
         if sec == "orgs":
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
             self.model_part_host.setVisible(False)
             self.price_host.setVisible(False)
-            self.btn_ctx_bulk.setVisible(True)
-            self.btn_ctx_bulk.setText("Объединить дубли...")
+            self.btn_merge_sel.setVisible(True)
+            self.btn_merge_sel.setText("Объединить дубли...")
+            self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Название организации / клиента...")
         elif sec == "models":
             self.lbl_type.setVisible(True)
@@ -546,11 +889,12 @@ class CatalogTab(QWidget):
             self._populate_model_parts_combo(False)
             self.model_part_host.setVisible(True)
             self.price_host.setVisible(True)
-            self.btn_ctx_bulk.setVisible(True)
-            self.btn_ctx_bulk.setText("Переключить Лазер ↔ Стр.")
+            self.btn_merge_sel.setVisible(True)
+            self.btn_merge_sel.setText("Объединить дубли...")
+            self.btn_switch_laser.setVisible(True)
             self.ed_name.setPlaceholderText("Например: HP 85A или PG-445...")
+            self._refresh_price_link_status("")
         elif sec == "parts":
-            # ONLY Name + Category (Laser / Inkjet), NO Price/COGS!
             self.lbl_type.setVisible(True)
             self.lbl_type.setText("Принадлежность:")
             self.ed_type_combo.setVisible(True)
@@ -561,14 +905,16 @@ class CatalogTab(QWidget):
             self.ed_type_combo.blockSignals(False)
             self.model_part_host.setVisible(False)
             self.price_host.setVisible(False)
-            self.btn_ctx_bulk.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Например: Барабан, Ракель...")
         elif sec == "printer_works":
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
             self.model_part_host.setVisible(False)
             self.price_host.setVisible(True)
-            self.btn_ctx_bulk.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Например: ТО, Замена печки...")
         elif sec == "typo_services":
             self.lbl_type.setVisible(False)
@@ -576,16 +922,26 @@ class CatalogTab(QWidget):
             self.model_part_host.setVisible(False)
             self.price_host.setVisible(False)
             self.typo_fields_host.setVisible(True)
-            self.btn_ctx_bulk.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
             self._populate_typo_categories()
             self.ed_typo_unit.setCurrentText("шт")
             self.ed_name.setPlaceholderText("Например: Ч/Б печать А4, Ламинация А4...")
+        elif sec == "part_brands":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
+            self.price_host.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
+            self.ed_name.setPlaceholderText("Например: CET, Hi-Black, Ориг....")
         else:
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
             self.model_part_host.setVisible(False)
             self.price_host.setVisible(False)
-            self.btn_ctx_bulk.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Название тонера...")
 
     def refresh_all(self) -> None:
@@ -612,16 +968,20 @@ class CatalogTab(QWidget):
             if k in self._sec_badges:
                 self._sec_badges[k].setText(f"{v:,}".replace(",", " "))
 
-    def _format_model_price_col(self, model_name: str) -> str:
+    def _format_model_price_col(self, model_name: str, price_items: Optional[List[Dict[str, Any]]] = None, links: Optional[Dict[str, str]] = None) -> str:
         pmap = self.config.get_model_part_prices(model_name)
-        if not pmap:
-            return "—"
-        if "Заправка" in pmap:
-            z = pmap["Заправка"]
-            base = f"{z['price']} / {z['cogs']} ₽"
-            extra = len(pmap) - 1
-            return f"{base} (+{extra})" if extra > 0 else base
-        return f"Задано: {len(pmap)}"
+        if pmap:
+            if "Заправка" in pmap:
+                z = pmap["Заправка"]
+                base = f"{z['price']} / {z['cogs']} ₽"
+                extra = len(pmap) - 1
+                return f"{base} (+{extra})" if extra > 0 else base
+            return f"Задано: {len(pmap)}"
+        if price_items is not None:
+            matched, _m = find_matching_price_item(model_name, price_items, links)
+            if matched is not None and int(matched.get("refill_price") or 0) > 0:
+                return f"Прайс: {int(matched['refill_price'])} ₽"
+        return "—"
 
     def _populate_table(self) -> None:
         sec = self._active_section
@@ -638,15 +998,18 @@ class CatalogTab(QWidget):
         elif sec == "models":
             all_m = self.cache_db.get_all_models_with_counts(by_frequency=True)
             total_cnt = len(all_m)
+            price_items = self.cache_db.get_price_items()
+            links = self._get_price_links()
             for mod, is_ink, cnt in all_m:
                 if not q or q in mod.lower():
                     rows.append({
                         "name": mod,
                         "is_inkjet": bool(is_ink),
                         "col2": "Струйный" if is_ink else "Лазерный",
-                        "col3": self._format_model_price_col(mod),
+                        "col3": "",
                         "col4": str(cnt),
                     })
+            # Compute price column only for visible rows below for instant speed!
             headers = ["Модель картриджа", "Тип", "Цена / Себест.", "Записей"]
         elif sec == "parts":
             r_parts = list(self.config.get("repair_parts") or [])
@@ -667,6 +1030,13 @@ class CatalogTab(QWidget):
                     pr = self.config.get_item_pricing("printer_work_prices", nm)
                     rows.append({"name": nm, "price": pr["price"], "cogs": pr["cogs"]})
             headers = ["Работа (Принтеры)", "Цена (₽)", "Себест. (₽)"]
+        elif sec == "part_brands":
+            brands = list(self.config.get("part_brands") or ["Ориг.", "CET", "Hi-Black"])
+            total_cnt = len(brands)
+            for nm in brands:
+                if not q or q in nm.lower():
+                    rows.append({"name": nm})
+            headers = ["Производитель комплектующих"]
         elif sec == "typo_services":
             try:
                 self.cache_db.ensure_default_typo_services_seeded()
@@ -697,6 +1067,12 @@ class CatalogTab(QWidget):
         matched_cnt = len(rows)
         truncated = (not q) and (not self._show_all_rows) and (matched_cnt > self.DEFAULT_DISPLAY_LIMIT)
         visible_rows = rows[: self.DEFAULT_DISPLAY_LIMIT] if truncated else rows
+
+        if sec == "models":
+            p_items = self.cache_db.get_price_items()
+            p_links = self._get_price_links()
+            for r_obj in visible_rows:
+                r_obj["col3"] = self._format_model_price_col(r_obj["name"], p_items, p_links)
 
         self._current_rows = visible_rows
         self.table.setUpdatesEnabled(False)
@@ -778,11 +1154,8 @@ class CatalogTab(QWidget):
             self.ed_sel_info.setText("Выберите строку или несколько (Ctrl / Shift)")
 
         sec = self._active_section
-        if sec == "orgs":
-            self.btn_ctx_bulk.setEnabled(cnt >= 2)
-        elif sec == "models":
-            self.btn_ctx_bulk.setEnabled(cnt >= 1)
-
+        self.btn_merge_sel.setEnabled(cnt >= 2 and sec in ("orgs", "models"))
+        self.btn_switch_laser.setEnabled(cnt >= 1 and sec == "models")
         self.btn_save.setEnabled(cnt == 1)
 
         if cnt == 1:
@@ -808,6 +1181,167 @@ class CatalogTab(QWidget):
                 self.ed_typo_price.setValue(int(row.get("price") or 0))
         elif sec == "models":
             self.model_prices_summary.setVisible(False)
+            self._refresh_price_link_status("")
+
+    def _link_model_to_price(self) -> None:
+        model_nm = self.ed_name.text().strip()
+        if not model_nm:
+            return
+        items = self.cache_db.get_price_items()
+        cur_matched, _ = find_matching_price_item(model_nm, items, self._get_price_links())
+        cur_cart = str((cur_matched or {}).get("cartridge") or "")
+        dlg = _PriceLinkPickerDialog(model_nm, items, current_cart=cur_cart, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dlg.clear_requested:
+            self._set_price_link(model_nm, "")
+        elif dlg.selected_item is not None:
+            self._set_price_link(model_nm, str(dlg.selected_item.get("cartridge") or ""))
+        self._refresh_price_link_status(model_nm)
+        self._populate_table()
+        for r_i, r_obj in enumerate(self._current_rows):
+            if r_obj["name"].lower() == model_nm.lower():
+                self.table.selectRow(r_i)
+                break
+        self.catalog_changed.emit()
+
+    def _pull_from_price_list(self) -> None:
+        model_nm = self.ed_name.text().strip()
+        if not model_nm:
+            return
+        items = self.cache_db.get_price_items()
+        matched, _ = find_matching_price_item(model_nm, items, self._get_price_links())
+        if matched is None:
+            QMessageBox.information(
+                self,
+                "Прайс",
+                f"Модель «{model_nm}» не найдена в Прайсе.\nНажмите «Привязать к модели в Прайсе...» для ручной привязки.",
+            )
+            return
+
+        imported = 0
+        rp = int(matched.get("refill_price") or 0)
+        rc = int(matched.get("refill_cogs") or 0)
+        if rp > 0 or rc > 0:
+            self.config.set_model_part_price(model_nm, "Заправка", rp, rc, autosave=False)
+            imported += 1
+
+        repairs = _parse_repairs_json(matched.get("repairs_json") or matched.get("repairs"))
+        for part_ru, rkey, _kws in _PART_TO_PRICE_KEY:
+            entry = repairs.get(rkey)
+            if isinstance(entry, dict) and entry.get("enabled", True):
+                pr = int(entry.get("price") or 0)
+                cg = int(entry.get("cogs") or 0)
+                if pr > 0 or cg > 0:
+                    self.config.set_model_part_price(model_nm, part_ru, pr, cg, autosave=False)
+                    imported += 1
+
+        self.config.save()
+        self._load_selected_model_part_price()
+        self._populate_table()
+        for r_i, r_obj in enumerate(self._current_rows):
+            if r_obj["name"].lower() == model_nm.lower():
+                self.table.selectRow(r_i)
+                break
+        self.catalog_changed.emit()
+        QMessageBox.information(
+            self,
+            "Цены загружены из Прайса",
+            f"Для модели «{model_nm}» подтянуто позиций из Прайса: {imported}.",
+        )
+
+    def _push_to_price_list(self) -> None:
+        model_nm = self.ed_name.text().strip()
+        if not model_nm:
+            return
+        part_nm = self.ed_model_part_combo.currentText().strip()
+        pr_val = int(self.ed_price.value())
+        cg_val = int(self.ed_cogs.value())
+
+        # Save current editor value into model_part_prices first
+        if part_nm and (pr_val > 0 or cg_val > 0):
+            self.config.set_model_part_price(model_nm, part_nm, pr_val, cg_val)
+
+        pmap = self.config.get_model_part_prices(model_nm)
+        if not pmap and pr_val <= 0 and cg_val <= 0:
+            QMessageBox.information(self, "В Прайс", "Сначала введите цену для этой модели.")
+            return
+
+        items = self.cache_db.get_price_items()
+        matched, _ = find_matching_price_item(model_nm, items, self._get_price_links())
+        is_ink = bool(self.ed_type_combo.currentData())
+
+        if matched is not None:
+            target = dict(matched)
+            orig_key = (
+                str(matched.get("category") or "laser_mono"),
+                str(matched.get("brand") or "Прочие"),
+                str(matched.get("cartridge") or ""),
+            )
+            repairs = _parse_repairs_json(target.get("repairs_json") or target.get("repairs"))
+        else:
+            target = {
+                "id": 0,
+                "category": "inkjet" if is_ink else "laser_mono",
+                "brand": "Прочие",
+                "cartridge": model_nm,
+                "printers": "",
+                "construct_type": "Всё-в-одном",
+                "yield_pages": 0,
+                "volume_ml": "",
+                "refill_price": 0,
+                "refill_orig_price": 0,
+                "refill_cogs": 0,
+                "is_ours": False,
+                "note": "",
+            }
+            orig_key = None
+            repairs = {}
+
+        if "Заправка" in pmap:
+            z = pmap["Заправка"]
+            if int(z.get("price") or 0) > 0:
+                target["refill_price"] = int(z["price"])
+            if int(z.get("cogs") or 0) > 0:
+                target["refill_cogs"] = int(z["cogs"])
+
+        for pname, vals in pmap.items():
+            if pname == "Заправка":
+                continue
+            p_low = pname.lower()
+            for _ru, rkey, kws in _PART_TO_PRICE_KEY:
+                if any(kw in p_low for kw in kws):
+                    cur_e = dict(repairs.get(rkey) or {})
+                    if int(vals.get("price") or 0) > 0:
+                        cur_e["enabled"] = True
+                        cur_e["price"] = int(vals["price"])
+                    if int(vals.get("cogs") or 0) > 0:
+                        cur_e["cogs"] = int(vals["cogs"])
+                    repairs[rkey] = cur_e
+                    break
+
+        target["repairs_json"] = json.dumps(repairs, ensure_ascii=False)
+        self.cache_db.upsert_price_item(target, orig_key=orig_key)
+        self._set_price_link(model_nm, str(target.get("cartridge") or model_nm))
+
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.replace_pending_price_sync(main_tbl["spreadsheet_id"], main_tbl["name"])
+
+        self._refresh_price_link_status(model_nm)
+        self._populate_table()
+        for r_i, r_obj in enumerate(self._current_rows):
+            if r_obj["name"].lower() == model_nm.lower():
+                self.table.selectRow(r_i)
+                break
+        self.price_changed.emit()
+        self.catalog_changed.emit()
+        action_word = "обновлена" if matched is not None else "добавлена"
+        QMessageBox.information(
+            self,
+            "Прайс обновлён",
+            f"Позиция «{target.get('cartridge')}» {action_word} в Прайсе и поставлена на синхронизацию.",
+        )
 
     def _add_item(self) -> None:
         sec = self._active_section
@@ -831,6 +1365,9 @@ class CatalogTab(QWidget):
         elif sec == "printer_works":
             self.config.add_unique_list_item("printer_works", name)
             self.config.set_item_pricing("printer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
+        elif sec == "part_brands":
+            self.config.add_unique_list_item("part_brands", name)
             self.toners_changed.emit()
         elif sec == "typo_services":
             cat = self.ed_typo_cat.currentText().strip() or "Печать документов"
@@ -872,6 +1409,10 @@ class CatalogTab(QWidget):
             self.cache_db.rename_model(old_name, new_name, bool(self.ed_type_combo.currentData()))
             if old_name != new_name:
                 self.config.rename_model_part_prices(old_name, new_name, autosave=False)
+                links = self._get_price_links()
+                if old_name.lower() in links:
+                    links[new_name.lower()] = links.pop(old_name.lower())
+                    self.config.set("model_price_links", links, autosave=False)
             part_nm = self.ed_model_part_combo.currentText().strip()
             if part_nm:
                 self.config.set_model_part_price(new_name, part_nm, self.ed_price.value(), self.ed_cogs.value())
@@ -889,6 +1430,9 @@ class CatalogTab(QWidget):
             if old_name != new_name:
                 self.config.delete_item_pricing("printer_work_prices", old_name, autosave=False)
             self.config.set_item_pricing("printer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
+        elif sec == "part_brands":
+            self.config.rename_list_item("part_brands", old_name, new_name)
             self.toners_changed.emit()
         elif sec == "typo_services":
             cat = self.ed_typo_cat.currentText().strip() or "Печать документов"
@@ -908,7 +1452,6 @@ class CatalogTab(QWidget):
 
         self._update_section_badges()
         self._populate_table()
-        # Re-select saved model so user can immediately enter price for the next consumable!
         if sec == "models":
             for r_i, r_obj in enumerate(self._current_rows):
                 if r_obj["name"].lower() == new_name.lower():
@@ -951,6 +1494,10 @@ class CatalogTab(QWidget):
                 self.config.delete_list_item("printer_works", r["name"])
                 self.config.delete_item_pricing("printer_work_prices", r["name"])
             self.toners_changed.emit()
+        elif sec == "part_brands":
+            for r in sel:
+                self.config.delete_list_item("part_brands", r["name"])
+            self.toners_changed.emit()
         elif sec == "typo_services":
             for r in sel:
                 self.cache_db.delete_typo_service(int(r.get("id") or 0))
@@ -966,17 +1513,18 @@ class CatalogTab(QWidget):
         self._populate_table()
         self.catalog_changed.emit()
 
-    def _run_ctx_bulk_action(self) -> None:
+    def _merge_selected_duplicates(self) -> None:
         sel = self._selected_row_dicts()
-        if not sel:
+        if len(sel) < 2:
             return
         sec = self._active_section
-        if sec == "orgs" and len(sel) >= 2:
-            names = [r["name"] for r in sel]
+        names = [r["name"] for r in sel]
+        if sec == "orgs":
             target, ok = QInputDialog.getItem(
                 self,
                 "Объединить дубли клиентов",
-                f"Выбрано {len(names)} записей. Какое название оставить основным?",
+                f"Выбрано {len(names)} клиентов. Какое название оставить основным?\n"
+                f"Счётчик записей просуммируется, а статистика сохранится.",
                 names,
                 0,
                 True,
@@ -987,7 +1535,52 @@ class CatalogTab(QWidget):
                 self._populate_table()
                 self.catalog_changed.emit()
         elif sec == "models":
-            for r in sel:
-                self.cache_db.upsert_model(r["name"], not bool(r.get("is_inkjet")))
-            self._populate_table()
-            self.catalog_changed.emit()
+            target, ok = QInputDialog.getItem(
+                self,
+                "Объединить дубли картриджей",
+                f"Выбрано {len(names)} моделей. Какое название оставить основным?\n"
+                f"Количество записей просуммируется, статистика и отчёты обновятся.",
+                names,
+                0,
+                True,
+            )
+            if ok and target.strip():
+                t_clean = target.strip()
+                # Preserve existing model prices & price link from merged sources if target doesn't have them yet
+                links = self._get_price_links()
+                t_low = t_clean.lower()
+                for src in names:
+                    if src == t_clean:
+                        continue
+                    src_prices = self.config.get_model_part_prices(src)
+                    if src_prices:
+                        tgt_prices = self.config.get_model_part_prices(t_clean)
+                        for pnm, vals in src_prices.items():
+                            if pnm not in tgt_prices:
+                                self.config.set_model_part_price(
+                                    t_clean, pnm, int(vals.get("price") or 0), int(vals.get("cogs") or 0), autosave=False
+                                )
+                        self.config.delete_model_part_prices(src, autosave=False)
+                    if src.lower() in links and t_low not in links:
+                        links[t_low] = links.pop(src.lower())
+                    else:
+                        links.pop(src.lower(), None)
+                self.config.set("model_price_links", links)
+
+                self.cache_db.merge_models_into(t_clean, names)
+                self._update_section_badges()
+                self._populate_table()
+                for r_i, r_obj in enumerate(self._current_rows):
+                    if r_obj["name"].lower() == t_low:
+                        self.table.selectRow(r_i)
+                        break
+                self.catalog_changed.emit()
+
+    def _toggle_selected_models_type(self) -> None:
+        sel = self._selected_row_dicts()
+        if not sel or self._active_section != "models":
+            return
+        for r in sel:
+            self.cache_db.upsert_model(r["name"], not bool(r.get("is_inkjet")))
+        self._populate_table()
+        self.catalog_changed.emit()

@@ -4,10 +4,11 @@ from datetime import datetime
 from html import escape
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QDate, QMarginsF, Qt, Signal
-from PySide6.QtGui import QColor, QPageLayout, QTextDocument
+from PySide6.QtCore import QDate, QMarginsF, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPageLayout, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QDialog,
     QFileDialog,
@@ -17,6 +18,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -25,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.cache_db import CacheDB, is_individual_client
+from app.catalog_tab import find_matching_price_item
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str, parse_date_tuple
 from app.printers_tab import compute_printer_row_total
@@ -39,16 +44,15 @@ _PRIMARY_BTN_QSS = (
     "QPushButton:pressed { background-color: #0E4325; }"
 )
 
+_ROLE_MODEL_TEXT = Qt.ItemDataRole.UserRole + 41
+_ROLE_WORKS_TEXT = Qt.ItemDataRole.UserRole + 42
+
 
 def _norm_client_key(name: str) -> str:
     s = str(name or "").strip()
     if is_individual_client(s):
         return "__fl__"
     return re.sub(r"\s+", " ", s).lower()
-
-
-def _norm_model_key(name: str) -> str:
-    return re.sub(r"[^a-zа-я0-9]+", "", str(name or "").lower())
 
 
 def _safe_int(val: Any) -> int:
@@ -71,44 +75,78 @@ def _parse_repairs_dict(raw: Any) -> Dict[str, Dict[str, Any]]:
     return {}
 
 
-def estimate_cartridge_price(rec: Dict[str, Any], price_items: List[Dict[str, Any]]) -> int:
-    """Matches cartridge model & performed works against the unified Price table (refill + repairs_json)."""
-    work_low = str(rec.get("work") or "").lower()
-    if "списать" in work_low or not price_items:
+def _clean_work_token(raw_tok: str) -> str:
+    s = str(raw_tok or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    # Normalize common shorthand / typos in historical sheets (e.g. 'запарвка хб', 'заправка ск', 'заправка 3190')
+    if re.match(r"^(заправ|запарв)", low):
+        if "оригинал" in low:
+            return "Заправка (оригинал)"
+        return "Заправка"
+    if "магнит" in low:
+        return "Магнитный вал"
+    if "барабан" in low or "фотовал" in low:
+        return "Барабан"
+    if "ракел" in low:
+        return "Ракель"
+    if "ролик заряда" in low or "вал заряда" in low or low == "pcr":
+        return "Ролик заряда"
+    if "дозир" in low or "доз." in low:
+        return "Дозирующее"
+    if low == "чип":
+        return "Чип"
+    if "списат" in low:
+        return "Списать"
+    if "полн" in low:
+        return "Полный"
+    if "новый" in low:
+        return "Новый"
+    return s[0].upper() + s[1:]
+
+
+def estimate_cartridge_breakdown(
+    rec: Dict[str, Any],
+    price_items: List[Dict[str, Any]],
+    config: Optional[AppConfig] = None,
+) -> Tuple[int, List[Tuple[str, int]]]:
+    """
+    Computes total price AND per-work breakdown [(work_label, price_rub), ...]
+    using (1) manual model_price_links + Price list, (2) CatalogTab model_part_prices, (3) fuzzy Price match.
+    """
+    raw_work = str(rec.get("work") or "").strip()
+    work_low = raw_work.lower()
+    model_name = str(rec.get("cartridge") or "").strip()
+
+    raw_tokens = [t.strip() for t in re.split(r"[,;]+", raw_work) if t.strip()]
+    if "списат" in work_low:
+        cleaned = [_clean_work_token(t) for t in raw_tokens] or ["Списать"]
+        return 0, [(w, 0) for w in cleaned if w]
+
+    links = {}
+    local_pmap: Dict[str, Dict[str, int]] = {}
+    if config is not None:
+        raw_l = config.get("model_price_links")
+        if isinstance(raw_l, dict):
+            links = raw_l
+        if hasattr(config, "get_model_part_prices"):
+            local_pmap = config.get_model_part_prices(model_name) or {}
+
+    matched, _is_man = find_matching_price_item(model_name, price_items, links)
+    repairs = _parse_repairs_dict((matched or {}).get("repairs_json") or (matched or {}).get("repairs"))
+
+    def _local_price(part_names: Tuple[str, ...]) -> int:
+        for k, vals in local_pmap.items():
+            kl = k.lower()
+            if any(p in kl for p in part_names):
+                v = _safe_int((vals or {}).get("price"))
+                if v > 0:
+                    return v
         return 0
-    m_key = _norm_model_key(str(rec.get("cartridge") or ""))
-    if not m_key:
-        return 0
 
-    matched: Optional[Dict[str, Any]] = None
-    for it in price_items:
-        cand = _norm_model_key(str(it.get("cartridge") or it.get("model") or it.get("name") or ""))
-        if not cand:
-            continue
-        if cand == m_key:
-            matched = it
-            break
-        if matched is None and (m_key in cand or cand in m_key):
-            matched = it
-
-    if not matched:
-        return 0
-
-    details: Dict[str, Any] = {}
-    if rec.get("details_json"):
-        try:
-            d = json.loads(rec["details_json"])
-            if isinstance(d, dict):
-                details = d
-        except Exception:
-            details = {}
-
-    is_orig = ("оригинал" in work_low) or (str(details.get("ink_type") or "").lower() == "оригинал")
-    refill_p = _safe_int(matched.get("refill_orig_price") if is_orig and _safe_int(matched.get("refill_orig_price")) > 0 else matched.get("refill_price"))
-    repairs = _parse_repairs_dict(matched.get("repairs_json") or matched.get("repairs"))
-
-    def _rep_price(key: str) -> int:
-        entry = repairs.get(key)
+    def _price_list_rep(rkey: str) -> int:
+        entry = repairs.get(rkey)
         if isinstance(entry, dict):
             if entry.get("enabled", True):
                 return _safe_int(entry.get("price"))
@@ -116,39 +154,77 @@ def estimate_cartridge_price(rec: Dict[str, Any], price_items: List[Dict[str, An
             return _safe_int(entry)
         return 0
 
-    total = 0
-    if "заправ" in work_low or "новый" in work_low or bool(details.get("refill")):
-        total += refill_p
+    is_orig = "оригинал" in work_low
+    refill_p = _local_price(("заправ",))
+    if refill_p <= 0 and matched is not None:
+        refill_p = _safe_int(
+            matched.get("refill_orig_price")
+            if is_orig and _safe_int(matched.get("refill_orig_price")) > 0
+            else matched.get("refill_price")
+        )
 
-    parts_text = work_low + " " + " ".join(str(x).lower() for x in (details.get("parts") or []))
-    matched_rep = False
+    breakdown: List[Tuple[str, int]] = []
+    seen_labels = set()
+    for tok in raw_tokens:
+        lbl = _clean_work_token(tok)
+        if not lbl:
+            continue
+        low = lbl.lower()
+        if low in seen_labels:
+            continue
+        seen_labels.add(low)
 
-    if "барабан" in parts_text or "фотовал" in parts_text:
-        total += _rep_price("drum")
-        matched_rep = True
-    if "ракел" in parts_text:
-        total += _rep_price("blade")
-        matched_rep = True
-    if "ролик заряда" in parts_text or "вал заряда" in parts_text or "pcr" in parts_text:
-        total += _rep_price("pcr")
-        matched_rep = True
-    if "дозир" in parts_text or "доз." in parts_text:
-        total += _rep_price("doctor")
-        matched_rep = True
-    if "магнит" in parts_text:
-        total += _rep_price("mag_roller")
-        matched_rep = True
-    if "чип" in parts_text or bool(details.get("chip")):
-        total += _rep_price("chip")
-        matched_rep = True
+        p_val = 0
+        if low.startswith("заправка") or low == "новый":
+            p_val = refill_p
+        elif "барабан" in low:
+            p_val = _local_price(("барабан", "фотовал")) or _price_list_rep("drum")
+        elif "ракел" in low:
+            p_val = _local_price(("ракел",)) or _price_list_rep("blade")
+        elif "ролик заряда" in low or "вал заряда" in low:
+            p_val = _local_price(("ролик заряда", "вал заряда", "pcr")) or _price_list_rep("pcr")
+        elif "дозир" in low:
+            p_val = _local_price(("дозир", "доз.")) or _price_list_rep("doctor")
+        elif "магнит" in low:
+            p_val = _local_price(("магнит",)) or _price_list_rep("mag_roller")
+        elif "чип" in low:
+            p_val = _local_price(("чип",)) or _price_list_rep("chip")
+        elif "полн" in low:
+            p_val = sum(
+                _price_list_rep(rk) for rk in ("drum", "blade", "pcr", "doctor", "mag_roller")
+            )
+        breakdown.append((lbl, p_val))
 
-    if "полный" in parts_text and not matched_rep:
-        for rk in ("drum", "blade", "pcr", "doctor", "mag_roller"):
-            total += _rep_price(rk)
-
-    if total == 0 and refill_p > 0:
+    total = sum(p for _, p in breakdown)
+    if total == 0 and refill_p > 0 and breakdown:
+        # Fallback if work text was non-standard
         total = refill_p
-    return total
+    return total, breakdown
+
+
+def format_works_parentheses(breakdown: List[Tuple[str, int]], with_prices: bool = False) -> str:
+    if not breakdown:
+        return ""
+    parts: List[str] = []
+    for lbl, price in breakdown:
+        if with_prices and price > 0:
+            parts.append(f"{lbl} {price} ₽")
+        else:
+            parts.append(lbl)
+    return f"({', '.join(parts)})" if parts else ""
+
+
+def _parse_printer_work_breakdown(work_text: str) -> List[Tuple[str, int]]:
+    out: List[Tuple[str, int]] = []
+    for seg in [s.strip() for s in re.split(r"[,;]+", str(work_text or "")) if s.strip()]:
+        m = re.search(r"\(\s*(\d[\d\s]*)\s*\)", seg)
+        if m:
+            p = _safe_int(m.group(1))
+            lbl = re.sub(r"\(\s*\d[\d\s]*\s*\)", "", seg).strip()
+            out.append((lbl or seg, p))
+        else:
+            out.append((seg, 0))
+    return out
 
 
 def build_client_report_rows(
@@ -160,6 +236,7 @@ def build_client_report_rows(
     inc_prn: bool = True,
     inc_typo: bool = True,
     only_unbilled_cart: bool = False,
+    config: Optional[AppConfig] = None,
 ) -> List[Dict[str, Any]]:
     target_key = _norm_client_key(client_name)
     if not target_key:
@@ -177,17 +254,16 @@ def build_client_report_rows(
                 continue
             if only_unbilled_cart and bool(rec.get("billed")):
                 continue
-            price = estimate_cartridge_price(rec, price_items)
+            price, breakdown = estimate_cartridge_breakdown(rec, price_items, config=config)
             cart = str(rec.get("cartridge") or "").strip()
-            work = str(rec.get("work") or "").strip()
-            desc = f"{cart} — {work}" if cart and work else (cart or work)
             rows.append(
                 {
                     "date_str": normalize_date_str(str(rec.get("date_str") or "")),
                     "sort_key": date_sort_key(str(rec.get("date_str") or "")),
                     "section": "Картриджи",
                     "section_code": "cartridge",
-                    "description": desc,
+                    "model_name": cart or "Картридж",
+                    "work_breakdown": breakdown,
                     "ref_num": str(rec.get("number") or ""),
                     "qty": 1,
                     "unit_price": price,
@@ -205,10 +281,11 @@ def build_client_report_rows(
             dt = parse_date_tuple(str(rec.get("date_str") or ""))
             if not dt or not (date_from <= dt <= date_to):
                 continue
+            if only_unbilled_cart and bool(rec.get("billed")):
+                continue
             tot, _unk = compute_printer_row_total(str(rec.get("work") or ""), str(rec.get("cost") or ""))
-            dev = str(rec.get("device") or "").strip()
-            work = str(rec.get("work") or "").strip()
-            desc = f"{dev} — {work}" if dev and work else (dev or work)
+            dev = str(rec.get("device") or "").strip() or "Техника"
+            breakdown = _parse_printer_work_breakdown(str(rec.get("work") or ""))
             ref = str(rec.get("serial") or rec.get("receipt") or "")
             rows.append(
                 {
@@ -216,12 +293,13 @@ def build_client_report_rows(
                     "sort_key": date_sort_key(str(rec.get("date_str") or "")),
                     "section": "Техника",
                     "section_code": "printer",
-                    "description": desc,
+                    "model_name": dev,
+                    "work_breakdown": breakdown,
                     "ref_num": ref,
                     "qty": 1,
                     "unit_price": tot,
                     "sum": tot,
-                    "billed": False,
+                    "billed": bool(rec.get("billed")),
                     "master": str(rec.get("master") or ""),
                     "raw_record": rec,
                 }
@@ -239,7 +317,14 @@ def build_client_report_rows(
                 continue
             items = parse_json_list(ord_rec.get("items_json"))
             tot = calc_order_total(items)
-            desc = format_order_works_summary(items, max_items=6)
+            breakdown = [
+                (
+                    f"{str(it.get('name') or '').strip()} ×{int(it.get('qty') or 1)}",
+                    int(it.get("qty") or 1) * int(it.get("price") or 0),
+                )
+                for it in items
+                if str(it.get("name") or "").strip()
+            ]
             onum = int(ord_rec.get("order_num") or 0)
             rows.append(
                 {
@@ -247,7 +332,8 @@ def build_client_report_rows(
                     "sort_key": date_sort_key(raw_dt),
                     "section": "Типография",
                     "section_code": "typo",
-                    "description": desc,
+                    "model_name": "Типография",
+                    "work_breakdown": breakdown,
                     "ref_num": f"Заказ №{onum}" if onum else "",
                     "qty": 1,
                     "unit_price": tot,
@@ -258,8 +344,51 @@ def build_client_report_rows(
                 }
             )
 
-    rows.sort(key=lambda r: (r["sort_key"], r["section"], r["description"]))
+    rows.sort(key=lambda r: (r["sort_key"], r["section_code"], r["model_name"].lower()))
     return rows
+
+
+def aggregate_rows_by_quantity(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Groups identical models without dates or works:
+    Returns list of dicts: {model_name, section_code, qty, unit_price, sum, raw_records}.
+    """
+    buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    order: List[Tuple[str, str]] = []
+
+    for r in raw_rows:
+        sec_code = str(r.get("section_code") or "cartridge")
+        m_disp = str(r.get("model_name") or "").strip() or "Без названия"
+        m_key = re.sub(r"\s+", " ", m_disp).lower()
+        bkey = (sec_code, m_key)
+        if bkey not in buckets:
+            buckets[bkey] = {
+                "model_name": m_disp,
+                "section_code": sec_code,
+                "section": str(r.get("section") or ""),
+                "qty": 0,
+                "sum": 0,
+                "unit_price": 0,
+                "raw_records": [],
+            }
+            order.append(bkey)
+        b = buckets[bkey]
+        # Prefer uppercase-styled display name (e.g. '12A' over '12a')
+        if sum(1 for ch in m_disp if ch.isupper()) > sum(1 for ch in b["model_name"] if ch.isupper()):
+            b["model_name"] = m_disp
+        q = max(1, int(r.get("qty") or 1))
+        s = int(r.get("sum") or 0)
+        b["qty"] += q
+        b["sum"] += s
+        b["raw_records"].append(r)
+
+    out: List[Dict[str, Any]] = []
+    for k in order:
+        b = buckets[k]
+        b["unit_price"] = int(round(b["sum"] / max(1, b["qty"]))) if b["sum"] > 0 else 0
+        out.append(b)
+    out.sort(key=lambda x: (-int(x["qty"]), x["model_name"].lower()))
+    return out
 
 
 def build_client_report_html(
@@ -267,37 +396,70 @@ def build_client_report_html(
     client_name: str,
     period_title: str,
     org_name: str = "ЭКСЕЛЕНТ-ПСКОВ",
+    view_mode: str = "date",
+    with_prices: bool = False,
 ) -> str:
+    """Clean A4 print/PDF report with NO 'Раздел' column and handsome bold-model formatting."""
     today_str = datetime.now().strftime("%d.%m.%Y %H:%M")
     grand_total = sum(int(r.get("sum") or 0) for r in rows)
-    by_sec: Dict[str, Tuple[int, int]] = {}
+    total_qty = sum(int(r.get("qty") or 1) for r in rows)
     tr_list: List[str] = []
 
-    for idx, r in enumerate(rows, start=1):
-        sec = str(r.get("section") or "")
-        s_cnt, s_sum = by_sec.get(sec, (0, 0))
-        by_sec[sec] = (s_cnt + 1, s_sum + int(r.get("sum") or 0))
-        bg = "#F7FBF8" if idx % 2 == 0 else "#FFFFFF"
-        td = f"padding:5px 7px;border-bottom:1px solid #D5E2DA;font-size:8.6pt;background:{bg};vertical-align:top;"
-        p_val = int(r.get("unit_price") or 0)
-        s_val = int(r.get("sum") or 0)
-        tr_list.append(
-            f"<tr>"
-            f"<td style='{td}text-align:center;color:#566573;'>{idx}</td>"
-            f"<td style='{td}white-space:nowrap;text-align:center;'>{escape(str(r.get('date_str') or ''))}</td>"
-            f"<td style='{td}white-space:nowrap;'>{escape(sec)}</td>"
-            f"<td style='{td}'>{escape(str(r.get('description') or ''))}</td>"
-            f"<td style='{td}white-space:nowrap;font-family:Consolas,monospace;font-size:8.2pt;'>{escape(str(r.get('ref_num') or '—'))}</td>"
-            f"<td style='{td}text-align:center;'>{int(r.get('qty') or 1)}</td>"
-            f"<td style='{td}text-align:right;white-space:nowrap;'>{format_rub(p_val) if p_val else '—'}</td>"
-            f"<td style='{td}text-align:right;white-space:nowrap;font-weight:bold;color:#145A32;'>{format_rub(s_val) if s_val else '—'}</td>"
-            f"</tr>"
+    if view_mode == "qty":
+        for idx, r in enumerate(rows, start=1):
+            bg = "#F7FBF8" if idx % 2 == 0 else "#FFFFFF"
+            td = f"padding:6px 8px;border-bottom:1px solid #D5E2DA;font-size:9pt;background:{bg};vertical-align:middle;"
+            p_val = int(r.get("unit_price") or 0)
+            s_val = int(r.get("sum") or 0)
+            tr_list.append(
+                f"<tr>"
+                f"<td style='{td}text-align:center;color:#566573;width:34px;'>{idx}</td>"
+                f"<td style='{td}'><b style='color:#145A32;'>{escape(str(r.get('model_name') or ''))}</b></td>"
+                f"<td style='{td}text-align:center;font-weight:bold;width:72px;'>{int(r.get('qty') or 1)}</td>"
+                f"<td style='{td}text-align:right;white-space:nowrap;width:96px;'>{format_rub(p_val) if p_val else '—'}</td>"
+                f"<td style='{td}text-align:right;white-space:nowrap;font-weight:bold;color:#145A32;width:108px;'>{format_rub(s_val) if s_val else '—'}</td>"
+                f"</tr>"
+            )
+        thead_html = (
+            "<th style='text-align:center;padding:6px 6px;font-size:8.5pt;background:#145A32;color:#FFFFFF;'>№</th>"
+            "<th style='text-align:left;padding:6px 8px;font-size:8.5pt;background:#145A32;color:#FFFFFF;'>Модель</th>"
+            "<th style='text-align:center;padding:6px 6px;font-size:8.5pt;background:#145A32;color:#FFFFFF;'>Кол-во</th>"
+            "<th style='text-align:right;padding:6px 8px;font-size:8.5pt;background:#145A32;color:#FFFFFF;'>Цена</th>"
+            "<th style='text-align:right;padding:6px 8px;font-size:8.5pt;background:#145A32;color:#FFFFFF;'>Сумма</th>"
         )
+        colspan_tot = 4
+    else:
+        for idx, r in enumerate(rows, start=1):
+            bg = "#F7FBF8" if idx % 2 == 0 else "#FFFFFF"
+            td = f"padding:5px 7px;border-bottom:1px solid #D5E2DA;font-size:8.7pt;background:{bg};vertical-align:top;"
+            p_val = int(r.get("unit_price") or 0)
+            s_val = int(r.get("sum") or 0)
+            model_html = f"<b style='color:#145A32;'>{escape(str(r.get('model_name') or ''))}</b>"
+            works_str = format_works_parentheses(r.get("work_breakdown") or [], with_prices=with_prices)
+            works_html = f" <span style='color:#4D5656;'>{escape(works_str)}</span>" if works_str else ""
+            tr_list.append(
+                f"<tr>"
+                f"<td style='{td}text-align:center;color:#566573;'>{idx}</td>"
+                f"<td style='{td}white-space:nowrap;text-align:center;'>{escape(str(r.get('date_str') or ''))}</td>"
+                f"<td style='{td}'>{model_html}{works_html}</td>"
+                f"<td style='{td}white-space:nowrap;font-family:Consolas,monospace;font-size:8.2pt;'>{escape(str(r.get('ref_num') or '—'))}</td>"
+                f"<td style='{td}text-align:center;'>{int(r.get('qty') or 1)}</td>"
+                f"<td style='{td}text-align:right;white-space:nowrap;'>{format_rub(p_val) if p_val else '—'}</td>"
+                f"<td style='{td}text-align:right;white-space:nowrap;font-weight:bold;color:#145A32;'>{format_rub(s_val) if s_val else '—'}</td>"
+                f"</tr>"
+            )
+        thead_html = (
+            "<th style='text-align:center;padding:6px 5px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>№</th>"
+            "<th style='text-align:center;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>Дата</th>"
+            "<th style='text-align:left;padding:6px 7px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>Выполненные работы</th>"
+            "<th style='text-align:left;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>№ / S/n</th>"
+            "<th style='text-align:center;padding:6px 5px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>Кол-во</th>"
+            "<th style='text-align:right;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>Цена</th>"
+            "<th style='text-align:right;padding:6px 7px;font-size:8.3pt;background:#145A32;color:#FFFFFF;'>Сумма</th>"
+        )
+        colspan_tot = 6
 
-    sec_summary = " &nbsp;•&nbsp; ".join(
-        f"{escape(k)}: <b>{cnt} шт.</b> ({format_rub(sm)})" for k, (cnt, sm) in by_sec.items()
-    )
-
+    mode_lbl = "Сводка по количеству" if view_mode == "qty" else "Реестр по датам"
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <style>body {{ font-family: "Segoe UI", Arial, sans-serif; color: #1C2833; margin: 0; padding: 8px 10px; }}</style>
@@ -307,25 +469,14 @@ def build_client_report_html(
     Клиент: <b>{escape(client_name)}</b> &nbsp;•&nbsp; Период: <b>{escape(period_title)}</b>
   </div>
   <div style="font-size:8.3pt;color:#566573;margin-bottom:10px;">
-    Позиций: <b>{len(rows)}</b> &nbsp;•&nbsp; {sec_summary} &nbsp;•&nbsp; Сформировано: {today_str}
+    {mode_lbl} &nbsp;•&nbsp; Всего единиц: <b>{total_qty}</b> &nbsp;•&nbsp; Сформировано: {today_str}
   </div>
   <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
-    <thead>
-      <tr>
-        <th style="text-align:center;padding:6px 5px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">№</th>
-        <th style="text-align:center;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">Дата</th>
-        <th style="text-align:left;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">Раздел</th>
-        <th style="text-align:left;padding:6px 7px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">Модель / выполненные работы</th>
-        <th style="text-align:left;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">№ / S/n</th>
-        <th style="text-align:center;padding:6px 5px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">Кол-во</th>
-        <th style="text-align:right;padding:6px 6px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">Цена</th>
-        <th style="text-align:right;padding:6px 7px;font-size:8.3pt;background:#145A32;color:#FFFFFF;">Сумма</th>
-      </tr>
-    </thead>
+    <thead><tr>{thead_html}</tr></thead>
     <tbody>
       {"".join(tr_list)}
       <tr>
-        <td colspan="7" style="padding:8px 8px;text-align:right;font-size:10pt;font-weight:bold;background:#EAFAF1;border-top:2px solid #145A32;">
+        <td colspan="{colspan_tot}" style="padding:8px 8px;text-align:right;font-size:10pt;font-weight:bold;background:#EAFAF1;border-top:2px solid #145A32;">
           ИТОГО К ОПЛАТЕ:
         </td>
         <td style="padding:8px 8px;text-align:right;font-size:10.5pt;font-weight:bold;color:#145A32;background:#EAFAF1;border-top:2px solid #145A32;white-space:nowrap;">
@@ -343,6 +494,8 @@ def export_client_report_xlsx(
     client_name: str,
     period_title: str,
     org_name: str = "ЭКСЕЛЕНТ-ПСКОВ",
+    view_mode: str = "date",
+    with_prices: bool = False,
 ) -> None:
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -356,7 +509,6 @@ def export_client_report_xlsx(
     ws["A2"] = f"Клиент: {client_name}   |   Период: {period_title}"
     ws["A2"].font = Font(name="Segoe UI", size=10, bold=True)
 
-    headers = ["№", "Дата", "Раздел", "Модель / выполненные работы", "№ / S/n", "Кол-во", "Цена, ₽", "Сумма, ₽"]
     hdr_fill = PatternFill("solid", fgColor="145A32")
     hdr_font = Font(name="Segoe UI", size=9.5, bold=True, color="FFFFFF")
     zebra_fill = PatternFill("solid", fgColor="F5FAF7")
@@ -365,6 +517,22 @@ def export_client_report_xlsx(
 
     start_row = 4
     ws.row_dimensions[start_row].height = 24
+
+    if view_mode == "qty":
+        headers = ["№", "Модель", "Кол-во", "Цена, ₽", "Сумма, ₽"]
+        widths = (6, 36, 10, 14, 15)
+        sum_col_idx = 5
+        sum_col_letter = "E"
+        qty_col_letter = "C"
+        price_col_letter = "D"
+    else:
+        headers = ["№", "Дата", "Выполненные работы", "№ / S/n", "Кол-во", "Цена, ₽", "Сумма, ₽"]
+        widths = (6, 13, 50, 16, 9, 13, 14)
+        sum_col_idx = 7
+        sum_col_letter = "G"
+        qty_col_letter = "E"
+        price_col_letter = "F"
+
     for c_idx, h in enumerate(headers, start=1):
         cell = ws.cell(row=start_row, column=c_idx, value=h)
         cell.fill = hdr_fill
@@ -376,25 +544,34 @@ def export_client_report_xlsx(
         rr = start_row + idx
         qty = int(r.get("qty") or 1)
         price = int(r.get("unit_price") or 0)
-        vals = [
-            idx,
-            str(r.get("date_str") or ""),
-            str(r.get("section") or ""),
-            str(r.get("description") or ""),
-            str(r.get("ref_num") or ""),
-            qty,
-            price,
-            f"=F{rr}*G{rr}",
-        ]
+        if view_mode == "qty":
+            vals = [idx, str(r.get("model_name") or ""), qty, price, f"={qty_col_letter}{rr}*{price_col_letter}{rr}"]
+            center_cols = (1, 3)
+            money_cols = (4, 5)
+        else:
+            w_str = format_works_parentheses(r.get("work_breakdown") or [], with_prices=with_prices)
+            desc = f"{r.get('model_name') or ''} {w_str}".strip()
+            vals = [
+                idx,
+                str(r.get("date_str") or ""),
+                desc,
+                str(r.get("ref_num") or ""),
+                qty,
+                price,
+                f"={qty_col_letter}{rr}*{price_col_letter}{rr}",
+            ]
+            center_cols = (1, 2, 5)
+            money_cols = (6, 7)
+
         for c_idx, val in enumerate(vals, start=1):
             cell = ws.cell(row=rr, column=c_idx, value=val)
-            cell.font = Font(name="Segoe UI", size=9.5)
+            cell.font = Font(name="Segoe UI", size=9.5, bold=(view_mode == "qty" and c_idx == 2))
             cell.border = border
             if idx % 2 == 0:
                 cell.fill = zebra_fill
-            if c_idx in (1, 2, 6):
+            if c_idx in center_cols:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif c_idx in (7, 8):
+            elif c_idx in money_cols:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
             else:
@@ -402,12 +579,12 @@ def export_client_report_xlsx(
 
     tot_row = start_row + len(rows) + 1
     ws.row_dimensions[tot_row].height = 24
-    ws.cell(row=tot_row, column=7, value="ИТОГО:").font = Font(name="Segoe UI", size=10, bold=True)
-    ws.cell(row=tot_row, column=7).alignment = Alignment(horizontal="right", vertical="center")
+    ws.cell(row=tot_row, column=sum_col_idx - 1, value="ИТОГО:").font = Font(name="Segoe UI", size=10, bold=True)
+    ws.cell(row=tot_row, column=sum_col_idx - 1).alignment = Alignment(horizontal="right", vertical="center")
     tot_cell = ws.cell(
         row=tot_row,
-        column=8,
-        value=f"=SUM(H{start_row + 1}:H{tot_row - 1})" if rows else 0,
+        column=sum_col_idx,
+        value=f"=SUM({sum_col_letter}{start_row + 1}:{sum_col_letter}{tot_row - 1})" if rows else 0,
     )
     tot_cell.font = Font(name="Segoe UI", size=10.5, bold=True, color="145A32")
     tot_cell.fill = PatternFill("solid", fgColor="EAFAF1")
@@ -416,11 +593,57 @@ def export_client_report_xlsx(
     tot_cell.border = border
 
     ws.freeze_panes = "A5"
-    widths = (6, 13, 14, 48, 16, 9, 13, 14)
     for c_idx, w in enumerate(widths, start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(c_idx)].width = w
 
     wb.save(path)
+
+
+class _ClientDescDelegate(QStyledItemDelegate):
+    """Draws bold Model + muted works in parentheses cleanly without ugly cell focus squares."""
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        model_txt = str(index.data(_ROLE_MODEL_TEXT) or "")
+        if not model_txt:
+            super().paint(painter, opt, index)
+            return
+
+        self.initStyleOption(opt, index)
+        works_txt = str(index.data(_ROLE_WORKS_TEXT) or "")
+        is_sel = bool(opt.state & QStyle.StateFlag.State_Selected)
+
+        painter.save()
+        style = opt.widget.style() if opt.widget is not None else None
+        if style is not None:
+            opt_bg = QStyleOptionViewItem(opt)
+            opt_bg.text = ""
+            ce_item = getattr(getattr(QStyle, "ControlElement", QStyle), "CE_ItemViewItem")
+            style.drawControl(ce_item, opt_bg, painter, opt.widget)
+
+        r = opt.rect.adjusted(8, 1, -8, -1)
+        f_bold = QFont(opt.font)
+        f_bold.setBold(True)
+        fm_b = QFontMetrics(f_bold)
+        m_w = fm_b.horizontalAdvance(model_txt)
+
+        painter.setFont(f_bold)
+        painter.setPen(opt.palette.highlightedText().color() if is_sel else QColor("#145A32"))
+        painter.drawText(QRect(r.left(), r.top(), min(r.width(), m_w + 4), r.height()), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), model_txt)
+
+        if works_txt and r.width() > m_w + 10:
+            rem_x = r.left() + m_w + 7
+            rem_w = max(10, r.right() - rem_x)
+            f_reg = QFont(opt.font)
+            f_reg.setBold(False)
+            fm_r = QFontMetrics(f_reg)
+            elided = fm_r.elidedText(works_txt, Qt.TextElideMode.ElideRight, rem_w)
+            painter.setFont(f_reg)
+            painter.setPen(opt.palette.highlightedText().color() if is_sel else QColor("#4D5656"))
+            painter.drawText(QRect(rem_x, r.top(), rem_w, r.height()), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
+
+        painter.restore()
 
 
 class _ClientPrintPreviewDialog(QDialog):
@@ -488,7 +711,7 @@ class _ClientPrintPreviewDialog(QDialog):
 
 
 class ClientReportWidget(QWidget):
-    """Monthly / custom-period statement by client across Cartridges, Printers, and Typography."""
+    """Monthly / custom-period statement by client across Cartridges, Equipment, and Typography."""
 
     billed_changed = Signal()
 
@@ -496,7 +719,9 @@ class ClientReportWidget(QWidget):
         super().__init__(parent)
         self.config = config
         self.cache_db = cache_db
-        self._rows: List[Dict[str, Any]] = []
+        self._raw_rows: List[Dict[str, Any]] = []
+        self._display_rows: List[Dict[str, Any]] = []
+        self._view_mode: str = "date"  # "date" | "qty"
         self._filling_table: bool = False
         self._build_ui()
         self.refresh_clients()
@@ -521,7 +746,7 @@ class ClientReportWidget(QWidget):
             select_all_on_focus=True,
             open_on_empty_click=True,
         )
-        self.client_box.setMinimumWidth(220)
+        self.client_box.setMinimumWidth(210)
         self.client_box.itemSelected.connect(lambda _t="": self.recalculate())
 
         self.period_box = UnifiedSelectBox(min_width=145, fixed_width=156, accent_hex="#198744")
@@ -566,21 +791,56 @@ class ClientReportWidget(QWidget):
         fl.addLayout(r1)
 
         r2 = QHBoxLayout()
-        r2.setSpacing(12)
+        r2.setSpacing(10)
         self.chk_cart = QCheckBox("Картриджи")
         self.chk_cart.setChecked(True)
-        self.chk_prn = QCheckBox("Техника / Принтеры")
+        self.chk_prn = QCheckBox("Техника")
         self.chk_prn.setChecked(True)
         self.chk_typo = QCheckBox("Типография")
         self.chk_typo.setChecked(True)
-        self.chk_unbilled = QCheckBox("Только картриджи без счёта")
+        self.chk_unbilled = QCheckBox("Без счёта")
         self.chk_unbilled.setChecked(False)
+        self.chk_with_prices = QCheckBox("С ценами")
+        self.chk_with_prices.setChecked(False)
+        self.chk_with_prices.setToolTip("Показывать стоимость каждой выполненной работы в скобках")
 
         for cb in (self.chk_cart, self.chk_prn, self.chk_typo, self.chk_unbilled):
             cb.toggled.connect(lambda _c=False: self.recalculate())
             r2.addWidget(cb)
+        self.chk_with_prices.toggled.connect(lambda _c=False: self._render_table())
+        r2.addWidget(self.chk_with_prices)
 
         r2.addStretch(1)
+
+        # Mode toggle: По датам / По количеству
+        mode_seg = QFrame()
+        mode_seg.setObjectName("ReportSegFrame")
+        ms_lay = QHBoxLayout(mode_seg)
+        ms_lay.setContentsMargins(3, 2, 3, 2)
+        ms_lay.setSpacing(3)
+        self.view_mode_grp = QButtonGroup(self)
+        self.view_mode_grp.setExclusive(True)
+
+        self.btn_mode_date = QPushButton("Дата")
+        self.btn_mode_date.setCheckable(True)
+        self.btn_mode_date.setChecked(True)
+        self.btn_mode_date.setProperty("repSeg", True)
+        self.btn_mode_date.setFixedHeight(24)
+        self.btn_mode_date.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_date.clicked.connect(lambda _=False: self._set_view_mode("date"))
+
+        self.btn_mode_qty = QPushButton("Количество")
+        self.btn_mode_qty.setCheckable(True)
+        self.btn_mode_qty.setProperty("repSeg", True)
+        self.btn_mode_qty.setFixedHeight(24)
+        self.btn_mode_qty.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_qty.clicked.connect(lambda _=False: self._set_view_mode("qty"))
+
+        self.view_mode_grp.addButton(self.btn_mode_date)
+        self.view_mode_grp.addButton(self.btn_mode_qty)
+        ms_lay.addWidget(self.btn_mode_date)
+        ms_lay.addWidget(self.btn_mode_qty)
+        r2.addWidget(mode_seg)
 
         self.btn_bill = QPushButton("Выставить счёт")
         self.btn_bill.setFixedHeight(28)
@@ -590,7 +850,7 @@ class ClientReportWidget(QWidget):
             "QPushButton:hover { background: #D4EFDF; }"
             "QPushButton:disabled { background: #F4F6F7; color: #95A5A6; border-color: #D5DBDB; }"
         )
-        self.btn_bill.clicked.connect(lambda _=False: self._mark_report_cartridges_billed())
+        self.btn_bill.clicked.connect(lambda _=False: self._mark_report_items_billed())
 
         self.btn_xlsx = QPushButton("Excel (.xlsx)")
         self.btn_xlsx.setFixedHeight(28)
@@ -615,30 +875,18 @@ class ClientReportWidget(QWidget):
         tl.setContentsMargins(10, 8, 10, 8)
         tl.setSpacing(6)
 
-        hint = QLabel("Цены по картриджам подставляются из Прайса. Любую цену в столбце «Цена (₽)» можно поправить двойным кликом перед печатью или выгрузкой.")
+        hint = QLabel("Цены подставляются из Прайса и Справочника. Любую цену в столбце «Цена (₽)» можно поправить двойным кликом перед печатью или выгрузкой.")
         hint.setStyleSheet("color: #5D7366; font-size: 8.6pt; background: transparent;")
         tl.addWidget(hint)
 
-        self.tbl = QTableWidget(0, 8)
-        self.tbl.setHorizontalHeaderLabels(
-            ["Дата", "Раздел", "Модель / выполненные работы", "№ / S/n", "Кол-во", "Цена (₽)", "Сумма (₽)", "Счёт"]
-        )
+        self.tbl = QTableWidget(0, 7)
         self.tbl.verticalHeader().setVisible(False)
+        self.tbl.verticalHeader().setDefaultSectionSize(28)
         self.tbl.setAlternatingRowColors(True)
         self.tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl.setItemDelegate(_ClientDescDelegate(self.tbl))
+        self.tbl.setStyleSheet("QTableWidget { outline: 0; } QTableWidget::item:focus { outline: none; border: none; }")
         self.tbl.itemChanged.connect(self._on_table_item_changed)
-
-        hdr = self.tbl.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        for c, w in ((0, 92), (1, 96), (3, 108), (4, 60), (5, 92), (6, 98), (7, 84)):
-            self.tbl.setColumnWidth(c, w)
         tl.addWidget(self.tbl, 1)
 
         foot = QHBoxLayout()
@@ -652,6 +900,14 @@ class ClientReportWidget(QWidget):
 
         root.addWidget(tbl_card, 1)
         self._on_period_mode_changed()
+
+    def _set_view_mode(self, mode: str) -> None:
+        self._view_mode = "qty" if mode == "qty" else "date"
+        self.chk_with_prices.setVisible(self._view_mode == "date")
+        self._rebuild_display_rows()
+        self._render_table()
+        _d1, _d2, period_lbl = self._resolve_period()
+        self._update_totals(period_lbl)
 
     def refresh_clients(self) -> None:
         orgs = self.cache_db.get_all_orgs(by_frequency=True)
@@ -699,11 +955,18 @@ class ClientReportWidget(QWidget):
             t1, t2 = t2, t1
         return t1, t2, f"{d1.toString('dd.MM.yyyy')} — {d2.toString('dd.MM.yyyy')}"
 
+    def _rebuild_display_rows(self) -> None:
+        if self._view_mode == "qty":
+            self._display_rows = aggregate_rows_by_quantity(self._raw_rows)
+        else:
+            self._display_rows = list(self._raw_rows)
+
     def recalculate(self) -> None:
         client = self.client_box.text().strip()
         d1, d2, period_lbl = self._resolve_period()
         if not client:
-            self._rows = []
+            self._raw_rows = []
+            self._display_rows = []
             self._render_table()
             self.summary_lbl.setText("Выберите клиента для формирования реестра работ.")
             self.total_lbl.setText("Итого: 0 ₽")
@@ -711,7 +974,7 @@ class ClientReportWidget(QWidget):
             self.btn_bill.setText("Выставить счёт")
             return
 
-        self._rows = build_client_report_rows(
+        self._raw_rows = build_client_report_rows(
             self.cache_db,
             client_name=client,
             date_from=d1,
@@ -720,119 +983,184 @@ class ClientReportWidget(QWidget):
             inc_prn=self.chk_prn.isChecked(),
             inc_typo=self.chk_typo.isChecked(),
             only_unbilled_cart=self.chk_unbilled.isChecked(),
+            config=self.config,
         )
+        self._rebuild_display_rows()
         self._render_table()
         self._update_totals(period_lbl)
 
     def _render_table(self) -> None:
         self._filling_table = True
         try:
-            self.tbl.setRowCount(len(self._rows))
             _if = getattr(Qt, "ItemFlag", Qt)
             ro_flags = _if.ItemIsEnabled | _if.ItemIsSelectable
             ed_flags = ro_flags | _if.ItemIsEditable
-            for r_i, row in enumerate(self._rows):
-                vals = [
-                    str(row["date_str"]),
-                    str(row["section"]),
-                    str(row["description"]),
-                    str(row["ref_num"] or "—"),
-                    str(row["qty"]),
-                    str(int(row["unit_price"] or 0)),
-                    format_rub(int(row["sum"] or 0)) if int(row["sum"] or 0) else "—",
-                    "Выставлен" if row.get("billed") else ("—" if row["section_code"] != "cartridge" else "Нет"),
-                ]
-                for c_i, val in enumerate(vals):
-                    it = QTableWidgetItem(val)
-                    it.setFlags(ed_flags if c_i == 5 else ro_flags)
-                    if c_i in (0, 4, 7):
-                        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    elif c_i in (5, 6):
-                        it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    if c_i == 6:
-                        f = it.font()
-                        f.setBold(True)
-                        it.setFont(f)
-                        it.setForeground(QColor("#145A32"))
-                    elif c_i == 7 and row.get("billed"):
-                        it.setBackground(QColor("#92D050"))
-                        it.setForeground(QColor("#145A32"))
-                    self.tbl.setItem(r_i, c_i, it)
+            hdr = self.tbl.horizontalHeader()
+
+            if self._view_mode == "qty":
+                self.tbl.setColumnCount(4)
+                self.tbl.setHorizontalHeaderLabels(["Модель", "Кол-во", "Цена (₽)", "Сумма (₽)"])
+                hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+                for c, w in ((1, 88), (2, 110), (3, 120)):
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+                    self.tbl.setColumnWidth(c, w)
+                self.tbl.setRowCount(len(self._display_rows))
+                for r_i, row in enumerate(self._display_rows):
+                    it0 = QTableWidgetItem(str(row["model_name"]))
+                    it0.setFlags(ro_flags)
+                    it0.setData(_ROLE_MODEL_TEXT, str(row["model_name"]))
+                    it0.setData(_ROLE_WORKS_TEXT, "")
+
+                    it1 = QTableWidgetItem(str(int(row["qty"] or 1)))
+                    it1.setFlags(ro_flags)
+                    it1.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    f1 = it1.font()
+                    f1.setBold(True)
+                    it1.setFont(f1)
+
+                    it2 = QTableWidgetItem(str(int(row["unit_price"] or 0)))
+                    it2.setFlags(ed_flags)
+                    it2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+
+                    s_val = int(row["sum"] or 0)
+                    it3 = QTableWidgetItem(format_rub(s_val) if s_val else "—")
+                    it3.setFlags(ro_flags)
+                    it3.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                    f3 = it3.font()
+                    f3.setBold(True)
+                    it3.setFont(f3)
+                    it3.setForeground(QColor("#145A32"))
+
+                    self.tbl.setItem(r_i, 0, it0)
+                    self.tbl.setItem(r_i, 1, it1)
+                    self.tbl.setItem(r_i, 2, it2)
+                    self.tbl.setItem(r_i, 3, it3)
+            else:
+                self.tbl.setColumnCount(7)
+                self.tbl.setHorizontalHeaderLabels(
+                    ["Дата", "Выполненные работы", "№ / S/n", "Кол-во", "Цена (₽)", "Сумма (₽)", "Счёт"]
+                )
+                hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+                for c, w in ((0, 92), (2, 108), (3, 60), (4, 92), (5, 98), (6, 84)):
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+                    self.tbl.setColumnWidth(c, w)
+                self.tbl.setRowCount(len(self._display_rows))
+                with_p = self.chk_with_prices.isChecked()
+                for r_i, row in enumerate(self._display_rows):
+                    w_paren = format_works_parentheses(row.get("work_breakdown") or [], with_prices=with_p)
+                    vals = [
+                        str(row["date_str"]),
+                        f"{row['model_name']} {w_paren}".strip(),
+                        str(row["ref_num"] or "—"),
+                        str(row["qty"]),
+                        str(int(row["unit_price"] or 0)),
+                        format_rub(int(row["sum"] or 0)) if int(row["sum"] or 0) else "—",
+                        "Выставлен" if row.get("billed") else ("—" if row["section_code"] == "typo" else "Нет"),
+                    ]
+                    for c_i, val in enumerate(vals):
+                        it = QTableWidgetItem(val)
+                        it.setFlags(ed_flags if c_i == 4 else ro_flags)
+                        if c_i == 1:
+                            it.setData(_ROLE_MODEL_TEXT, str(row["model_name"]))
+                            it.setData(_ROLE_WORKS_TEXT, w_paren)
+                        if c_i in (0, 3, 6):
+                            it.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                        elif c_i in (4, 5):
+                            it.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                        if c_i == 5:
+                            f = it.font()
+                            f.setBold(True)
+                            it.setFont(f)
+                            it.setForeground(QColor("#145A32"))
+                        elif c_i == 6 and row.get("billed"):
+                            it.setBackground(QColor("#92D050"))
+                            it.setForeground(QColor("#145A32"))
+                        self.tbl.setItem(r_i, c_i, it)
         finally:
             self._filling_table = False
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._filling_table or item.column() != 5:
+        if self._filling_table:
+            return
+        price_col = 2 if self._view_mode == "qty" else 4
+        sum_col = 3 if self._view_mode == "qty" else 5
+        if item.column() != price_col:
             return
         r_i = item.row()
-        if not (0 <= r_i < len(self._rows)):
+        if not (0 <= r_i < len(self._display_rows)):
             return
         new_p = _safe_int(item.text())
-        self._rows[r_i]["unit_price"] = new_p
-        self._rows[r_i]["sum"] = new_p * int(self._rows[r_i].get("qty") or 1)
+        row = self._display_rows[r_i]
+        row["unit_price"] = new_p
+        row["sum"] = new_p * int(row.get("qty") or 1)
         self._filling_table = True
         try:
             item.setText(str(new_p))
-            sum_it = self.tbl.item(r_i, 6)
+            sum_it = self.tbl.item(r_i, sum_col)
             if sum_it is not None:
-                sum_it.setText(format_rub(self._rows[r_i]["sum"]) if self._rows[r_i]["sum"] else "—")
+                sum_it.setText(format_rub(row["sum"]) if row["sum"] else "—")
         finally:
             self._filling_table = False
         _d1, _d2, period_lbl = self._resolve_period()
         self._update_totals(period_lbl)
 
     def _update_totals(self, period_lbl: str) -> None:
-        total = sum(int(r.get("sum") or 0) for r in self._rows)
-        c_cnt = sum(1 for r in self._rows if r["section_code"] == "cartridge")
-        p_cnt = sum(1 for r in self._rows if r["section_code"] == "printer")
-        t_cnt = sum(1 for r in self._rows if r["section_code"] == "typo")
+        total = sum(int(r.get("sum") or 0) for r in self._display_rows)
+        c_cnt = sum(1 for r in self._raw_rows if r["section_code"] == "cartridge")
+        p_cnt = sum(1 for r in self._raw_rows if r["section_code"] == "printer")
+        t_cnt = sum(1 for r in self._raw_rows if r["section_code"] == "typo")
         unb = sum(
             1
-            for r in self._rows
-            if r["section_code"] == "cartridge"
+            for r in self._raw_rows
+            if r["section_code"] in ("cartridge", "printer")
             and not r.get("billed")
             and not (r.get("raw_record") or {}).get("is_archive")
             and int((r.get("raw_record") or {}).get("id") or 0) > 0
         )
         self.summary_lbl.setText(
-            f"{period_lbl}  •  Позиций: {len(self._rows)} "
+            f"{period_lbl}  •  Всего: {len(self._raw_rows)} "
             f"(Картриджи: {c_cnt}, Техника: {p_cnt}, Типография: {t_cnt})"
         )
         self.total_lbl.setText(f"Итого: {format_rub(total)}")
         self.btn_bill.setEnabled(unb > 0)
         self.btn_bill.setText(f"Выставить счёт ({unb} шт.)" if unb > 0 else "Счета выставлены")
 
-    def _mark_report_cartridges_billed(self) -> None:
-        targets = [
+    def _mark_report_items_billed(self) -> None:
+        cart_targets = [
             r["raw_record"]
-            for r in self._rows
+            for r in self._raw_rows
             if r["section_code"] == "cartridge"
             and not r.get("billed")
             and isinstance(r.get("raw_record"), dict)
             and not r["raw_record"].get("is_archive")
             and int(r["raw_record"].get("id") or 0) > 0
         ]
-        if not targets:
+        prn_targets = [
+            r["raw_record"]
+            for r in self._raw_rows
+            if r["section_code"] == "printer"
+            and not r.get("billed")
+            and isinstance(r.get("raw_record"), dict)
+            and not r["raw_record"].get("is_archive")
+            and int(r["raw_record"].get("id") or 0) > 0
+        ]
+        total_cnt = len(cart_targets) + len(prn_targets)
+        if total_cnt == 0:
             return
         ans = QMessageBox.question(
             self,
             "Выставить счёт",
-            f"Отметить как оплаченные (зелёным) все картриджи из этого отчёта ({len(targets)} шт.)?",
+            f"Отметить как оплаченные (зелёным) все позиции из этого отчёта ({total_cnt} шт.)?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
 
-        grouped: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
-        for rec in targets:
-            key = (
-                str(rec.get("file_id") or ""),
-                str(rec.get("file_name") or ""),
-                str(rec.get("sheet_name") or ""),
-            )
-            grouped.setdefault(key, []).append(rec)
-
-        for (fid, fname, sh), recs in grouped.items():
+        grouped_c: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        for rec in cart_targets:
+            key = (str(rec.get("file_id") or ""), str(rec.get("file_name") or ""), str(rec.get("sheet_name") or ""))
+            grouped_c.setdefault(key, []).append(rec)
+        for (fid, fname, sh), recs in grouped_c.items():
             rec_ids = [int(x["id"]) for x in recs if int(x.get("id") or 0) > 0]
             row_nums = [int(x["row_num"]) for x in recs if int(x.get("row_num") or 0) >= 2 and not x.get("pending")]
             if rec_ids:
@@ -847,25 +1175,51 @@ class ClientReportWidget(QWidget):
                         payload={"billed": True, "record_ids": rec_ids, "row_nums": row_nums},
                     )
 
+        grouped_p: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        for rec in prn_targets:
+            key = (str(rec.get("file_id") or ""), str(rec.get("file_name") or ""), str(rec.get("sheet_name") or ""))
+            grouped_p.setdefault(key, []).append(rec)
+        for (fid, fname, sh), recs in grouped_p.items():
+            rec_ids = [int(x["id"]) for x in recs if int(x.get("id") or 0) > 0]
+            row_nums = [int(x["row_num"]) for x in recs if int(x.get("row_num") or 0) >= 2 and not x.get("pending")]
+            if rec_ids:
+                self.cache_db.set_printer_records_billed_local(rec_ids, True)
+                if fid and fid != "LOCAL_PRINTERS_TEST":
+                    self.cache_db.enqueue_op(
+                        op_type="set_printer_billed",
+                        file_id=fid,
+                        file_name=fname,
+                        sheet_name=sh,
+                        local_record_id=0,
+                        payload={"billed": True, "record_ids": rec_ids, "row_nums": row_nums},
+                    )
+
         self.recalculate()
         self.billed_changed.emit()
-        QMessageBox.information(self, "Готово", f"Отмечено счётом картриджей: {len(targets)} шт.")
+        QMessageBox.information(self, "Готово", f"Отмечено счётом позиций: {total_cnt} шт.")
 
     def _open_print_preview(self) -> None:
         client = self.client_box.text().strip()
-        if not client or not self._rows:
+        if not client or not self._display_rows:
             QMessageBox.information(self, "Печать", "Нет данных для печати. Выберите клиента и период.")
             return
         _d1, _d2, period_lbl = self._resolve_period()
         org = str(self.config.get("price_print_org", "ЭКСЕЛЕНТ-ПСКОВ") or "ЭКСЕЛЕНТ-ПСКОВ")
-        html = build_client_report_html(self._rows, client_name=client, period_title=period_lbl, org_name=org)
+        html = build_client_report_html(
+            self._display_rows,
+            client_name=client,
+            period_title=period_lbl,
+            org_name=org,
+            view_mode=self._view_mode,
+            with_prices=self.chk_with_prices.isChecked(),
+        )
         safe_cl = re.sub(r'[<>:"/\\|?*]+', "_", client)[:40]
         dlg = _ClientPrintPreviewDialog(html, f"Отчёт_{safe_cl}_{datetime.now().strftime('%Y-%m')}.pdf", parent=self)
         dlg.exec()
 
     def _export_xlsx(self) -> None:
         client = self.client_box.text().strip()
-        if not client or not self._rows:
+        if not client or not self._display_rows:
             QMessageBox.information(self, "Excel", "Нет данных для выгрузки. Выберите клиента и период.")
             return
         _d1, _d2, period_lbl = self._resolve_period()
@@ -878,7 +1232,15 @@ class ClientReportWidget(QWidget):
             path += ".xlsx"
         try:
             org = str(self.config.get("price_print_org", "ЭКСЕЛЕНТ-ПСКОВ") or "ЭКСЕЛЕНТ-ПСКОВ")
-            export_client_report_xlsx(path, self._rows, client_name=client, period_title=period_lbl, org_name=org)
+            export_client_report_xlsx(
+                path,
+                self._display_rows,
+                client_name=client,
+                period_title=period_lbl,
+                org_name=org,
+                view_mode=self._view_mode,
+                with_prices=self.chk_with_prices.isChecked(),
+            )
             QMessageBox.information(self, "Excel сохранён", f"Файл сохранён:\n{path}")
         except Exception as exc:
             QMessageBox.warning(self, "Ошибка выгрузки", f"Не удалось сохранить Excel:\n{exc}")

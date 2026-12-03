@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 
 from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
+from app.themes import get_theme_palette
 from app.paths import get_typo_order_dir
 from app.typo_data import (
     TYPO_CATEGORIES,
@@ -971,7 +972,7 @@ class _TypoOrderCard(QFrame):
 
     clicked = Signal(str)
 
-    def __init__(self, order: Dict[str, Any], selected: bool = False, my_uid: str = "", parent=None):
+    def __init__(self, order: Dict[str, Any], selected: bool = False, my_uid: str = "", palette_cfg: Optional[Dict[str, str]] = None, parent=None):
         super().__init__(parent)
         self.order_uid = str(order.get("order_uid") or "")
         st = normalize_typo_status(order.get("status"))
@@ -987,11 +988,15 @@ class _TypoOrderCard(QFrame):
         self.setObjectName("TypoOrderCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+        pal = palette_cfg or {}
+        p_sel = pal.get("selection", "#E6F7EC")
+        p_acc = pal.get("accent", "#198744")
+        p_hdr = pal.get("header", "#145A32")
         if selected:
             self.setStyleSheet(
-                "QFrame#TypoOrderCard { background-color: #E6F7EC; border: 1.5px solid #198744; border-radius: 8px; }"
+                f"QFrame#TypoOrderCard {{ background-color: {p_sel}; border: 1.5px solid {p_acc}; border-radius: 8px; }}"
             )
-            accent_color = "#E74C3C" if unconfirmed else "#145A32"
+            accent_color = "#E74C3C" if unconfirmed else p_hdr
         elif unconfirmed:
             self.setStyleSheet(
                 "QFrame#TypoOrderCard { background-color: #FFF8EB; border: 1.5px solid #E67E22; border-radius: 8px; }"
@@ -1125,6 +1130,7 @@ class _TypoFeedRow(_DropFilesFrame):
         my_uid: str = "",
         online_peer_uids: Optional[Set[str]] = None,
         downloading_keys: Optional[Set[Tuple[str, str]]] = None,
+        palette_cfg: Optional[Dict[str, str]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -1139,8 +1145,9 @@ class _TypoFeedRow(_DropFilesFrame):
         self.setObjectName("TypoFeedRow")
         self.files_dropped.connect(lambda paths: self.row_files_dropped.emit(self.order_uid, paths))
 
+        pal = palette_cfg or {}
         if highlighted:
-            bg, bd, bw = "#F2FBF5", "#198744", 2
+            bg, bd, bw = pal.get("card", "#F2FBF5"), pal.get("accent", "#198744"), 2
         elif unconfirmed:
             bg, bd, bw = "#FFFBF2", "#E67E22", 2
         elif st == "done":
@@ -1190,7 +1197,7 @@ class _TypoFeedRow(_DropFilesFrame):
         dl_btns.setSpacing(5)
         is_pending_dl = (dl_st == "pending") and (st != "done")
 
-        btn_acc = QPushButton("Принять" if is_pending_dl else "✓ Принято")
+        btn_acc = QPushButton("Принять" if is_pending_dl else " Принято")
         btn_acc.setFixedHeight(26)
         btn_acc.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_acc.setEnabled(is_pending_dl)
@@ -1201,6 +1208,8 @@ class _TypoFeedRow(_DropFilesFrame):
                 "QPushButton:hover { background-color: #145A32; }"
             )
         else:
+            btn_acc.setIcon(_make_check_icon("#145A32", size=11))
+            btn_acc.setIconSize(QSize(11, 11))
             btn_acc.setStyleSheet(
                 "QPushButton { background-color: #EAFAF1; color: #145A32; border: 1px solid #A9DFBF; "
                 "border-radius: 5px; font-size: 8.2pt; font-weight: 600; padding: 0px 5px; }"
@@ -1502,6 +1511,9 @@ class TypographyTab(QWidget):
         self._downloading_files: Set[Tuple[str, str]] = set()
         self._open_after_download: Set[Tuple[str, str]] = set()
 
+        tc = config.get_tab_theme("typo", default_theme="peach")
+        self._palette_cfg: Dict[str, str] = get_theme_palette(tc["theme"], tc["custom_color"])
+
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
@@ -1511,6 +1523,11 @@ class TypographyTab(QWidget):
         self._build_ui()
         self._apply_styles()
         self.refresh_all()
+
+    def apply_palette(self, palette_cfg: Dict[str, str]) -> None:
+        self._palette_cfg = dict(palette_cfg or {})
+        self._apply_styles()
+        self._rebuild_both_panes()
 
     def get_order_dir_for_order(self, order: Optional[Dict[str, Any]], fallback_uid: str = "") -> Path:
         return _resolve_order_folder(order, fallback_uid=fallback_uid, create=True)
@@ -1640,7 +1657,8 @@ class TypographyTab(QWidget):
         lay.setSpacing(8)
 
         # Clean 3-column header strip matching Variant 2
-        hdr_bar = QFrame()
+        self.feed_hdr_bar = QFrame()
+        hdr_bar = self.feed_hdr_bar
         hdr_bar.setObjectName("TypoFeedHeader")
         hdr_bar.setStyleSheet(
             "QFrame#TypoFeedHeader { background-color: #EDF6F0; border: 1px solid #C8DDD0; border-radius: 7px; }"
@@ -1649,15 +1667,18 @@ class TypographyTab(QWidget):
         hl.setContentsMargins(12, 6, 12, 6)
         hl.setSpacing(12)
 
-        h1 = QLabel("Дата время")
+        self._feed_h1 = QLabel("Дата время")
+        h1 = self._feed_h1
         h1.setFixedWidth(162)
         h1.setAlignment(Qt.AlignmentFlag.AlignCenter)
         h1.setStyleSheet("font-size: 9.2pt; font-weight: 800; color: #145A32; background: transparent;")
 
-        h2 = QLabel("Задание и файлы")
+        self._feed_h2 = QLabel("Задание и файлы")
+        h2 = self._feed_h2
         h2.setStyleSheet("font-size: 9.2pt; font-weight: 800; color: #145A32; background: transparent;")
 
-        h3 = QLabel("Статус")
+        self._feed_h3 = QLabel("Статус")
+        h3 = self._feed_h3
         h3.setFixedWidth(164)
         h3.setAlignment(Qt.AlignmentFlag.AlignCenter)
         h3.setStyleSheet("font-size: 9.2pt; font-weight: 800; color: #145A32; background: transparent;")
@@ -1851,46 +1872,70 @@ class TypographyTab(QWidget):
         return scroll
 
     def _apply_styles(self) -> None:
+        p = self._palette_cfg
+        bg = p.get("bg", "#F0F4F2")
+        card = p.get("card", "#F5FAF7")
+        border = p.get("border", "#C8D8CE")
+        header = p.get("header", "#145A32")
+        accent = p.get("accent", "#198744")
+        accent_hover = p.get("accent_hover", "#145A32")
+        sel = p.get("selection", "#E6F7EC")
+
         self.setStyleSheet(
-            """
-            TypographyTab {
-                background-color: #F0F4F2;
-            }
-            QFrame#TypoLeftCard, QFrame#TypoRightCard {
+            f"""
+            TypographyTab {{
+                background-color: {bg};
+            }}
+            QFrame#TypoLeftCard, QFrame#TypoRightCard {{
                 background-color: #FFFFFF;
-                border: 1px solid #C8D8CE;
+                border: 1.5px solid {border};
                 border-radius: 10px;
-            }
+            }}
             QScrollArea#TypoQueueScroll, QWidget#TypoQueueBody,
-            QScrollArea#TypoFeedScroll, QWidget#TypoFeedBody {
+            QScrollArea#TypoFeedScroll, QWidget#TypoFeedBody {{
                 background-color: transparent;
-            }
-            QWidget#TypoFeedPage, QScrollArea#TypoFormScroll, QWidget#TypoFormBody, QWidget#TypoEmptyBody {
+            }}
+            QWidget#TypoFeedPage, QScrollArea#TypoFormScroll, QWidget#TypoFormBody, QWidget#TypoEmptyBody {{
                 background-color: #FFFFFF;
                 border-radius: 10px;
-            }
-            QWidget#TypoDraftFilesHost, QWidget#TypoQuickSvcsHost {
+            }}
+            QWidget#TypoDraftFilesHost, QWidget#TypoQuickSvcsHost {{
                 background-color: transparent;
-            }
-            QPushButton[typoFilter="true"] {
-                background-color: #F4F7F5;
-                border: 1px solid #D0DDD5;
+            }}
+            QPushButton[typoFilter="true"] {{
+                background-color: {card};
+                border: 1px solid {border};
                 border-radius: 9px;
                 padding: 0px 8px;
                 font-size: 8.4pt;
                 font-weight: 600;
                 color: #34495E;
-            }
-            QPushButton[typoFilter="true"]:hover:!checked {
-                background-color: #E6F7EC;
-            }
-            QPushButton[typoFilter="true"]:checked {
-                background-color: #198744;
-                border-color: #198744;
+            }}
+            QPushButton[typoFilter="true"]:hover:!checked {{
+                background-color: {sel};
+            }}
+            QPushButton[typoFilter="true"]:checked {{
+                background-color: {accent};
+                border-color: {header};
                 color: #FFFFFF;
-            }
+            }}
             """
         )
+        accent_btn_qss = (
+            f"QPushButton {{ background-color: {accent}; border: 1px solid {header}; border-radius: 6px; "
+            f"color: #FFFFFF; font-weight: 700; padding: 0px 14px; }}"
+            f"QPushButton:hover {{ background-color: {accent_hover}; }}"
+        )
+        self.btn_new_order.setStyleSheet(accent_btn_qss)
+        self.btn_form_save.setStyleSheet(accent_btn_qss)
+        self.feed_hdr_bar.setStyleSheet(
+            f"QFrame#TypoFeedHeader {{ background-color: {card}; border: 1px solid {border}; border-radius: 7px; }}"
+        )
+        hdr_lbl_qss = f"font-size: 9.2pt; font-weight: 800; color: {header}; background: transparent;"
+        self._feed_h1.setStyleSheet(hdr_lbl_qss)
+        self._feed_h2.setStyleSheet(hdr_lbl_qss)
+        self._feed_h3.setStyleSheet(hdr_lbl_qss)
+        self.form_title_lbl.setStyleSheet(f"font-size: 13.5pt; font-weight: 800; color: {header}; background: transparent;")
 
     @staticmethod
     def _clear_layout_widgets(layout) -> None:
@@ -1965,7 +2010,7 @@ class TypographyTab(QWidget):
         my_uid = str(self.config.get_user_id() or "")
         for idx, o in enumerate(orders):
             uid = str(o.get("order_uid") or "")
-            card = _TypoOrderCard(o, selected=(uid == self._selected_order_uid), my_uid=my_uid)
+            card = _TypoOrderCard(o, selected=(uid == self._selected_order_uid), my_uid=my_uid, palette_cfg=self._palette_cfg)
             card.clicked.connect(self._select_order)
             self.queue_lay.insertWidget(idx, card)
 
@@ -2006,6 +2051,7 @@ class TypographyTab(QWidget):
                 my_uid=my_uid,
                 online_peer_uids=online_uids,
                 downloading_keys=self._downloading_files,
+                palette_cfg=self._palette_cfg,
             )
             row_w.accept_deadline_clicked.connect(self._accept_order_deadline)
             row_w.custom_deadline_clicked.connect(self._set_custom_order_deadline)

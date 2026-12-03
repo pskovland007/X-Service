@@ -745,6 +745,7 @@ class EmployeeTab(QWidget):
 
         # ==================== TOOLBAR ABOVE TABLE ====================
         tb = QHBoxLayout()
+        tb.setContentsMargins(0, 0, 13, 0)
         tb.setSpacing(6)
 
         tb.addWidget(QLabel("Лист:"))
@@ -789,11 +790,6 @@ class EmployeeTab(QWidget):
         tb.addWidget(self.chk_unbilled, 0, Qt.AlignmentFlag.AlignVCenter)
         tb.addWidget(self.chk_only_comments, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_info = QPushButton("ℹ Инфо")
-        self.btn_info.setFixedHeight(28)
-        self.btn_info.setToolTip("Открыть карточку записи (редактирование и удаление)")
-        self.btn_info.clicked.connect(self._open_selected_info)
-
         self.btn_bill = QPushButton("Счёт")
         self.btn_bill.setObjectName("BillGreenBtn")
         self.btn_bill.setFixedHeight(28)
@@ -815,16 +811,11 @@ class EmployeeTab(QWidget):
         self.btn_table_settings = make_toolbar_gear_button(self)
         self.btn_table_settings.clicked.connect(self._open_table_settings)
 
-        self.count_label = QLabel("0")
-        self.count_label.setStyleSheet("color: #566573; font-weight: 600; padding: 0 3px;")
-
-        tb.addWidget(self.btn_info)
         tb.addWidget(self.btn_bill)
         tb.addWidget(self.btn_unbill)
         tb.addWidget(self.btn_print)
         tb.addWidget(self.btn_sync)
         tb.addWidget(self.btn_table_settings)
-        tb.addWidget(self.count_label)
         root.addLayout(tb)
 
         # ==================== FULL SHEET TABLE + ⚙ HEADER GEAR ====================
@@ -2059,7 +2050,6 @@ class EmployeeTab(QWidget):
         self.table_model.set_rows(rows, show_every_row_meta=filtered_mode)
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
-        self.count_label.setText(f"Строк: {len(rows)}")
 
         if scroll_to_bottom and rows:
             QTimer.singleShot(25, self.table_view.scrollToBottom)

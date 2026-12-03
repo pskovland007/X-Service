@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
-from app.employee_tab import resolve_ctrl_shortcut_key
+from app.employee_tab import _norm_org_key, resolve_ctrl_shortcut_key
 from app.table_prefs import DENSITY_ROW_HEIGHT
 from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
@@ -582,17 +582,29 @@ class PrintersTableModel(QAbstractTableModel):
                     "parity": 0,
                 }
             )
+            parity = 0
+            prev_client = ""
+            day_start_idx = len(meta)
             for idx_in_day, rec in enumerate(grp_recs):
+                c_key = _norm_org_key(str(rec.get("client") or ""))
+                is_new_client = (idx_in_day == 0) or (c_key != prev_client) or (c_key == "__fl__")
+                if idx_in_day > 0 and is_new_client:
+                    parity = 1 - parity
                 display.append(rec)
                 meta.append(
                     {
                         "is_day_header": False,
                         "is_new_day": False,
-                        "is_new_client": idx_in_day > 0,
-                        "is_end_client": True,
-                        "parity": idx_in_day % 2,
+                        "is_new_client": is_new_client,
+                        "is_end_client": False,
+                        "parity": parity,
                     }
                 )
+                prev_client = c_key
+            day_end_idx = len(meta)
+            for k in range(day_start_idx, day_end_idx):
+                if k == day_end_idx - 1 or meta[k + 1]["is_new_client"]:
+                    meta[k]["is_end_client"] = True
 
         self._rows = display
         self._meta = meta
@@ -604,6 +616,19 @@ class PrintersTableModel(QAbstractTableModel):
 
     def is_new_day_row(self, row: int) -> bool:
         return False
+
+    def client_batch_row_indices(self, row: int) -> List[int]:
+        """Returns all consecutive data row indices belonging to the same client batch on that day."""
+        n = len(self._rows)
+        if not (0 <= row < n) or len(self._meta) != n or self.is_day_header_row(row):
+            return []
+        start = row
+        while start > 0 and not self.is_day_header_row(start - 1) and not self._meta[start].get("is_new_client", True):
+            start -= 1
+        end = row
+        while end + 1 < n and not self.is_day_header_row(end + 1) and not self._meta[end + 1].get("is_new_client", True):
+            end += 1
+        return list(range(start, end + 1))
 
     def all_rows(self) -> List[Dict[str, Any]]:
         return list(self._raw_rows)
@@ -723,7 +748,7 @@ class PrintersTableModel(QAbstractTableModel):
         if role == ROLE_CLIENT_GROUP_PARITY:
             return int(m.get("parity", 0))
         if role == ROLE_IS_BILLED:
-            return False
+            return bool(rec.get("billed"))
         if role == ROLE_COMMENT:
             return ""
         if role == ROLE_WEAR:
@@ -973,6 +998,7 @@ class PrintersTab(QWidget):
 
         # ==================== TOOLBAR ====================
         tb = QHBoxLayout()
+        tb.setContentsMargins(0, 0, 13, 0)
         tb.setSpacing(6)
 
         tb.addWidget(QLabel("Лист:"))
@@ -1003,9 +1029,15 @@ class PrintersTab(QWidget):
         self.filter_edit.textChanged.connect(lambda _: self._filter_timer.start())
         tb.addWidget(self.filter_edit, 1)
 
-        self.btn_info = QPushButton("ℹ Инфо")
-        self.btn_info.setFixedHeight(28)
-        self.btn_info.clicked.connect(self._open_selected_info)
+        self.btn_bill = QPushButton("Счёт")
+        self.btn_bill.setObjectName("BillGreenBtn")
+        self.btn_bill.setFixedHeight(28)
+        self.btn_bill.setToolTip("Отметить выделенный блок клиента как «Счёт выставлен» (#92D050)")
+        self.btn_bill.clicked.connect(lambda: self._mark_selected_billed(True))
+
+        self.btn_unbill = QPushButton("Снять счёт")
+        self.btn_unbill.setFixedHeight(28)
+        self.btn_unbill.clicked.connect(lambda: self._mark_selected_billed(False))
 
         self.btn_print = QPushButton("Печать / PDF")
         self.btn_print.setFixedHeight(28)
@@ -1015,17 +1047,14 @@ class PrintersTab(QWidget):
         self.btn_sync.setFixedHeight(28)
         self.btn_sync.clicked.connect(lambda: self.reload_table(scroll_to_bottom=False) if self._is_local_test() else self.request_sync_printers.emit())
 
-        self.count_label = QLabel("0")
-        self.count_label.setStyleSheet("color: #566573; font-weight: 600; padding: 0 3px;")
-
         self.btn_table_settings = make_toolbar_gear_button(self)
         self.btn_table_settings.clicked.connect(self._open_table_settings)
 
-        tb.addWidget(self.btn_info)
+        tb.addWidget(self.btn_bill)
+        tb.addWidget(self.btn_unbill)
         tb.addWidget(self.btn_print)
         tb.addWidget(self.btn_sync)
         tb.addWidget(self.btn_table_settings)
-        tb.addWidget(self.count_label)
         root.addLayout(tb)
 
         # ==================== TABLE ====================
@@ -1084,6 +1113,15 @@ class PrintersTab(QWidget):
             }}
             QPushButton#TabPrimaryBtn:hover {{
                 background-color: {p['accent_hover']};
+            }}
+            QPushButton#BillGreenBtn {{
+                background-color: #EAFAF1;
+                color: #145A32;
+                border: 1px solid #82E0AA;
+                font-weight: 600;
+            }}
+            QPushButton#BillGreenBtn:hover {{
+                background-color: #D4EFDF;
             }}
             QTableView#PrintersTable {{
                 background-color: {p['bg']};
@@ -1229,6 +1267,8 @@ class PrintersTab(QWidget):
         is_active = self._is_active_sheet_selected()
         self.form_card.setVisible(is_active)
         self.readonly_badge.setVisible(not is_active)
+        self.btn_bill.setEnabled(is_active)
+        self.btn_unbill.setEnabled(is_active)
 
     def _lookup_serial(self) -> None:
         sn = self.serial_edit.text().strip()
@@ -1367,10 +1407,7 @@ class PrintersTab(QWidget):
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
 
-        if limit and total_in_sheet > len(rows):
-            self.count_label.setText(f"Посл. {len(rows):,} из {total_in_sheet:,}".replace(",", " "))
-        else:
-            self.count_label.setText(f"Строк: {len(rows):,}".replace(",", " "))
+
 
         if scroll_to_bottom and rows:
             QTimer.singleShot(25, self.table_view.scrollToBottom)
@@ -1561,6 +1598,26 @@ class PrintersTab(QWidget):
                         local_record_id=rid,
                         payload=prev,
                     )
+        elif act == "bill":
+            prev_states = entry.get("previous") or []
+            for billed_val in (True, False):
+                ids = [int(x["id"]) for x in prev_states if bool(x["billed"]) is billed_val]
+                rnums = [
+                    int(x["row_num"])
+                    for x in prev_states
+                    if bool(x["billed"]) is billed_val and int(x["row_num"]) >= 2
+                ]
+                if ids:
+                    self.cache_db.set_printer_records_billed_local(ids, billed_val)
+                    if not is_local:
+                        self.cache_db.enqueue_op(
+                            op_type="set_printer_billed",
+                            file_id=self.table_cfg["spreadsheet_id"],
+                            file_name=self.table_cfg["name"],
+                            sheet_name=target_sheet,
+                            local_record_id=0,
+                            payload={"billed": billed_val, "record_ids": ids, "row_nums": rnums},
+                        )
         self.reload_table(scroll_to_bottom=False)
         self.data_changed.emit()
         self.request_flush_queue.emit()
@@ -1691,6 +1748,17 @@ class PrintersTab(QWidget):
             a_paste.setEnabled(bool(self._clipboard_records))
             a_paste.triggered.connect(lambda: self._insert_cloned_records(self._clipboard_records, "Вставлено (Ctrl+V)"))
             menu.addAction(a_paste)
+            menu.addSeparator()
+
+            a_bill = QAction("Счёт (закрасить весь блок клиента)", menu)
+            a_bill.setEnabled(bool(recs))
+            a_bill.triggered.connect(lambda: self._mark_selected_billed(True))
+            menu.addAction(a_bill)
+
+            a_unbill = QAction("Снять счёт (весь блок клиента)", menu)
+            a_unbill.setEnabled(bool(recs))
+            a_unbill.triggered.connect(lambda: self._mark_selected_billed(False))
+            menu.addAction(a_unbill)
             menu.addSeparator()
 
             a_info = QAction("ℹ Инфо / Редактировать", menu)
@@ -1852,6 +1920,50 @@ class PrintersTab(QWidget):
         fn = getattr(hdr, "_flush_column_widths", None)
         if callable(fn):
             fn()
+
+    def _mark_selected_billed(self, billed: bool) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        sel = self.table_view.selectionModel()
+        if not sel:
+            return
+        selected_indices = sorted({idx.row() for idx in sel.selectedRows()})
+        if not selected_indices:
+            QMessageBox.information(self, "Счёт", "Выделите одну или несколько строк в таблице.")
+            return
+
+        expanded_rows = set()
+        for r_idx in selected_indices:
+            for batch_r in self.table_model.client_batch_row_indices(r_idx):
+                expanded_rows.add(batch_r)
+        recs = [r for r in (self.table_model.row_at(i) for i in sorted(expanded_rows)) if r]
+        if not recs:
+            return
+
+        sheet = self._current_sheet_name()
+        is_local = self._is_local_test()
+        prev_states = [
+            {"id": int(r["id"]), "row_num": int(r.get("row_num") or 0), "billed": bool(r.get("billed"))}
+            for r in recs
+            if r.get("id")
+        ]
+        rec_ids = [x["id"] for x in prev_states]
+        row_nums = [int(r["row_num"]) for r in recs if int(r.get("row_num") or 0) >= 2 and not r.get("pending")]
+
+        self.cache_db.set_printer_records_billed_local(rec_ids, billed)
+        if not is_local:
+            self.cache_db.enqueue_op(
+                op_type="set_printer_billed",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=sheet,
+                local_record_id=0,
+                payload={"billed": billed, "record_ids": rec_ids, "row_nums": row_nums},
+            )
+        self._push_undo({"action": "bill", "previous": prev_states})
+        self.reload_table(scroll_to_bottom=False)
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
 
     def _open_print_dialog(self) -> None:
         rows = self._selected_records()

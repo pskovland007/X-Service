@@ -1709,7 +1709,8 @@ class MainWindow(QMainWindow):
 
         # Right side: Typography, Price List, Reports (all toggleable + custom tab colors!)
         if self.config.is_tab_visible("typo"):
-            t_ic, _t_pal = _tab_dot("typo", "peach")
+            t_ic, t_pal = _tab_dot("typo", "peach")
+            self.typo_tab.apply_palette(t_pal)
             self._typo_base_tab_icon = t_ic
             _add_right(self.typo_tab, "Типография", icon=t_ic)
 
@@ -2714,6 +2715,7 @@ class MainWindow(QMainWindow):
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
         dlg.typo_services_updated.connect(self._on_typo_services_updated_from_settings)
+        dlg.price_updated.connect(self._on_price_updated_from_settings)
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
         res = dlg.exec()
@@ -2745,6 +2747,10 @@ class MainWindow(QMainWindow):
     def _on_typo_services_updated_from_settings(self) -> None:
         self.typo_tab.refresh_all()
         self._on_typo_services_changed()
+
+    def _on_price_updated_from_settings(self) -> None:
+        self.price_tab.refresh_all()
+        self._on_price_changed()
 
     def _on_archives_updated_from_settings(self) -> None:
         self._refresh_filter_combos()
@@ -3174,7 +3180,9 @@ class MainWindow(QMainWindow):
     def _on_reports_billed_changed(self) -> None:
         for tab in self.employee_tabs.values():
             tab.reload_table(scroll_to_bottom=False)
-        self._dirty_tabs.add("search_cartridges")
+        if self.printers_tab is not None:
+            self.printers_tab.reload_table(scroll_to_bottom=False)
+        self._dirty_tabs.update({"search_cartridges", "search_printers"})
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
 

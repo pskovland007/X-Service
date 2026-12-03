@@ -1911,6 +1911,12 @@ class SheetsClient:
         first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
         has_receipt = self._sheet_has_receipt_col(first_row)
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+        green_rows: set = set()
+        if values:
+            try:
+                green_rows = self._read_column_a_green_rows_range(sh, active_year, 2, len(values) + 1)
+            except Exception:
+                green_rows = set()
 
         records: List[Dict[str, Any]] = []
         last_date = ""
@@ -1963,6 +1969,7 @@ class SheetsClient:
                     "work_time": work_time,
                     "cost": cost,
                     "comment": comment,
+                    "billed": idx in green_rows,
                 }
             )
 
@@ -2362,6 +2369,16 @@ class SheetsClient:
                     if target_row >= 2:
                         self.delete_printer_record(tbl, sheet_name, target_row)
                         deleted_printer_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                elif op_type == "set_printer_billed":
+                    billed = bool(payload.get("billed"))
+                    rec_ids = payload.get("record_ids") or []
+                    row_nums = list(payload.get("row_nums") or [])
+                    for rid in rec_ids:
+                        r_obj = cache_db.get_printer_record_by_id(int(rid))
+                        if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                            row_nums.append(int(r_obj["row_num"]))
+                    if row_nums:
+                        self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
 
                 if op.get("file_id"):
                     self.last_flushed_file_ids.add(str(op["file_id"]))

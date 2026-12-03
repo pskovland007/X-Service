@@ -303,6 +303,8 @@ class CacheDB:
                 conn.execute("ALTER TABLE printer_records ADD COLUMN receipt TEXT NOT NULL DEFAULT ''")
             if "receipt_lower" not in prn_cols:
                 conn.execute("ALTER TABLE printer_records ADD COLUMN receipt_lower TEXT NOT NULL DEFAULT ''")
+            if "billed" not in prn_cols:
+                conn.execute("ALTER TABLE printer_records ADD COLUMN billed INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_printers_receipt ON printer_records(receipt_lower)")
 
             op_cols = {row["name"] for row in conn.execute("PRAGMA table_info(pending_ops)").fetchall()}
@@ -1047,6 +1049,22 @@ class CacheDB:
                 """,
                 (target, target.lower(), max(1, total_add)),
             )
+            # Also unify client name in local records so reports & statistics keep every single merged entry!
+            src_lows = sorted({str(s or "").strip().lower() for s in (source_orgs or []) if str(s or "").strip() and str(s or "").strip() != target})
+            if src_lows:
+                ph = ",".join("?" for _ in src_lows)
+                conn.execute(
+                    f"UPDATE records SET org = ?, org_lower = ? WHERE org_lower IN ({ph})",
+                    [target, target.lower()] + src_lows,
+                )
+                conn.execute(
+                    f"UPDATE printer_records SET client = ?, client_lower = ? WHERE client_lower IN ({ph})",
+                    [target, target.lower()] + src_lows,
+                )
+                conn.execute(
+                    f"UPDATE typo_orders SET client = ? WHERE LOWER(client) IN ({ph})",
+                    [target] + src_lows,
+                )
         if merged > 0:
             self.record_org_rule(rename_map={str(s).strip(): target for s in (source_orgs or []) if str(s or "").strip()})
         return merged
@@ -1131,6 +1149,75 @@ class CacheDB:
                 conn.execute("DELETE FROM catalog_models WHERE model = ?", (m,))
         self.record_model_rule(deleted=clean)
         return len(clean)
+
+    def merge_models_into(
+        self,
+        target_model: str,
+        source_models: List[str],
+        is_inkjet: Optional[bool] = None,
+    ) -> int:
+        target = str(target_model or "").strip()
+        if not target:
+            return 0
+        merged = 0
+        with self._connect() as conn:
+            total_add = 0
+            ink_val: Optional[int] = (1 if is_inkjet else 0) if is_inkjet is not None else None
+            t_row = conn.execute("SELECT is_inkjet FROM catalog_models WHERE model = ?", (target,)).fetchone()
+            if t_row is not None and ink_val is None:
+                ink_val = int(t_row["is_inkjet"] or 0)
+
+            for src in source_models or []:
+                s_clean = str(src or "").strip()
+                if not s_clean or s_clean == target:
+                    continue
+                row = conn.execute(
+                    "SELECT is_inkjet, usage_count FROM catalog_models WHERE model = ?",
+                    (s_clean,),
+                ).fetchone()
+                if row is not None:
+                    total_add += int(row["usage_count"] or 0)
+                    if ink_val is None:
+                        ink_val = int(row["is_inkjet"] or 0)
+                    conn.execute("DELETE FROM catalog_models WHERE model = ?", (s_clean,))
+                    merged += 1
+
+            conn.execute(
+                """
+                INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(model) DO UPDATE SET
+                    model_lower = excluded.model_lower,
+                    is_inkjet = excluded.is_inkjet,
+                    usage_count = catalog_models.usage_count + excluded.usage_count
+                """,
+                (target, target.lower(), int(ink_val or 0), max(1, total_add)),
+            )
+
+            # Update local records so statistics and reports preserve exact total counts under target model!
+            src_lows = sorted(
+                {
+                    str(s or "").strip().lower()
+                    for s in (source_models or [])
+                    if str(s or "").strip() and str(s or "").strip() != target
+                }
+            )
+            if src_lows:
+                ph = ",".join("?" for _ in src_lows)
+                conn.execute(
+                    f"UPDATE records SET cartridge = ?, cartridge_lower = ? WHERE cartridge_lower IN ({ph})",
+                    [target, target.lower()] + src_lows,
+                )
+
+        if merged > 0:
+            self.record_model_rule(
+                rename_map={
+                    str(s).strip(): target
+                    for s in (source_models or [])
+                    if str(s or "").strip() and str(s or "").strip() != target
+                }
+            )
+        return merged
 
     def get_tab_last_sync(self, tab_key: str) -> str:
         return self.get_meta(f"tab_sync:{str(tab_key or '').strip()}", "")
@@ -2330,6 +2417,7 @@ class CacheDB:
             cost = str(r.get("cost") or "").strip()
             comment = str(r.get("comment") or "").strip()
             row_num = int(r.get("row_num") or 0)
+            billed = 1 if r.get("billed") else 0
 
             rows_to_insert.append(
                 (
@@ -2355,6 +2443,7 @@ class CacheDB:
                     work_time,
                     cost,
                     comment,
+                    billed,
                     0,
                 )
             )
@@ -2400,8 +2489,8 @@ class CacheDB:
                         file_id, file_name, sheet_name, row_num, is_archive,
                         client, client_lower, receipt, receipt_lower, device, device_lower, serial, serial_lower,
                         counter, work, work_lower, date_str, master, master_lower,
-                        work_time, cost, comment, pending
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        work_time, cost, comment, billed, pending
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     filtered_rows,
                 )
@@ -2460,8 +2549,8 @@ class CacheDB:
                     file_id, file_name, sheet_name, row_num, is_archive,
                     client, client_lower, receipt, receipt_lower, device, device_lower, serial, serial_lower,
                     counter, work, work_lower, date_str, master, master_lower,
-                    work_time, cost, comment, pending
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    work_time, cost, comment, billed, pending
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec["file_id"],
@@ -2485,6 +2574,7 @@ class CacheDB:
                     work_time,
                     cost,
                     comment,
+                    1 if rec.get("billed") else 0,
                     1 if pending else 0,
                 ),
             )
@@ -2632,6 +2722,21 @@ class CacheDB:
                     (device, device.lower()),
                 )
         return matched_id
+
+    def get_printer_record_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM printer_records WHERE id = ?", (int(record_id),)).fetchone()
+            return dict(row) if row else None
+
+    def set_printer_records_billed_local(self, record_ids: List[int], billed: bool) -> None:
+        if not record_ids:
+            return
+        with self._connect() as conn:
+            placeholders = ",".join("?" for _ in record_ids)
+            conn.execute(
+                f"UPDATE printer_records SET billed = ? WHERE id IN ({placeholders})",
+                [1 if billed else 0] + [int(x) for x in record_ids],
+            )
 
     def delete_local_printer_record(self, record_id: int) -> Optional[Dict[str, Any]]:
         rec = self.resolve_printer_record(record_id=record_id)
@@ -2802,7 +2907,7 @@ class CacheDB:
                 rows = conn.execute(
                     """
                     SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
-                           client, receipt, device, serial, counter, work, date_str, master, work_time, cost, pending
+                           client, receipt, device, serial, counter, work, date_str, master, work_time, cost, billed, pending
                     FROM printer_records
                     WHERE file_id = ?
                     """,
@@ -2812,7 +2917,7 @@ class CacheDB:
                 rows = conn.execute(
                     """
                     SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
-                           client, receipt, device, serial, counter, work, date_str, master, work_time, cost, pending
+                           client, receipt, device, serial, counter, work, date_str, master, work_time, cost, billed, pending
                     FROM printer_records
                     """
                 ).fetchall()
