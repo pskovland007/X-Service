@@ -316,7 +316,7 @@ class ChatDialog(QDialog):
         self.btn_stickers = QToolButton()
         self.btn_stickers.setIcon(make_smiley_icon(size=18))
         self.btn_stickers.setIconSize(QSize(18, 18))
-        self.btn_stickers.setToolTip("Анимированные рабочие стикеры")
+        self.btn_stickers.setToolTip("Анимированные стикеры (40 шт.)")
         self.btn_stickers.setFixedSize(34, 26)
         self.btn_stickers.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_stickers.setStyleSheet(
@@ -618,17 +618,19 @@ class ChatDialog(QDialog):
         if self._sticker_popup.isVisible():
             self._sticker_popup.hide()
             return
-        self._sticker_popup.adjustSize()
-        pw = max(300, self._sticker_popup.sizeHint().width())
-        ph = max(230, self._sticker_popup.sizeHint().height())
+        pw = 360
+        ph = 344
         pos = self.btn_stickers.mapToGlobal(QPoint(0, -ph - 6))
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
         if screen:
             avail = screen.availableGeometry()
+            pw = min(pw, max(280, avail.width() - 16))
+            ph = min(ph, max(220, avail.height() - 24))
+            pos = self.btn_stickers.mapToGlobal(QPoint(0, -ph - 6))
             if pos.x() + pw > avail.right():
                 pos.setX(max(avail.left() + 4, avail.right() - pw - 4))
             if pos.y() < avail.top():
-                pos.setY(self.btn_stickers.mapToGlobal(QPoint(0, self.btn_stickers.height() + 4)).y())
+                pos.setY(min(avail.bottom() - ph - 4, self.btn_stickers.mapToGlobal(QPoint(0, self.btn_stickers.height() + 4)).y()))
         self._sticker_popup.setGeometry(pos.x(), pos.y(), pw, ph)
         self._sticker_popup.show()
         self._sticker_popup.raise_()
