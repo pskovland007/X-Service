@@ -1,5 +1,6 @@
 from html import escape
 import json
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
@@ -790,6 +791,7 @@ class PriceTab(QWidget):
         self._active_brand: str = str(config.get("price_last_brand", "") or "")
         self._edit_unlocked: bool = bool(config.get("user_is_admin", False))
         self._row_widgets: List[PriceAccordionRow] = []
+        self._show_all_rows: bool = False
 
         saved_w = config.get_column_widths("price_table_v1")
         self._col_widths: List[int] = (
@@ -1097,6 +1099,7 @@ class PriceTab(QWidget):
             return
         self._active_category = category_code
         self._active_brand = ""
+        self._show_all_rows = False
         self.config.set("price_last_category", self._active_category, autosave=False)
         self.config.set("price_last_brand", "", autosave=True)
         self._header_model.set_category_headers(category_code)
@@ -1106,6 +1109,7 @@ class PriceTab(QWidget):
 
     def _select_brand(self, brand_name: str) -> None:
         self._active_brand = brand_name
+        self._show_all_rows = False
         self.config.set("price_last_brand", self._active_brand)
         self._apply_styles()
         self._rebuild_list()
@@ -1142,58 +1146,95 @@ class PriceTab(QWidget):
             self.brand_group.addButton(btn)
             self.brand_flow.addWidget(btn)
 
+    def _show_all_price_rows(self) -> None:
+        self._show_all_rows = True
+        self._rebuild_list()
+
     def _rebuild_list(self, expanded_keys: Optional[Set[Tuple[str, str, str]]] = None) -> None:
-        self._row_widgets.clear()
-        while self.list_layout.count() > 1:
-            it = self.list_layout.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        self.list_body.setUpdatesEnabled(False)
+        try:
+            self._row_widgets.clear()
+            while self.list_layout.count() > 1:
+                it = self.list_layout.takeAt(0)
+                if it.widget():
+                    w_old = it.widget()
+                    w_old.hide()
+                    w_old.setParent(None)
+                    w_old.deleteLater()
 
-        q = self.search_edit.text().strip()
-        brand_filter = "" if q else self._active_brand
-        items = self.cache_db.get_price_items(
-            category=self._active_category,
-            brand=brand_filter,
-            query=q,
-        )
+            q = self.search_edit.text().strip()
+            brand_filter = "" if q else self._active_brand
+            items = self.cache_db.get_price_items(
+                category=self._active_category,
+                brand=brand_filter,
+                query=q,
+            )
 
-        if not items:
-            empty = QLabel("По вашему запросу моделей не найдено.")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setStyleSheet("QLabel { color: #7F8C8D; padding: 40px; font-size: 10.5pt; background: transparent; }")
-            self.list_layout.insertWidget(0, empty)
-            self.count_lbl.setText("Позиций: 0")
-            return
+            if not items:
+                empty = QLabel("По вашему запросу моделей не найдено.")
+                empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty.setStyleSheet("QLabel { color: #7F8C8D; padding: 40px; font-size: 10.5pt; background: transparent; }")
+                self.list_layout.insertWidget(0, empty)
+                self.count_lbl.setText("Позиций: 0")
+                return
 
-        cur_brand_banner = ""
-        show_brand_banners = not brand_filter
-        exp_set = expanded_keys or set()
+            # Fast initial render in "Все" mode (80 items instantly; full list on 1 click, brand filter, or search!)
+            cap = 80
+            truncated = (not brand_filter) and (not q) and (not self._show_all_rows) and (len(items) > cap)
+            visible_items = items[:cap] if truncated else items
 
-        insert_pos = 0
-        for rec in items:
-            br = str(rec.get("brand") or "Прочие")
-            if show_brand_banners and br != cur_brand_banner:
-                cur_brand_banner = br
-                b_pal = get_brand_palette(br)
-                b_lbl = QLabel(f"  {br}")
-                b_lbl.setStyleSheet(
-                    f"QLabel {{ background-color: {b_pal['banner_bg']}; color: {b_pal['banner_text']}; "
-                    f"font-weight: 700; font-size: 9.5pt; padding: 6px 12px; "
-                    f"border-left: 4px solid {b_pal['accent']}; border-bottom: 1px solid {b_pal['card_border']}; }}"
-                )
-                self.list_layout.insertWidget(insert_pos, b_lbl)
+            cur_brand_banner = ""
+            show_brand_banners = not brand_filter
+            exp_set = expanded_keys or set()
+
+            insert_pos = 0
+            for rec in visible_items:
+                br = str(rec.get("brand") or "Прочие")
+                if show_brand_banners and br != cur_brand_banner:
+                    cur_brand_banner = br
+                    b_pal = get_brand_palette(br)
+                    b_lbl = QLabel(f"  {br}")
+                    b_lbl.setStyleSheet(
+                        f"QLabel {{ background-color: {b_pal['banner_bg']}; color: {b_pal['banner_text']}; "
+                        f"font-weight: 700; font-size: 9.5pt; padding: 6px 12px; "
+                        f"border-left: 4px solid {b_pal['accent']}; border-bottom: 1px solid {b_pal['card_border']}; }}"
+                    )
+                    self.list_layout.insertWidget(insert_pos, b_lbl)
+                    insert_pos += 1
+
+                row_w = PriceAccordionRow(rec, col_widths=self._col_widths, edit_mode=self._edit_unlocked)
+                row_w.edit_requested.connect(self._edit_item)
+                row_w.delete_requested.connect(self._delete_item)
+                if row_w.item_key() in exp_set:
+                    row_w.set_expanded(True)
+                self._row_widgets.append(row_w)
+                self.list_layout.insertWidget(insert_pos, row_w)
                 insert_pos += 1
 
-            row_w = PriceAccordionRow(rec, col_widths=self._col_widths, edit_mode=self._edit_unlocked)
-            row_w.edit_requested.connect(self._edit_item)
-            row_w.delete_requested.connect(self._delete_item)
-            if row_w.item_key() in exp_set:
-                row_w.set_expanded(True)
-            self._row_widgets.append(row_w)
-            self.list_layout.insertWidget(insert_pos, row_w)
-            insert_pos += 1
+            if truncated:
+                rem = len(items) - len(visible_items)
+                more_wrap = QWidget()
+                more_wrap.setObjectName("PriceMoreWrap")
+                more_wrap.setStyleSheet("QWidget#PriceMoreWrap { background: #FFFFFF; }")
+                ml = QHBoxLayout(more_wrap)
+                ml.setContentsMargins(14, 10, 14, 6)
+                btn_more = QPushButton(f"Показать все позиции (+ ещё {rem} шт.)")
+                btn_more.setFixedHeight(32)
+                btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_more.setStyleSheet(
+                    "QPushButton { background: #F4FBF6; color: #145A32; border: 1px solid #A9DFBF; "
+                    "border-radius: 7px; padding: 0px 18px; font-weight: 700; }"
+                    "QPushButton:hover { background: #E6F7EC; border-color: #198744; }"
+                )
+                btn_more.clicked.connect(self._show_all_price_rows)
+                ml.addStretch(1)
+                ml.addWidget(btn_more)
+                ml.addStretch(1)
+                self.list_layout.insertWidget(insert_pos, more_wrap)
 
-        self.count_lbl.setText(f"Позиций: {len(items)}")
+            self.count_lbl.setText(f"Позиций: {len(items)}")
+        finally:
+            self.list_body.setUpdatesEnabled(True)
 
     def apply_admin_mode(self) -> None:
         """Automatically enables Price editing for Admin users and locks it to view-only for regular users."""
@@ -1302,8 +1343,17 @@ class PriceTab(QWidget):
     def _ensure_price_excel_backup(self, force: bool = False) -> None:
         try:
             bpath = self._price_backup_path()
-            if force or not bpath.exists():
-                export_price_backup_xlsx(self.cache_db.get_price_items(), bpath)
+            if not force and bpath.exists():
+                return
+            items_snap = self.cache_db.get_price_items()
+
+            def _bg_export() -> None:
+                try:
+                    export_price_backup_xlsx(items_snap, bpath)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_export, name="PriceExcelBackup", daemon=True).start()
         except Exception:
             pass
 

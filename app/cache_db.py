@@ -38,6 +38,8 @@ class CacheDB:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA cache_size=-16000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             yield conn
             conn.commit()
         except Exception:
@@ -1283,9 +1285,8 @@ class CacheDB:
         """Seeds or upgrades local price_items when PRICE_DATA_VERSION advances (local-only, no Drive sync)."""
         from app.price_data import DEFAULT_PRICE_ITEMS, PRICE_DATA_VERSION
 
-        self.clear_pending_price_sync()
-        cur_ver = self.get_meta("price_data_version", "")
-        if self.count_price_items() > 0 and cur_ver == PRICE_DATA_VERSION:
+        # Only seed built-in template when price table is completely empty; never discard pending price edits!
+        if self.count_price_items() > 0:
             return False
 
         self.replace_all_price_items(DEFAULT_PRICE_ITEMS)

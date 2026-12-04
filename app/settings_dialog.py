@@ -319,6 +319,20 @@ class SettingsDialog(QDialog):
         prof_row.addWidget(self.btn_new_pc_profile)
         form.addRow("Профиль ПК (сеть):", prof_row)
 
+        masters_quick_row = QHBoxLayout()
+        masters_quick_row.setSpacing(8)
+        m_list = list(config.get("masters") or [])
+        m_preview = ", ".join(m_list[:6]) + ("..." if len(m_list) > 6 else "")
+        self.masters_summary_lbl = QLabel(m_preview or "Не заданы")
+        self.masters_summary_lbl.setStyleSheet("QLabel { color: #566573; background: transparent; border: none; }")
+        btn_edit_masters_jump = QPushButton("Редактировать мастеров →")
+        btn_edit_masters_jump.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_edit_masters_jump.setToolTip("Открыть раздел «Справочники → Мастера» для добавления, переименования и удаления мастеров")
+        btn_edit_masters_jump.clicked.connect(self._jump_to_masters_catalog)
+        masters_quick_row.addWidget(self.masters_summary_lbl, 1)
+        masters_quick_row.addWidget(btn_edit_masters_jump)
+        form.addRow("Список мастеров:", masters_quick_row)
+
         self.year_edit = QLineEdit(str(config.get("active_year", "2027")))
         self.year_edit.setMaximumWidth(120)
         form.addRow("Активный лист (год):", self.year_edit)
@@ -744,7 +758,14 @@ class SettingsDialog(QDialog):
         self._switch_nav_page(0)
         fit_dialog_to_screen(self, 920, 650, parent=parent, min_w=680, min_h=480)
 
+    def _jump_to_masters_catalog(self) -> None:
+        self._switch_nav_page(3)
+        self.catalog_tab._select_section("masters")
+
     def _switch_nav_page(self, idx: int) -> None:
+        if idx == 0 and hasattr(self, 'masters_summary_lbl'):
+            ml = list(self.config.get('masters') or [])
+            self.masters_summary_lbl.setText((', '.join(ml[:6]) + ('...' if len(ml) > 6 else '')) or 'Не заданы')
         if idx == 3:
             self.catalog_tab.ensure_loaded()
         self._pages.setCurrentIndex(idx)

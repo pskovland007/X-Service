@@ -268,6 +268,7 @@ class UpdateCheckerThread(QThread):
             try:
                 if target_new.stat().st_size == expected_size:
                     if (not expected_sha) or (_sha256_file(target_new) == expected_sha):
+                        _write_pending_update_version(target_new, clean_new)
                         self.download_progress.emit(clean_new, 100)
                         self.update_ready.emit(clean_new, str(target_new))
                         return
@@ -372,6 +373,7 @@ class UpdateCheckerThread(QThread):
 
         self.status_update.emit(f"Подготовка файла v{clean_new}...")
         _safe_replace(tmp_part, target_new, retries=12, delay=0.45)
+        _write_pending_update_version(target_new, clean_new)
 
         self.download_progress.emit(clean_new, 100)
         self.update_ready.emit(clean_new, str(target_new))
@@ -491,3 +493,77 @@ def apply_update_and_restart(new_exe_path: str) -> Tuple[bool, str]:
 def apply_update_silently_on_exit(new_exe_path: str) -> Tuple[bool, str]:
     """Silently swaps X-Service.exe.new -> X-Service.exe when user closes the app normally."""
     return _launch_ps_swap(new_exe_path, relaunch=False)
+
+
+def _pending_version_file(new_exe_path: Path) -> Path:
+    return new_exe_path.with_name(new_exe_path.name + ".ver")
+
+
+def _pending_attempt_file(new_exe_path: Path) -> Path:
+    return new_exe_path.with_name(new_exe_path.name + ".attempt")
+
+
+def _write_pending_update_version(new_exe_path: Path, ver_str: str) -> None:
+    try:
+        _pending_version_file(new_exe_path).write_text(str(ver_str or "").strip(), encoding="utf-8")
+        _safe_unlink(_pending_attempt_file(new_exe_path), retries=2, delay=0.1)
+    except Exception:
+        pass
+
+
+def apply_pending_update_on_startup() -> bool:
+    """
+    If a newer X-Service.exe.new was already downloaded during a previous session (but the user
+    never clicked Restart), forces the swap immediately on next startup and relaunches into the new version.
+    Includes a 25-second anti-loop guard in case antivirus blocks file replacement.
+    Returns True if swap was triggered and current process should exit immediately.
+    """
+    if not is_frozen() or os.name != "nt":
+        return False
+    app_dir = get_app_dir()
+    target_new = app_dir / f"{EXE_ASSET_NAME}.new"
+    ver_file = _pending_version_file(target_new)
+    att_file = _pending_attempt_file(target_new)
+
+    if not target_new.exists():
+        _safe_unlink(ver_file, retries=1, delay=0.05)
+        _safe_unlink(att_file, retries=1, delay=0.05)
+        return False
+
+    try:
+        if target_new.stat().st_size < 1_000_000:
+            _safe_unlink(target_new, retries=1, delay=0.05)
+            _safe_unlink(ver_file, retries=1, delay=0.05)
+            return False
+    except OSError:
+        return False
+
+    # Verify version marker if present (clean stale .new if current EXE is already >= downloaded version)
+    if ver_file.exists():
+        try:
+            dl_ver = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if dl_ver and parse_version(dl_ver) <= parse_version(APP_VERSION):
+                _safe_unlink(target_new, retries=2, delay=0.1)
+                _safe_unlink(ver_file, retries=2, delay=0.1)
+                _safe_unlink(att_file, retries=2, delay=0.1)
+                return False
+        except Exception:
+            pass
+
+    # Anti-loop guard: never retry swap twice within 25 seconds
+    now_ts = time.time()
+    if att_file.exists():
+        try:
+            prev_ts = float(att_file.read_text(encoding="utf-8", errors="ignore").strip() or "0")
+            if (now_ts - prev_ts) < 25.0:
+                return False
+        except Exception:
+            pass
+
+    try:
+        att_file.write_text(f"{now_ts:.2f}", encoding="utf-8")
+    except Exception:
+        pass
+
+    ok, _msg = _launch_ps_swap(str(target_new), relaunch=True)
+    return bool(ok)

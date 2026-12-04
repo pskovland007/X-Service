@@ -33,20 +33,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.backup import DailyBackupThread
 from app.avatars import render_avatar_icon, render_avatar_pixmap
 from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
-from app.chat_dialog import ChatDialog
 from app.chat_stickers import sticker_preview_text
 from app.lan_chat import DEFAULT_CHAT_PORT, LanChatService
 from app.lan_presence import LanPresenceService
-from app.motivation import pick_motivation_message, plan_daily_motivation_minutes, render_motivation_icon
-from app.profile_dialog import ProfileDialog
-from app.user_admin_dialog import UserAdminDialog, verify_master_admin_password
+from app.motivation import motivation_confirm_label, pick_motivation_message, plan_daily_motivation_minutes, render_motivation_icon
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
-from app.info_dialog import InfoDialog
 from app.logger import get_logger
 from app.paths import get_app_dir, get_chat_sound_wav, get_icon_ico, get_icon_png, get_typo_sound_wav
 from app.price_tab import PriceTab
@@ -54,11 +49,8 @@ from app.printers_tab import PrintersSearchTab, PrintersTab
 from app.reports_tab import ReportsTab
 from app.typo_data import TYPO_STATUS_LABELS
 from app.typo_tab import TypographyTab
-from app.print_dialog import PrintPreviewDialog
-from app.settings_dialog import SettingsDialog
 from app.sheets_api import SheetsClient
 from app.table_prefs import DENSITY_ROW_HEIGHT
-from app.table_settings_dialog import TableSettingsDialog
 from app.themes import get_theme_palette
 from app.ui_scale import clamp_ui_scale_pct, relaunch_application
 from app.updater import UpdateCheckerThread, apply_update_and_restart, apply_update_silently_on_exit
@@ -858,6 +850,122 @@ class _SilentTrayToast(QFrame):
         super().mousePressEvent(event)
 
 
+class _MotivationCard(QFrame):
+    """
+    Dedicated sticky motivational popup card:
+    - Does NOT auto-hide — stays gently in the bottom-right corner until the employee clicks
+      the confirmation button or close (×), so nobody misses it while away from the desk.
+    - Never steals keyboard focus (WA_ShowWithoutActivating + WindowDoesNotAcceptFocus).
+    - Lives independently from _SilentTrayToast so chat / Typography alerts never overwrite it.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("MotivationCard")
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedWidth(346)
+        self.setStyleSheet(
+            "QFrame#MotivationCard { background-color: #FFFDF7; border: 2px solid #F39C12; border-radius: 10px; }"
+        )
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 12, 0)
+        outer.setSpacing(10)
+
+        bar = QFrame()
+        bar.setFixedWidth(6)
+        bar.setStyleSheet(
+            "QFrame { background-color: #F39C12; border: none; border-top-left-radius: 8px; border-bottom-left-radius: 8px; }"
+        )
+        outer.addWidget(bar)
+
+        self._icon_lbl = QLabel()
+        self._icon_lbl.setFixedSize(44, 44)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl.setStyleSheet("QLabel { background: transparent; border: none; }")
+        outer.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 10, 0, 10)
+        col.setSpacing(6)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        self._title_lbl = QLabel("")
+        self._title_lbl.setStyleSheet(
+            "QLabel { font-size: 9.2pt; font-weight: 700; color: #9A5B06; background: transparent; border: none; }"
+        )
+        btn_x = QToolButton()
+        btn_x.setText("×")
+        btn_x.setFixedSize(22, 22)
+        btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_x.setStyleSheet(
+            "QToolButton { background: transparent; color: #7F8C8D; border: none; font-size: 12pt; font-weight: 700; }"
+            "QToolButton:hover { color: #1C2833; background: #FCF3CF; border-radius: 4px; }"
+        )
+        btn_x.clicked.connect(self.hide)
+        hdr_row.addWidget(self._title_lbl, 1)
+        hdr_row.addWidget(btn_x)
+        col.addLayout(hdr_row)
+
+        self._msg_lbl = QLabel("")
+        self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setStyleSheet(
+            "QLabel { font-size: 10.2pt; font-weight: 600; color: #1C2833; background: transparent; border: none; }"
+        )
+        col.addWidget(self._msg_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.addStretch(1)
+        self._btn_ok = QPushButton("Принято!")
+        self._btn_ok.setFixedHeight(26)
+        self._btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ok.setStyleSheet(
+            "QPushButton { background-color: #F39C12; color: #FFFFFF; border: 1px solid #D68910; "
+            "border-radius: 6px; padding: 0px 14px; font-size: 8.8pt; font-weight: 700; }"
+            "QPushButton:hover { background-color: #D68910; }"
+        )
+        self._btn_ok.clicked.connect(self.hide)
+        btn_row.addWidget(self._btn_ok)
+        col.addLayout(btn_row)
+
+        outer.addLayout(col, 1)
+
+    def show_message(self, title: str, message: str, pixmap: Optional[QPixmap], confirm_text: str = "Принято!") -> None:
+        self._title_lbl.setText(str(title or "Минутка настроения"))
+        self._msg_lbl.setText(str(message or ""))
+        self._btn_ok.setText(str(confirm_text or "Принято!"))
+        if pixmap is not None and not pixmap.isNull():
+            self._icon_lbl.setPixmap(
+                pixmap.scaled(42, 42, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            )
+            self._icon_lbl.setVisible(True)
+        else:
+            self._icon_lbl.setVisible(False)
+
+        self.adjustSize()
+        tw = max(346, self.width())
+        th = max(92, self.sizeHint().height())
+        self.resize(tw, th)
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = avail.right() - tw - 14
+            y = avail.bottom() - th - 14
+            self.move(max(avail.left() + 8, x), max(avail.top() + 8, y))
+
+        self.show()
+        self.raise_()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets: SheetsClient):
         super().__init__()
@@ -876,6 +984,9 @@ class MainWindow(QMainWindow):
         self._sync_busy: bool = False
         self._resync_flush_needed: bool = False
         self._dirty_tabs = set()
+        self._catalogs_dirty_tabs = set()
+        self._last_tab_bar_visual_sig: Tuple[str, str, str, int] = ('', '', '', 0)
+        self._motivation_card: Optional[_MotivationCard] = None
         self._last_file_sync_ts: Dict[str, float] = {}
         self._pending_sync_target: str = ""
         self._pending_sync_targets: List[str] = []
@@ -972,7 +1083,7 @@ class MainWindow(QMainWindow):
 
         prof = self.config.get_user_profile()
         self._online_peers: List[Dict[str, Any]] = []
-        self._chat_windows: Dict[str, ChatDialog] = {}
+        self._chat_windows: Dict[str, Any] = {}
         self._pending_send_peer: Dict[str, str] = {}  # msg_uid -> peer_uid
 
         self._lan_chat = LanChatService(
@@ -1390,6 +1501,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _open_search_table_settings(self) -> None:
+        from app.table_settings_dialog import TableSettingsDialog
         dlg = TableSettingsDialog(
             headers=GlobalSearchModel.HEADERS,
             current_prefs=self._search_prefs,
@@ -1618,14 +1730,20 @@ class MainWindow(QMainWindow):
             self.printers_search_tab.run_search()
         elif w is self.typo_tab:
             self.typo_tab.refresh_all()
+        elif w is self.price_tab:
+            self.price_tab.refresh_all(preserve_state=True)
         elif w is self.reports_tab:
             self.reports_tab.refresh_if_unlocked()
         elif isinstance(w, EmployeeTab):
-            w.reload_autocomplete()
+            if key in self._catalogs_dirty_tabs:
+                self._catalogs_dirty_tabs.discard(key)
+                w.reload_autocomplete()
             w.refresh_sheet_combo()
             w.reload_table(scroll_to_bottom=False)
         elif w is self.printers_tab and self.printers_tab is not None:
-            w.reload_autocomplete()
+            if key in self._catalogs_dirty_tabs:
+                self._catalogs_dirty_tabs.discard(key)
+                w.reload_autocomplete()
             w.refresh_sheet_combo()
             w.reload_table(scroll_to_bottom=False)
 
@@ -1667,9 +1785,12 @@ class MainWindow(QMainWindow):
         cur_w = w if w is not None else (self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None)
         bg_hex, acc_hex = self._widget_tab_bg_and_accent(cur_w)
         ui_pct = int(self.config.get("ui_scale_pct", 100) or 100)
-        qss = self._build_tab_bar_qss(ui_pct, active_bg=bg_hex, active_accent=acc_hex)
         active_bar = self.left_tab_bar if self._active_side == "left" else self.right_tab_bar
-        active_bar.setStyleSheet(qss)
+        sig = (self._active_side, bg_hex, acc_hex, ui_pct)
+        if sig != self._last_tab_bar_visual_sig:
+            self._last_tab_bar_visual_sig = sig
+            qss = self._build_tab_bar_qss(ui_pct, active_bg=bg_hex, active_accent=acc_hex)
+            active_bar.setStyleSheet(qss)
         self.tab_strip.set_active_tab_context(active_bar, bg_hex)
 
     def _set_tab_bars_active_side(self, side: str) -> None:
@@ -1709,17 +1830,31 @@ class MainWindow(QMainWindow):
         self._sync_seamless_active_tab_visual(w)
         self.master_hdr_host.setVisible(isinstance(w, EmployeeTab) or (self.printers_tab is not None and w is self.printers_tab))
         key = self._tab_key_for_widget(w)
-        if key in self._dirty_tabs:
-            self._refresh_widget_from_cache(w)
-        if w is self.price_tab:
-            self.price_tab.ensure_loaded()
-        if w is self.printers_search_tab:
-            self.printers_search_tab.ensure_loaded()
         if w is self.typo_tab and self._typo_unread_count > 0:
             self._clear_typo_alert()
-        if w is self.reports_tab:
-            self.reports_tab.focus_password_if_locked()
-            self.reports_tab.refresh_if_unlocked()
+
+        # Defer heavy SQLite/widget refreshes by 0ms so the tab switch paints INSTANTLY without freezing!
+        need_dirty = key in self._dirty_tabs
+        need_price = (w is self.price_tab) and (not self.price_tab._loaded)
+        need_prn_search = (w is self.printers_search_tab) and (not getattr(self.printers_search_tab, "_loaded", True))
+        need_reports = (w is self.reports_tab) and (need_dirty or not getattr(self.reports_tab, "_loaded_once", False))
+        if need_dirty or need_price or need_prn_search or need_reports:
+            def _deferred_tab_refresh(target_w: QWidget = w, t_key: str = key) -> None:
+                try:
+                    if self.pages_stack.currentWidget() is not target_w:
+                        return
+                    if t_key in self._dirty_tabs:
+                        self._refresh_widget_from_cache(target_w)
+                    elif target_w is self.reports_tab and not getattr(self.reports_tab, "_loaded_once", False):
+                        self.reports_tab.refresh_if_unlocked()
+                    if target_w is self.price_tab:
+                        self.price_tab.ensure_loaded()
+                    if target_w is self.printers_search_tab:
+                        self.printers_search_tab.ensure_loaded()
+                except RuntimeError:
+                    pass
+            QTimer.singleShot(0, _deferred_tab_refresh)
+
         if persist and key and str(self.config.get("last_active_tab", "")) != key:
             self.config.set("last_active_tab", key)
         self._active_sel_count = 0
@@ -2150,11 +2285,11 @@ class MainWindow(QMainWindow):
             self._start_sync(only_flush_queue=True, silent=True)
         self._refresh_online_avatars()
 
-    def _attach_live_profiles_fetch(self, dlg: ProfileDialog) -> None:
+    def _attach_live_profiles_fetch(self, dlg: Any) -> None:
         if not self._has_google_connection_configured():
             return
         worker = _ProfilesFetchWorker(self.config, self.cache_db, self.sheets, parent=self)
-        def _on_loaded(rows: List[Dict[str, Any]], d: ProfileDialog = dlg) -> None:
+        def _on_loaded(rows: List[Dict[str, Any]], d: Any = dlg) -> None:
             try:
                 if d.isVisible():
                     d.merge_taken_profiles(rows)
@@ -2167,6 +2302,7 @@ class MainWindow(QMainWindow):
     def _prompt_first_run_profile(self) -> None:
         if self.config.get("profile_configured", False):
             return
+        from app.profile_dialog import ProfileDialog
         dlg = ProfileDialog(
             self.config,
             first_run=True,
@@ -2178,6 +2314,7 @@ class MainWindow(QMainWindow):
             self._after_profile_saved(master_added=bool(getattr(dlg, 'master_added', False)))
 
     def _open_profile_dialog(self) -> None:
+        from app.profile_dialog import ProfileDialog
         dlg = ProfileDialog(
             self.config,
             first_run=False,
@@ -2202,6 +2339,7 @@ class MainWindow(QMainWindow):
 
     def _open_user_admin_dialog(self, parent_widget: Optional[QWidget] = None) -> None:
         host = parent_widget if isinstance(parent_widget, QWidget) else self
+        from app.user_admin_dialog import UserAdminDialog, verify_master_admin_password
         if not verify_master_admin_password(self.config, parent=host):
             return
         dlg = UserAdminDialog(
@@ -2216,11 +2354,11 @@ class MainWindow(QMainWindow):
         self._refresh_admin_dialog_from_google(dlg)
         dlg.exec()
 
-    def _refresh_admin_dialog_from_google(self, dlg: UserAdminDialog) -> None:
+    def _refresh_admin_dialog_from_google(self, dlg: Any) -> None:
         if not self._has_google_connection_configured():
             return
         worker = _ProfilesFetchWorker(self.config, self.cache_db, self.sheets, parent=self)
-        def _on_loaded(_rows: List[Dict[str, Any]], d: UserAdminDialog = dlg) -> None:
+        def _on_loaded(_rows: List[Dict[str, Any]], d: Any = dlg) -> None:
             try:
                 if d.isVisible():
                     d.reload_users()
@@ -2414,6 +2552,7 @@ class MainWindow(QMainWindow):
             p_copy = dict(peer)
             p_copy["online"] = online
             # parent=None keeps open chat windows visible even when MainWindow minimizes or hides to tray
+            from app.chat_dialog import ChatDialog
             win = ChatDialog(p_copy, self.config, self.cache_db, parent=None)
             if not self._base_app_icon.isNull():
                 win.setWindowIcon(self._base_app_icon)
@@ -3064,6 +3203,7 @@ class MainWindow(QMainWindow):
         self._update_unread_indicators(unread_map)
 
     def _open_settings(self) -> None:
+        from app.settings_dialog import SettingsDialog
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
@@ -3134,6 +3274,7 @@ class MainWindow(QMainWindow):
         self._start_sync(silent=True)
 
     def _trigger_daily_backup(self) -> None:
+        from app.backup import DailyBackupThread
         w = DailyBackupThread(self.cache_db, self.config, force=False)
         w.backup_created.connect(
             lambda p: self.statusBar().showMessage(f"Создан ежедневный бэкап: {p}", 6000)
@@ -3235,13 +3376,23 @@ class MainWindow(QMainWindow):
         if bool(info.get("price")):
             self._dirty_tabs.add("price")
             self.cache_db.set_tab_last_sync("price", ts_label)
-            if self.price_tab._loaded:
+            if self.pages_stack.currentWidget() is self.price_tab and self.price_tab._loaded:
+                self._dirty_tabs.discard("price")
                 self.price_tab.refresh_all(preserve_state=True)
         if bool(info.get("catalogs")):
-            for tab in self.employee_tabs.values():
-                tab.reload_autocomplete()
+            cur_w_now = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
+            for sid_k, tab in self.employee_tabs.items():
+                if tab is cur_w_now:
+                    tab.reload_autocomplete()
+                else:
+                    self._catalogs_dirty_tabs.add(sid_k)
+                    self._dirty_tabs.add(sid_k)
             if self.printers_tab is not None:
-                self.printers_tab.reload_autocomplete()
+                if self.printers_tab is cur_w_now:
+                    self.printers_tab.reload_autocomplete()
+                else:
+                    self._catalogs_dirty_tabs.add("printers")
+                    self._dirty_tabs.add("printers")
             self._dirty_tabs.add("search_cartridges")
             self._dirty_tabs.add("search_printers")
         if typo_synced:
@@ -3453,6 +3604,7 @@ class MainWindow(QMainWindow):
     def _open_search_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = not bool(rec.get("is_archive"))
         audit_events = self.cache_db.get_audit_for_record(rec, limit=8)
+        from app.info_dialog import InfoDialog
         dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, cache_db=self.cache_db, parent=self)
         dlg.show_history_requested.connect(self._jump_to_global_history)
         dlg.record_edited.connect(self._on_search_record_edited)
@@ -3534,6 +3686,7 @@ class MainWindow(QMainWindow):
         if not rows:
             QMessageBox.information(self, "Печать", "Нет строк для печати.")
             return
+        from app.print_dialog import PrintPreviewDialog
         dlg = PrintPreviewDialog(rows, price_items=self.cache_db.get_price_items(), parent=self)
         dlg.exec()
 
@@ -3876,20 +4029,40 @@ class MainWindow(QMainWindow):
         else:
             self.restore_from_tray()
 
+    def _play_motivation_chime(self) -> None:
+        if not bool(self.config.get("chat_sound_enabled", True)):
+            return
+        if sys.platform.startswith("win"):
+            try:
+                import winsound
+
+                winsound.MessageBeep(winsound.MB_OK)
+            except Exception:
+                pass
+
     def _check_motivation_tick(self) -> None:
         if not bool(self.config.get("motivation_enabled", True)):
             return
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
+        meta_key = f"motivation_fired:{today_str}"
         if self._motivation_plan_date != today_str:
             self._motivation_plan_date = today_str
-            self._motivation_fired_today = set()
             my_uid = str(self.config.get_user_id() or "")
             self._motivation_schedule = plan_daily_motivation_minutes(now.date(), seed_salt=my_uid)
-            # Mark slots already in the past at app startup so we don't fire stale notifications immediately
+            # Load already-fired slots for today from SQLite so restarts never duplicate or lose schedule
+            saved_fired: Set[int] = set()
+            try:
+                raw_s = self.cache_db.get_meta(meta_key, "")
+                if raw_s:
+                    saved_fired = {int(x) for x in json.loads(raw_s)}
+            except Exception:
+                saved_fired = set()
+            self._motivation_fired_today = saved_fired
+            # Skip slots that passed more than 30 minutes before app launch
             cur_min = now.hour * 60 + now.minute
             for slot in self._motivation_schedule:
-                if slot < cur_min - 2:
+                if slot < cur_min - 30:
                     self._motivation_fired_today.add(slot)
 
         cur_min = now.hour * 60 + now.minute
@@ -3898,23 +4071,24 @@ class MainWindow(QMainWindow):
                 continue
             if cur_min >= slot:
                 self._motivation_fired_today.add(slot)
+                try:
+                    self.cache_db.set_meta(meta_key, json.dumps(sorted(self._motivation_fired_today)))
+                except Exception:
+                    pass
                 idx, icon_key, msg_txt = pick_motivation_message(self._motivation_used_indices)
                 self._motivation_used_indices.append(idx)
                 if len(self._motivation_used_indices) >= 24:
                     self._motivation_used_indices = self._motivation_used_indices[-8:]
                 try:
-                    pix = render_motivation_icon(icon_key, size=34)
+                    if self._motivation_card is None:
+                        self._motivation_card = _MotivationCard(parent=None)
+                    pix = render_motivation_icon(icon_key, size=42)
                     prof = self.config.get_user_profile()
                     uname = str(prof.get("user_name") or "").strip()
                     title = f"{uname}, минутка настроения" if uname else "Х-Сервис — минутка настроения"
-                    self._tray_toast.show_toast(
-                        title=title,
-                        message=msg_txt,
-                        pixmap=pix,
-                        kind="motivation",
-                        urgent=False,
-                        timeout_ms=7000,
-                    )
+                    btn_txt = motivation_confirm_label(icon_key, msg_txt)
+                    self._play_motivation_chime()
+                    self._motivation_card.show_message(title, msg_txt, pix, confirm_text=btn_txt)
                 except Exception:
                     pass
                 break
@@ -3993,6 +4167,12 @@ class MainWindow(QMainWindow):
             try:
                 self._tray_toast.hide()
                 self._tray_toast.close()
+            except Exception:
+                pass
+        if self._motivation_card is not None:
+            try:
+                self._motivation_card.hide()
+                self._motivation_card.close()
             except Exception:
                 pass
         if self._tray_icon is not None:

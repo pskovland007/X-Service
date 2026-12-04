@@ -1,4 +1,11 @@
-import ctypes
+# Immediately close any legacy PyInstaller topmost splash screen before heavy imports
+try:
+    import pyi_splash as _pyi_splash_early
+
+    _pyi_splash_early.close()
+except Exception:
+    pass
+
 import hashlib
 import os
 import socket
@@ -13,15 +20,13 @@ _STARTUP_SCALE_PCT = configure_qt_scale_env()
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
-from pathlib import Path
-from PySide6.QtWidgets import QApplication, QSplashScreen
+from PySide6.QtWidgets import QApplication
 
 from app.cache_db import CacheDB
 from app.config import AppConfig, sync_autostart_command_if_enabled
 from app.logger import get_logger, install_global_excepthook
-from app.main_window import MainWindow
 from app.paths import get_app_dir, get_icon_ico, get_icon_png
-from app.sheets_api import SheetsClient
+from app.updater import apply_pending_update_on_startup
 from app.version import APP_NAME, APP_VERSION
 
 
@@ -32,38 +37,6 @@ def _close_pyi_splash() -> None:
         pyi_splash.close()
     except Exception:
         pass
-
-
-def _find_splash_png() -> Optional[Path]:
-    candidates = []
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        candidates.append(Path(meipass) / "assets" / "splash.png")
-    candidates.append(Path(__file__).resolve().parent / "assets" / "splash.png")
-    candidates.append(get_app_dir() / "assets" / "splash.png")
-    for p in candidates:
-        try:
-            if p.is_file():
-                return p
-        except Exception:
-            pass
-    return None
-
-
-def _create_normal_splash() -> Optional[QSplashScreen]:
-    """Creates a regular (NON-topmost!) frameless Qt splash screen so it never blocks other windows."""
-    try:
-        sp_path = _find_splash_png()
-        if sp_path is None:
-            return None
-        pix = QPixmap(str(sp_path))
-        if pix.isNull():
-            return None
-        splash = QSplashScreen(pix, Qt.WindowType.FramelessWindowHint)
-        splash.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
-        return splash
-    except Exception:
-        return None
 
 
 class _SingleInstanceGuard(QObject):
@@ -112,10 +85,8 @@ class _SingleInstanceGuard(QObject):
                     srv.close()
                 except Exception:
                     pass
-                # Check if our own running X-Service owns this port
                 if self._try_wake_existing(port):
                     return False
-        # All 3 candidate ports occupied by unrelated apps -> allow startup anyway
         return True
 
     @staticmethod
@@ -179,7 +150,7 @@ def load_app_icon() -> QIcon:
     if png.exists():
         pix = QPixmap(str(png))
         if not pix.isNull():
-            for sz in (16, 24, 32, 48, 64, 128, 256):
+            for sz in (16, 24, 32, 48, 64, 128):
                 ic.addPixmap(
                     pix.scaled(
                         sz,
@@ -203,18 +174,12 @@ def build_stylesheet(ui_scale_pct: int = 100) -> str:
     return build_app_stylesheet(ui_scale_pct)
 
 
-def set_windows_app_id() -> None:
-    if os.name == "nt":
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("exelent.pskov.xservice.v1")
-        except Exception:
-            pass
-
-
 def main() -> int:
     install_global_excepthook(f"v{APP_VERSION}")
     log = get_logger("main")
-    set_windows_app_id()
+    # Note: intentionally NOT calling SetCurrentProcessExplicitAppUserModelID so Windows groups
+    # the running window with the pinned X-Service.exe taskbar icon (no duplicate icons!).
+
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setApplicationName(APP_NAME)
@@ -225,8 +190,14 @@ def main() -> int:
         _close_pyi_splash()
         return 0
 
+    # If a newer update was downloaded in a previous session, apply it immediately before starting UI!
+    if apply_pending_update_on_startup():
+        log.info("Найдено скачанное обновление — запускается принудительная замена .exe и перезапуск.")
+        instance_guard.release()
+        _close_pyi_splash()
+        return 0
+
     config = AppConfig()
-    # Apply saved UI scale once BEFORE creating MainWindow (instant, zero freeze, Win7 & Win11 safe!)
     apply_ui_scale(app, int(config.get("ui_scale_pct", 100) or 100))
 
     # Fix Windows 7 (PySide2) solid-black QToolTip rendering globally
@@ -244,14 +215,11 @@ def main() -> int:
         app.setWindowIcon(app_icon)
 
     start_minimized = any(str(arg or "").strip().lower() in ("--minimized", "-m") for arg in sys.argv[1:])
-    splash: Optional[QSplashScreen] = None
-    if not start_minimized:
-        splash = _create_normal_splash()
-        if splash is not None:
-            splash.show()
-            app.processEvents()
 
     cache_db = CacheDB()
+    from app.sheets_api import SheetsClient
+    from app.main_window import MainWindow
+
     sheets = SheetsClient(config)
     sync_autostart_command_if_enabled()
 
@@ -268,8 +236,6 @@ def main() -> int:
             window.showMinimized()
     else:
         window.show()
-        if splash is not None:
-            splash.finish(window)
 
     _close_pyi_splash()
     app.processEvents()

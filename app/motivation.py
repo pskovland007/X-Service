@@ -58,6 +58,32 @@ def plan_daily_motivation_minutes(today: date, seed_salt: str = "") -> List[int]
     return picked
 
 
+_CONFIRM_BUTTONS_BY_ICON = {
+    "sushi": "Заказываем!",
+    "coffee": "Наливай!",
+    "pie": "Бегу за пирожком!",
+    "flame": "Погнали!",
+    "rocket": "Летим!",
+    "trophy": "Принято!",
+    "bolt": "Заряжен!",
+    "heart": "Спасибо!",
+    "sparkles": "Красота!",
+    "smile": "Улыбнулся!",
+    "star": "Супер!",
+}
+
+
+def motivation_confirm_label(icon_key: str, text: str = "") -> str:
+    low = str(text or "").lower()
+    if "боис" in low:
+        return "Привет, Боис!"
+    if "твёрк" in low or "тверк" in low:
+        return "Может быть :)"
+    if "фиолетов" in low:
+        return "Выбрал!"
+    return _CONFIRM_BUTTONS_BY_ICON.get(str(icon_key or ""), "Принято!")
+
+
 def pick_motivation_message(used_indices: List[int]) -> Tuple[int, str, str]:
     """Returns (index, icon_key, text), avoiding repeats until the whole pool has been shown."""
     used_set = set(int(i) for i in (used_indices or []))
