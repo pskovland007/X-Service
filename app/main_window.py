@@ -582,8 +582,8 @@ class _TabStripWidget(QWidget):
         if bar is not None and bar.isVisible() and bar.currentIndex() >= 0:
             tr = bar.tabRect(bar.currentIndex())
             if tr.isValid() and tr.width() > 2:
-                x1 = bar.x() + tr.left() + 1
-                x2 = bar.x() + tr.right() - 1
+                x1 = max(1, bar.x() + tr.left() + 1)
+                x2 = min(w - 2, bar.x() + tr.right() - 1)
                 if x2 > x1:
                     p.setPen(QPen(QColor(self._active_bg), 1))
                     p.drawLine(x1, y, x2, y)
@@ -1008,19 +1008,7 @@ class MainWindow(QMainWindow):
         self.master_combo = UnifiedSelectBox(min_width=112, fixed_width=118, accent_hex="#198744")
         self._populate_masters()
         self.master_combo.currentTextChanged.connect(self._on_master_changed)
-        btn_add_master = QPushButton()
-        btn_add_master.setIcon(make_plus_icon("#145A32", size=12))
-        btn_add_master.setIconSize(QSize(12, 12))
-        btn_add_master.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_add_master.setFixedSize(28, 28)
-        btn_add_master.setStyleSheet(
-            "QPushButton { background-color: #F8F9F9; border: 1px solid #BDC3C7; border-radius: 5px; padding: 0px; }"
-            "QPushButton:hover { background-color: #EAFAF1; border-color: #198744; }"
-        )
-        btn_add_master.setToolTip("Добавить сотрудника")
-        btn_add_master.clicked.connect(self._add_master_inline)
         hdr_lay.addWidget(self.master_combo)
-        hdr_lay.addWidget(btn_add_master)
 
         root.addWidget(header_card)
 
@@ -1065,9 +1053,11 @@ class MainWindow(QMainWindow):
         self.left_tab_bar.currentChanged.connect(self._on_left_tab_changed)
 
         self.right_tab_bar = _CleanTabBar(ui_scale_pct=ui_pct)
+        self.right_tab_bar.setObjectName("RightTabBar")
         self.right_tab_bar.setMovable(False)
         self.right_tab_bar.setExpanding(False)
         self.right_tab_bar.setDrawBase(False)
+        self.right_tab_bar.setUsesScrollButtons(False)
         self.right_tab_bar.setProperty("inactiveBar", True)
         self.right_tab_bar.setStyleSheet(tab_bar_qss)
         self.right_tab_bar.tabBarClicked.connect(self._on_right_tab_clicked)
@@ -1393,6 +1383,9 @@ class MainWindow(QMainWindow):
                 min-width: {tab_w - ph * 2 - 2}px;
                 max-width: {tab_w - ph * 2 - 2}px;
                 min-height: {tab_h - pv * 2 - 1}px;
+            }}
+            QTabBar#RightTabBar::tab:last {{
+                margin-right: 0px;
             }}
             QTabBar::tab:hover {{
                 background: #F4F8F6;
@@ -1983,8 +1976,13 @@ class MainWindow(QMainWindow):
                 }
         return list(by_uid.values())
 
-    def _after_profile_saved(self) -> None:
+    def _after_profile_saved(self, master_added: bool = False) -> None:
         prof = self.config.get_user_profile()
+        if master_added:
+            self._populate_masters()
+            if self.printers_tab is not None:
+                self.printers_tab.reload_autocomplete()
+            self._push_lists_async()
         self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
         self._lan_chat.update_identity(prof["user_name"], prof["user_avatar"])
         self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
@@ -2015,7 +2013,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._after_profile_saved()
+            self._after_profile_saved(master_added=bool(getattr(dlg, 'master_added', False)))
 
     def _open_profile_dialog(self) -> None:
         dlg = ProfileDialog(
@@ -2025,7 +2023,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._after_profile_saved()
+            self._after_profile_saved(master_added=bool(getattr(dlg, 'master_added', False)))
 
     def _show_self_avatar_menu(self, btn: QWidget, pos: QPoint) -> None:
         menu = QMenu(self)

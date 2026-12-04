@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -65,6 +66,7 @@ class ProfileDialog(QDialog):
         self._selected_avatar: str = cur_av
         self._active_category: str = "Все"
         self._avatar_buttons: Dict[str, QToolButton] = {}
+        self.master_added: bool = False
 
         self.setWindowTitle("Знакомство — Профиль пользователя" if first_run else "Мой профиль (имя и иконка)")
         self.setMinimumWidth(560)
@@ -114,6 +116,15 @@ class ProfileDialog(QDialog):
         name_row.addWidget(lbl_n)
         name_row.addWidget(self.name_edit, 1)
         name_col.addLayout(name_row)
+
+        self.chk_is_master = QCheckBox("Мастер (добавить в список мастеров)")
+        self.chk_is_master.setToolTip(
+            "Если отмечено и такого мастера ещё нет в списке мастеров — он создастся автоматически."
+        )
+        self.chk_is_master.setStyleSheet("font-weight: 600; color: #1C2833; background: transparent;")
+        existing_masters_low = {str(m or "").strip().lower() for m in (config.get("masters") or []) if str(m or "").strip()}
+        self.chk_is_master.setChecked(bool(init_name and init_name.lower() in existing_masters_low))
+        name_col.addWidget(self.chk_is_master)
 
         self.avatar_caption = QLabel("")
         self.avatar_caption.setStyleSheet("color: #5D7366; font-size: 8.8pt; font-weight: 600; background: transparent;")
@@ -305,4 +316,11 @@ class ProfileDialog(QDialog):
             )
             return
         self.config.set_user_profile(name, self._selected_avatar)
+        if self.chk_is_master.isChecked():
+            existing_low = {str(m or "").strip().lower() for m in (self.config.get("masters") or []) if str(m or "").strip()}
+            if name.lower() not in existing_low:
+                self.config.add_unique_list_item("masters", name)
+                self.master_added = True
+            if self.first_run:
+                self.config.set("current_master", name)
         self.accept()

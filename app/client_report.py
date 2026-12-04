@@ -350,44 +350,121 @@ def build_client_report_rows(
 
 def aggregate_rows_by_quantity(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Groups identical models without dates or works:
-    Returns list of dicts: {model_name, section_code, qty, unit_price, sum, raw_records}.
+    Accurate Quantity-mode grouping:
+    - Cartridges with repairs are grouped by model as separate clean lines:
+        e.g. '85A (Заправка) | 7 | 400 ₽ | 2 800 ₽', then '85A (Барабан) | 2 | 500 ₽ | 1 000 ₽',
+        '85A (Дозирующее) | 1 | 200 ₽ | 200 ₽', followed by the next model with repairs.
+    - Cartridges without repairs appear as a single refill line per model (no averaged/distorted prices!).
+    - Write-offs ('Списать') are excluded from quantity billing lines.
+    - Equipment & Typography rows are summed cleanly by model/section.
     """
-    buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    order: List[Tuple[str, str]] = []
+    cart_models: Dict[str, Dict[str, Any]] = {}
+    other_buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    other_order: List[Tuple[str, str]] = []
 
     for r in raw_rows:
         sec_code = str(r.get("section_code") or "cartridge")
         m_disp = str(r.get("model_name") or "").strip() or "Без названия"
         m_key = re.sub(r"\s+", " ", m_disp).lower()
-        bkey = (sec_code, m_key)
-        if bkey not in buckets:
-            buckets[bkey] = {
-                "model_name": m_disp,
-                "section_code": sec_code,
-                "section": str(r.get("section") or ""),
-                "qty": 0,
-                "sum": 0,
-                "unit_price": 0,
-                "raw_records": [],
-            }
-            order.append(bkey)
-        b = buckets[bkey]
-        # Prefer uppercase-styled display name (e.g. '12A' over '12a')
-        if sum(1 for ch in m_disp if ch.isupper()) > sum(1 for ch in b["model_name"] if ch.isupper()):
-            b["model_name"] = m_disp
-        q = max(1, int(r.get("qty") or 1))
-        s = int(r.get("sum") or 0)
-        b["qty"] += q
-        b["sum"] += s
-        b["raw_records"].append(r)
+
+        if sec_code == "cartridge":
+            breakdown = list(r.get("work_breakdown") or [])
+            if not breakdown:
+                # Fallback if work text was empty
+                p_fallback = int(r.get("unit_price") or 0)
+                breakdown = [("Заправка", p_fallback)]
+
+            # Filter out pure write-off tokens ('Списать')
+            eff_items = [(lbl, int(pr or 0)) for lbl, pr in breakdown if "списат" not in str(lbl or "").lower()]
+            if not eff_items:
+                continue
+
+            if m_key not in cart_models:
+                cart_models[m_key] = {
+                    "model_name": m_disp,
+                    "works": {},       # work_key -> {label, is_refill, qty, unit_price, sum}
+                    "work_order": [],
+                    "has_repairs": False,
+                    "total_cart_count": 0,
+                }
+            cm = cart_models[m_key]
+            if sum(1 for ch in m_disp if ch.isupper()) > sum(1 for ch in cm["model_name"] if ch.isupper()):
+                cm["model_name"] = m_disp
+            cm["total_cart_count"] += 1
+
+            for lbl, pr in eff_items:
+                l_low = lbl.strip().lower()
+                is_ref = l_low.startswith("заправка") or l_low == "новый"
+                norm_lbl = "Заправка (оригинал)" if "оригинал" in l_low else ("Заправка" if is_ref else lbl.strip())
+                w_key = norm_lbl.lower()
+                if not is_ref:
+                    cm["has_repairs"] = True
+                if w_key not in cm["works"]:
+                    cm["works"][w_key] = {
+                        "label": norm_lbl,
+                        "is_refill": is_ref,
+                        "qty": 0,
+                        "unit_price": pr,
+                        "sum": 0,
+                    }
+                    cm["work_order"].append(w_key)
+                wb = cm["works"][w_key]
+                wb["qty"] += 1
+                if wb["unit_price"] == 0 and pr > 0:
+                    wb["unit_price"] = pr
+                wb["sum"] += pr
+        else:
+            bkey = (sec_code, m_key)
+            if bkey not in other_buckets:
+                other_buckets[bkey] = {
+                    "model_name": m_disp,
+                    "work_label": "",
+                    "section_code": sec_code,
+                    "section": str(r.get("section") or ""),
+                    "qty": 0,
+                    "sum": 0,
+                    "unit_price": 0,
+                }
+                other_order.append(bkey)
+            ob = other_buckets[bkey]
+            q = max(1, int(r.get("qty") or 1))
+            s = int(r.get("sum") or 0)
+            ob["qty"] += q
+            ob["sum"] += s
+
+    # Order cartridge models: models WITH repairs first (sorted by count desc), then models WITHOUT repairs
+    sorted_models = sorted(
+        cart_models.values(),
+        key=lambda cm: (0 if cm["has_repairs"] else 1, -int(cm["total_cart_count"]), cm["model_name"].lower()),
+    )
 
     out: List[Dict[str, Any]] = []
-    for k in order:
-        b = buckets[k]
-        b["unit_price"] = int(round(b["sum"] / max(1, b["qty"]))) if b["sum"] > 0 else 0
-        out.append(b)
-    out.sort(key=lambda x: (-int(x["qty"]), x["model_name"].lower()))
+    for cm in sorted_models:
+        m_name = cm["model_name"]
+        # Within each model: Заправка first, then repairs in order
+        w_entries = [cm["works"][wk] for wk in cm["work_order"]]
+        w_entries.sort(key=lambda w: (0 if w["is_refill"] else 1, -int(w["qty"]), w["label"].lower()))
+        for w in w_entries:
+            u_price = int(w["unit_price"] or 0)
+            if u_price <= 0 and w["sum"] > 0:
+                u_price = int(round(w["sum"] / max(1, w["qty"])))
+            out.append(
+                {
+                    "model_name": m_name,
+                    "work_label": f"({w['label']})" if (cm["has_repairs"] or not w["is_refill"]) else "(Заправка)",
+                    "section_code": "cartridge",
+                    "section": "Картриджи",
+                    "qty": int(w["qty"]),
+                    "unit_price": u_price,
+                    "sum": int(w["sum"]),
+                }
+            )
+
+    for ok in other_order:
+        ob = other_buckets[ok]
+        ob["unit_price"] = int(round(ob["sum"] / max(1, ob["qty"]))) if ob["sum"] > 0 else 0
+        out.append(ob)
+
     return out
 
 
@@ -414,7 +491,9 @@ def build_client_report_html(
             tr_list.append(
                 f"<tr>"
                 f"<td style='{td}text-align:center;color:#566573;width:34px;'>{idx}</td>"
-                f"<td style='{td}'><b style='color:#145A32;'>{escape(str(r.get('model_name') or ''))}</b></td>"
+                f"<td style='{td}'><b style='color:#145A32;'>{escape(str(r.get('model_name') or ''))}</b>"
+                + (f" <span style='color:#4D5656;'>{escape(str(r.get('work_label') or ''))}</span>" if r.get('work_label') else "")
+                + "</td>"
                 f"<td style='{td}text-align:center;font-weight:bold;width:72px;'>{int(r.get('qty') or 1)}</td>"
                 f"<td style='{td}text-align:right;white-space:nowrap;width:96px;'>{format_rub(p_val) if p_val else '—'}</td>"
                 f"<td style='{td}text-align:right;white-space:nowrap;font-weight:bold;color:#145A32;width:108px;'>{format_rub(s_val) if s_val else '—'}</td>"
@@ -545,7 +624,9 @@ def export_client_report_xlsx(
         qty = int(r.get("qty") or 1)
         price = int(r.get("unit_price") or 0)
         if view_mode == "qty":
-            vals = [idx, str(r.get("model_name") or ""), qty, price, f"={qty_col_letter}{rr}*{price_col_letter}{rr}"]
+            w_lbl = str(r.get("work_label") or "").strip()
+            m_full = f"{r.get('model_name') or ''} {w_lbl}".strip()
+            vals = [idx, m_full, qty, price, f"={qty_col_letter}{rr}*{price_col_letter}{rr}"]
             center_cols = (1, 3)
             money_cols = (4, 5)
         else:
@@ -1006,10 +1087,11 @@ class ClientReportWidget(QWidget):
                     self.tbl.setColumnWidth(c, w)
                 self.tbl.setRowCount(len(self._display_rows))
                 for r_i, row in enumerate(self._display_rows):
-                    it0 = QTableWidgetItem(str(row["model_name"]))
+                    w_lbl = str(row.get("work_label") or "")
+                    it0 = QTableWidgetItem(f"{row['model_name']} {w_lbl}".strip())
                     it0.setFlags(ro_flags)
                     it0.setData(_ROLE_MODEL_TEXT, str(row["model_name"]))
-                    it0.setData(_ROLE_WORKS_TEXT, "")
+                    it0.setData(_ROLE_WORKS_TEXT, w_lbl)
 
                     it1 = QTableWidgetItem(str(int(row["qty"] or 1)))
                     it1.setFlags(ro_flags)

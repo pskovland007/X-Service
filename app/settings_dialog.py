@@ -306,8 +306,14 @@ class SettingsDialog(QDialog):
             self.master_combo.setCurrentIndex(idx)
         btn_add_master = QPushButton("+ Добавить")
         btn_add_master.clicked.connect(self._add_master)
+        btn_edit_master = QPushButton("Изменить")
+        btn_edit_master.clicked.connect(self._rename_master)
+        btn_del_master = QPushButton("Удалить")
+        btn_del_master.clicked.connect(self._delete_master)
         master_row.addWidget(self.master_combo, 1)
         master_row.addWidget(btn_add_master)
+        master_row.addWidget(btn_edit_master)
+        master_row.addWidget(btn_del_master)
         form.addRow("Мастер на этом ПК:", master_row)
 
         prof_info = config.get_user_profile()
@@ -659,6 +665,7 @@ class SettingsDialog(QDialog):
         self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
         self.catalog_tab.typo_services_changed.connect(self.typo_services_updated.emit)
         self.catalog_tab.price_changed.connect(self.price_updated.emit)
+        self.catalog_tab.masters_changed.connect(self._sync_masters_combo_from_config)
         self._pages.addWidget(self.catalog_tab)
 
         # ==================== Page 4: Бэкап (Dedicated tab!) ====================
@@ -1099,13 +1106,65 @@ class SettingsDialog(QDialog):
             self.tables_draft[0]["is_main"] = True
         self._refresh_table_list()
 
+    def _sync_masters_combo_from_config(self) -> None:
+        cur = self.master_combo.currentText().strip()
+        masters = list(self.config.get("masters") or ["Костя", "Дэн"])
+        self.master_combo.blockSignals(True)
+        self.master_combo.clear()
+        self.master_combo.addItems(masters)
+        idx = self.master_combo.findText(cur)
+        if idx >= 0:
+            self.master_combo.setCurrentIndex(idx)
+        elif masters:
+            self.master_combo.setCurrentIndex(0)
+        self.master_combo.blockSignals(False)
+
     def _add_master(self) -> None:
-        name, ok = QInputDialog.getText(self, "Новый сотрудник", "Введите имя сотрудника:")
+        name, ok = QInputDialog.getText(self, "Новый мастер", "Введите имя мастера:")
         if ok and name.strip():
             clean = name.strip()
+            self.config.add_unique_list_item("masters", clean)
             if self.master_combo.findText(clean) < 0:
                 self.master_combo.addItem(clean)
             self.master_combo.setCurrentText(clean)
+            self.catalog_was_modified = True
+            self.toners_updated.emit()
+
+    def _rename_master(self) -> None:
+        old_name = self.master_combo.currentText().strip()
+        if not old_name:
+            return
+        new_name, ok = QInputDialog.getText(self, "Редактировать мастера", "Новое имя мастера:", text=old_name)
+        if not ok or not new_name.strip():
+            return
+        clean = new_name.strip()
+        if clean == old_name:
+            return
+        self.config.rename_list_item("masters", old_name, clean)
+        idx = self.master_combo.currentIndex()
+        if idx >= 0:
+            self.master_combo.setItemText(idx, clean)
+        self.catalog_was_modified = True
+        self.toners_updated.emit()
+
+    def _delete_master(self) -> None:
+        if self.master_combo.count() <= 1:
+            QMessageBox.warning(self, "Мастера", "В списке должен остаться хотя бы один мастер.")
+            return
+        cur = self.master_combo.currentText().strip()
+        if not cur:
+            return
+        if QMessageBox.question(
+            self,
+            "Удалить мастера",
+            f"Удалить мастера «{cur}» из списка?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.config.delete_list_item("masters", cur)
+        self._sync_masters_combo_from_config()
+        self.catalog_was_modified = True
+        self.toners_updated.emit()
 
     def _test_connections(self) -> None:
         self._apply_draft_to_config(save=False)

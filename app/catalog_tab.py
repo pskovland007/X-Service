@@ -144,6 +144,97 @@ class _NoFocusDelegate(QStyledItemDelegate):
         super().paint(painter, opt, index)
 
 
+class _MergeDuplicatesDialog(QDialog):
+    """Clean themed duplicate-merge dialog (fixes Windows 7 double-border visual glitch in QInputDialog)."""
+
+    def __init__(self, title: str, prompt: str, names: List[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
+        self.setMinimumWidth(420)
+        self._result_name: str = ""
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        lbl = QLabel(prompt)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("font-size: 9.4pt; color: #1C2833;")
+        root.addWidget(lbl)
+
+        self.combo = QComboBox()
+        self.combo.setEditable(True)
+        self.combo.setFixedHeight(30)
+        self.combo.addItems(names)
+        self.combo.setStyleSheet(
+            """
+            QComboBox {
+                background-color: #FFFFFF;
+                border: 1px solid #BDC3C7;
+                border-radius: 5px;
+                padding: 2px 26px 2px 8px;
+                font-size: 9.8pt;
+                color: #1C2833;
+            }
+            QComboBox:focus {
+                border: 1px solid #198744;
+            }
+            QComboBox QLineEdit {
+                border: none;
+                background: transparent;
+                padding: 0px;
+                margin: 0px;
+                selection-background-color: #D4EFDF;
+                selection-color: #145A32;
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 24px;
+                border-left: 1px solid #DCE4E8;
+                border-top-right-radius: 5px;
+                border-bottom-right-radius: 5px;
+                background: #F4F7F5;
+            }
+            """
+        )
+        le = self.combo.lineEdit()
+        if le is not None:
+            le.setFrame(False)
+            le.deselect()
+        root.addWidget(self.combo)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        bot.addStretch(1)
+        b_cancel = QPushButton("Отмена")
+        b_cancel.setFixedHeight(28)
+        b_cancel.setMinimumWidth(84)
+        b_cancel.clicked.connect(self.reject)
+
+        b_ok = QPushButton("Объединить")
+        b_ok.setObjectName("PrimaryBtn")
+        b_ok.setFixedHeight(28)
+        b_ok.setMinimumWidth(110)
+        b_ok.clicked.connect(self._accept_name)
+
+        bot.addWidget(b_cancel)
+        bot.addWidget(b_ok)
+        root.addLayout(bot)
+
+    def _accept_name(self) -> None:
+        val = self.combo.currentText().strip()
+        if not val:
+            QMessageBox.warning(self, "Проверка", "Укажите основное название.")
+            return
+        self._result_name = val
+        self.accept()
+
+    def selected_name(self) -> str:
+        return self._result_name
+
+
 class _PriceLinkPickerDialog(QDialog):
     """Searchable picker to manually link a cartridge model in Catalog to a Price list row."""
 
@@ -266,6 +357,7 @@ class CatalogTab(QWidget):
     toners_changed = Signal()
     typo_services_changed = Signal()
     price_changed = Signal()
+    masters_changed = Signal()
 
     DEFAULT_DISPLAY_LIMIT = 400
 
@@ -277,6 +369,7 @@ class CatalogTab(QWidget):
         ("part_brands", "Производители"),
         ("typo_services", "Работы (Типография)"),
         ("orgs", "Клиенты"),
+        ("masters", "Мастера"),
     ]
 
     def __init__(self, cache_db: CacheDB, config: AppConfig, parent=None):
@@ -935,6 +1028,14 @@ class CatalogTab(QWidget):
             self.btn_merge_sel.setVisible(False)
             self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Например: CET, Hi-Black, Ориг....")
+        elif sec == "masters":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
+            self.price_host.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
+            self.ed_name.setPlaceholderText("Имя мастера (например: Костя, Дэн)...")
         else:
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
@@ -963,6 +1064,7 @@ class CatalogTab(QWidget):
             "part_brands": len(self.config.get("part_brands") or []),
             "typo_services": self.cache_db.count_typo_services(),
             "orgs": len(self.cache_db.get_all_orgs(by_frequency=False)),
+            "masters": len(self.config.get("masters") or []),
         }
         for k, v in counts.items():
             if k in self._sec_badges:
@@ -1037,6 +1139,13 @@ class CatalogTab(QWidget):
                 if not q or q in nm.lower():
                     rows.append({"name": nm})
             headers = ["Производитель комплектующих"]
+        elif sec == "masters":
+            masters_list = list(self.config.get("masters") or ["Костя", "Дэн"])
+            total_cnt = len(masters_list)
+            for nm in masters_list:
+                if not q or q in nm.lower():
+                    rows.append({"name": nm})
+            headers = ["Имя мастера"]
         elif sec == "typo_services":
             try:
                 self.cache_db.ensure_default_typo_services_seeded()
@@ -1369,6 +1478,10 @@ class CatalogTab(QWidget):
         elif sec == "part_brands":
             self.config.add_unique_list_item("part_brands", name)
             self.toners_changed.emit()
+        elif sec == "masters":
+            self.config.add_unique_list_item("masters", name)
+            self.masters_changed.emit()
+            self.toners_changed.emit()
         elif sec == "typo_services":
             cat = self.ed_typo_cat.currentText().strip() or "Печать документов"
             unit = self.ed_typo_unit.currentText().strip() or "шт"
@@ -1434,6 +1547,12 @@ class CatalogTab(QWidget):
         elif sec == "part_brands":
             self.config.rename_list_item("part_brands", old_name, new_name)
             self.toners_changed.emit()
+        elif sec == "masters":
+            self.config.rename_list_item("masters", old_name, new_name)
+            if str(self.config.get("current_master") or "").strip().lower() == old_name.lower():
+                self.config.set("current_master", new_name)
+            self.masters_changed.emit()
+            self.toners_changed.emit()
         elif sec == "typo_services":
             cat = self.ed_typo_cat.currentText().strip() or "Печать документов"
             unit = self.ed_typo_unit.currentText().strip() or "шт"
@@ -1498,6 +1617,17 @@ class CatalogTab(QWidget):
             for r in sel:
                 self.config.delete_list_item("part_brands", r["name"])
             self.toners_changed.emit()
+        elif sec == "masters":
+            remaining = [m for m in (self.config.get("masters") or []) if m not in {r["name"] for r in sel}]
+            if not remaining:
+                QMessageBox.warning(self, "Мастера", "В списке должен остаться хотя бы один мастер.")
+                return
+            for r in sel:
+                self.config.delete_list_item("masters", r["name"])
+            if str(self.config.get("current_master") or "").strip() not in remaining:
+                self.config.set("current_master", remaining[0])
+            self.masters_changed.emit()
+            self.toners_changed.emit()
         elif sec == "typo_services":
             for r in sel:
                 self.cache_db.delete_typo_service(int(r.get("id") or 0))
@@ -1520,30 +1650,30 @@ class CatalogTab(QWidget):
         sec = self._active_section
         names = [r["name"] for r in sel]
         if sec == "orgs":
-            target, ok = QInputDialog.getItem(
-                self,
+            dlg = _MergeDuplicatesDialog(
                 "Объединить дубли клиентов",
                 f"Выбрано {len(names)} клиентов. Какое название оставить основным?\n"
                 f"Счётчик записей просуммируется, а статистика сохранится.",
                 names,
-                0,
-                True,
+                parent=self,
             )
+            ok = dlg.exec() == QDialog.DialogCode.Accepted
+            target = dlg.selected_name()
             if ok and target.strip():
                 self.cache_db.merge_orgs_into(target.strip(), names)
                 self._update_section_badges()
                 self._populate_table()
                 self.catalog_changed.emit()
         elif sec == "models":
-            target, ok = QInputDialog.getItem(
-                self,
+            dlg = _MergeDuplicatesDialog(
                 "Объединить дубли картриджей",
                 f"Выбрано {len(names)} моделей. Какое название оставить основным?\n"
                 f"Количество записей просуммируется, статистика и отчёты обновятся.",
                 names,
-                0,
-                True,
+                parent=self,
             )
+            ok = dlg.exec() == QDialog.DialogCode.Accepted
+            target = dlg.selected_name()
             if ok and target.strip():
                 t_clean = target.strip()
                 # Preserve existing model prices & price link from merged sources if target doesn't have them yet
