@@ -2886,9 +2886,9 @@ class CacheDB:
             like = f"%{q}%"
             where += (
                 " AND (serial_lower LIKE ? OR client_lower LIKE ? OR receipt_lower LIKE ? OR device_lower LIKE ?"
-                " OR work_lower LIKE ? OR master_lower LIKE ? OR date_str LIKE ? OR cost LIKE ?)"
+                " OR work_lower LIKE ? OR master_lower LIKE ? OR date_str LIKE ? OR cost LIKE ? OR LOWER(comment) LIKE ?)"
             )
-            params.extend([like, like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like, like])
 
         with self._connect() as conn:
             if limit and limit > 0:
@@ -2915,6 +2915,7 @@ class CacheDB:
         query: str = "",
         sheet_name: str = "",
         master_filter: str = "",
+        only_comments: bool = False,
         limit: int = 1500,
     ) -> Tuple[List[Dict[str, Any]], int]:
         q = (query or "").strip().lower()
@@ -2928,6 +2929,8 @@ class CacheDB:
         if mf:
             clauses.append("master_lower LIKE ?")
             params.append(f"%{mf}%")
+        if only_comments:
+            clauses.append("TRIM(COALESCE(comment, '')) != ''")
 
         order_prefix = ""
         order_params: List[Any] = []
@@ -2936,9 +2939,9 @@ class CacheDB:
             clauses.append(
                 "(serial_lower = ? OR serial_lower LIKE ? OR receipt_lower LIKE ? OR client_lower LIKE ? "
                 "OR device_lower LIKE ? OR work_lower LIKE ? OR master_lower LIKE ? "
-                "OR date_str LIKE ? OR cost LIKE ?)"
+                "OR date_str LIKE ? OR cost LIKE ? OR LOWER(comment) LIKE ?)"
             )
-            params.extend([q, like, like, like, like, like, like, like, like])
+            params.extend([q, like, like, like, like, like, like, like, like, like])
             order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
             order_params = [q, f"{q}%"]
 

@@ -7,7 +7,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 from PySide6.QtCore import QEvent, QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -870,7 +870,7 @@ class _MotivationCard(QFrame):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFixedWidth(346)
+        self.setFixedWidth(366)
         self.setStyleSheet(
             "QFrame#MotivationCard { background-color: #FFFDF7; border: 2px solid #F39C12; border-radius: 10px; }"
         )
@@ -917,8 +917,9 @@ class _MotivationCard(QFrame):
 
         self._msg_lbl = QLabel("")
         self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setFixedWidth(284)
         self._msg_lbl.setStyleSheet(
-            "QLabel { font-size: 10.2pt; font-weight: 600; color: #1C2833; background: transparent; border: none; }"
+            "QLabel { font-size: 10pt; font-weight: 600; color: #1C2833; background: transparent; border: none; }"
         )
         col.addWidget(self._msg_lbl)
 
@@ -951,10 +952,18 @@ class _MotivationCard(QFrame):
         else:
             self._icon_lbl.setVisible(False)
 
+        msg_str = str(message or "")
+        # Compute exact wrapped text height using QFontMetrics so 3-4 line messages NEVER clip on Win7 or Win11
+        self._msg_lbl.ensurePolished()
+        fm = QFontMetrics(self._msg_lbl.font())
+        rect_h = fm.boundingRect(0, 0, 280, 1000, int(Qt.TextFlag.TextWordWrap), msg_str).height()
+        self._msg_lbl.setMinimumHeight(max(24, rect_h + 10))
+        if self.layout() is not None:
+            self.layout().activate()
         self.adjustSize()
-        tw = max(346, self.width())
-        th = max(92, self.sizeHint().height())
-        self.resize(tw, th)
+        tw = 366
+        th = max(108, self.sizeHint().height() + 8, rect_h + 86)
+        self.setFixedSize(tw, th)
 
         screen = QApplication.primaryScreen()
         if screen is not None:

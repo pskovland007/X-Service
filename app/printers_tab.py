@@ -10,6 +10,7 @@ from PySide6.QtCore import (
     QMarginsF,
     QModelIndex,
     QPoint,
+    QSize,
     Qt,
     QTimer,
     Signal,
@@ -19,6 +20,7 @@ from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -67,6 +69,7 @@ from app.widgets import (
     UnifiedDatePicker,
     UnifiedSelectBox,
     format_russian_day_banner,
+    make_alert_icon,
     make_toolbar_gear_button,
     parse_flexible_date,
     setup_persistent_header,
@@ -294,7 +297,7 @@ class PrinterInfoDialog(QDialog):
 
         sn_title = f"S/n {record.get('serial')}" if record.get("serial") else "без S/n"
         self.setWindowTitle(f"Техника — {record.get('device') or 'Запись'} ({sn_title})")
-        self.resize(620, 460)
+        self.resize(620, 505)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -378,6 +381,16 @@ class PrinterInfoDialog(QDialog):
             ),
         )
         form.addRow("Стоимость:", self._val_lbl(cost_disp))
+        comment_str = str(self.record.get("comment") or "").strip()
+        if comment_str:
+            comm_lbl = self._val_lbl(escape(comment_str), wrap=True)
+            comm_lbl.setStyleSheet(
+                "QLabel { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; "
+                "border-radius: 5px; padding: 4px 8px; font-weight: 600; }"
+            )
+            form.addRow("Комментарий (!):", comm_lbl)
+        else:
+            form.addRow("Комментарий:", self._val_lbl("<span style='color:#7F8C8D;'>—</span>"))
         lay.addWidget(card)
         lay.addStretch(1)
 
@@ -455,6 +468,9 @@ class PrinterInfoDialog(QDialog):
         self.ed_cost = QLineEdit(str(self.record.get("cost") or ""))
         self.ed_cost.setFixedHeight(28)
         self.ed_cost.setPlaceholderText("Например: 1200 или 1200+1500")
+        self.ed_comment = QLineEdit(str(self.record.get("comment") or ""))
+        self.ed_comment.setFixedHeight(28)
+        self.ed_comment.setPlaceholderText("Комментарий (помечает строку красным знаком !)...")
 
         form.addRow("Клиент:", self.ed_client)
         form.addRow("Квитанция:", self.ed_receipt)
@@ -465,6 +481,7 @@ class PrinterInfoDialog(QDialog):
         form.addRow("Мастер:", self.ed_master)
         form.addRow("Дата:", self.ed_date)
         form.addRow("Стоимость:", self.ed_cost)
+        form.addRow("Комментарий:", self.ed_comment)
         lay.addWidget(card)
         lay.addStretch(1)
 
@@ -515,6 +532,7 @@ class PrinterInfoDialog(QDialog):
         updated["date_str"] = normalize_date_str(self.ed_date.text().strip())
         updated["work_time"] = ""
         updated["cost"] = self.ed_cost.text().strip()
+        updated["comment"] = self.ed_comment.text().strip()
         self.record_edited.emit(updated)
         self.accept()
 
@@ -750,7 +768,7 @@ class PrintersTableModel(QAbstractTableModel):
         if role == ROLE_IS_BILLED:
             return bool(rec.get("billed"))
         if role == ROLE_COMMENT:
-            return ""
+            return str(rec.get("comment") or "").strip()
         if role == ROLE_WEAR:
             return 0
         if role == ROLE_PENDING:
@@ -766,6 +784,7 @@ class PrintersTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             bcol = col - c_off
+            comment = str(rec.get("comment") or "").strip()
             if bcol == 7:
                 c_raw = str(rec.get("cost") or "").strip()
                 tot, is_unk = compute_printer_row_total(str(rec.get("work") or ""), c_raw)
@@ -774,7 +793,12 @@ class PrintersTableModel(QAbstractTableModel):
                 if tot > 0:
                     return f"Итого: {format_rub_int(tot)}"
             if bcol == 5:
-                return str(rec.get("work") or "") or None
+                w_str = str(rec.get("work") or "").strip()
+                if w_str and comment:
+                    return f"{w_str}\n\nКомментарий: {comment}"
+                return w_str or (f"Комментарий: {comment}" if comment else None)
+            if comment:
+                return f"Комментарий: {comment}"
         return None
 
 
@@ -987,10 +1011,23 @@ class PrintersTab(QWidget):
         r3.addWidget(lbl_m2)
         r3.addWidget(self.master2_box)
         r3.addSpacing(6)
+        self.lbl_comment_icon = QLabel()
+        self.lbl_comment_icon.setPixmap(make_alert_icon(16).pixmap(16, 16))
+        self.lbl_comment_icon.setFixedSize(18, 28)
+        self.lbl_comment_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_comment_icon.setToolTip("Комментарий по технике (помечает строку в таблице красным знаком !)")
+        self.lbl_comment_icon.setStyleSheet("QLabel { background: transparent; border: none; }")
+
+        self.comment_edit = QLineEdit()
+        self.comment_edit.setFixedHeight(28)
+        self.comment_edit.setPlaceholderText("Комментарий для мастера / клиента (необязательно)...")
+
         r3.addWidget(lbl_cost)
         r3.addWidget(self.cost_edit)
         r3.addWidget(self.cost_sum_lbl)
-        r3.addStretch(1)
+        r3.addSpacing(8)
+        r3.addWidget(self.lbl_comment_icon)
+        r3.addWidget(self.comment_edit, 1)
         r3.addWidget(self.btn_submit)
         card_lay.addLayout(r3)
 
@@ -1070,7 +1107,7 @@ class PrintersTab(QWidget):
 
         self.table_delegate = StyledTableDelegate(
             client_col=0,
-            cart_col=-1,
+            cart_col=2,
             wear_col=-1,
             palette_cfg=self.palette_cfg,
             prefs=self._table_prefs,
@@ -1163,6 +1200,7 @@ class PrintersTab(QWidget):
             self.master1_box,
             self.master2_box,
             self.cost_edit,
+            self.comment_edit,
             self.btn_submit,
         ]
         for a, b in zip(nav_order, nav_order[1:]):
@@ -1342,7 +1380,7 @@ class PrintersTab(QWidget):
             "master": master_text,
             "work_time": work_time,
             "cost": cost,
-            "comment": "",
+            "comment": self.comment_edit.text().strip(),
         }
         local_id = self.cache_db.insert_local_printer_record(rec, pending=not is_local)
         if not is_local:
@@ -1370,6 +1408,7 @@ class PrintersTab(QWidget):
         self.work_extra_edit.clear()
         self.master2_box.setCurrentIndex(0)
         self.cost_edit.clear()
+        self.comment_edit.clear()
         self.device_box.setFocus()
 
     def reload_table(self, scroll_to_bottom: bool = False) -> None:
@@ -1713,6 +1752,7 @@ class PrintersTab(QWidget):
         self.works_btn.clear_selection()
         self.work_extra_edit.setText(str(r.get("work") or ""))
         self.cost_edit.setText(str(r.get("cost") or ""))
+        self.comment_edit.setText(str(r.get("comment") or ""))
         self.serial_edit.setFocus()
         self.status_message.emit("Подставлено в форму (Ctrl+P): введите S/n и счётчик")
 
@@ -2086,6 +2126,13 @@ class PrintersSearchTab(QWidget):
         row.addWidget(self.sheet_combo)
         row.addWidget(QLabel("Мастер:"))
         row.addWidget(self.master_combo)
+        self.chk_only_comments = QCheckBox("")
+        self.chk_only_comments.setFixedHeight(28)
+        self.chk_only_comments.setIcon(make_alert_icon(16))
+        self.chk_only_comments.setIconSize(QSize(16, 16))
+        self.chk_only_comments.setToolTip("Показать только записи с комментарием (!)")
+        self.chk_only_comments.toggled.connect(self.run_search)
+        row.addWidget(self.chk_only_comments)
         self.btn_table_settings = make_toolbar_gear_button(self)
         self.btn_table_settings.clicked.connect(self._open_settings)
 
@@ -2106,7 +2153,7 @@ class PrintersSearchTab(QWidget):
 
         self.delegate = StyledTableDelegate(
             client_col=1,
-            cart_col=-1,
+            cart_col=3,
             wear_col=-1,
             palette_cfg=self._palette_cfg,
             prefs=self._prefs,
@@ -2152,6 +2199,7 @@ class PrintersSearchTab(QWidget):
         self.ensure_loaded()
         self.sheet_combo.setCurrentIndex(0)
         self.master_combo.setCurrentIndex(0)
+        self.chk_only_comments.setChecked(False)
         self.search_edit.setText(serial)
         self.run_search()
 
@@ -2160,6 +2208,7 @@ class PrintersSearchTab(QWidget):
             query=self.search_edit.text(),
             sheet_name=str(self.sheet_combo.currentData() or ""),
             master_filter=str(self.master_combo.currentData() or ""),
+            only_comments=self.chk_only_comments.isChecked(),
             limit=1500,
         )
         self._custom_gap_rows.clear()

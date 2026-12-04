@@ -58,6 +58,7 @@ PRINTER_ACTIVE_HEADERS = [
     "Дата",
     "Мастер",
     "Стоимость",
+    "Комментарий",
 ]
 
 DETAILS_SHEET_NAME = "Детали"
@@ -1894,7 +1895,7 @@ class SheetsClient:
             ws = sh.add_worksheet(title=active_year, rows=1000, cols=len(PRINTER_ACTIVE_HEADERS))
             _retry_on_quota(
                 lambda: ws.update(
-                    range_name="A1:I1",
+                    range_name="A1:J1",
                     values=[PRINTER_ACTIVE_HEADERS],
                     value_input_option="USER_ENTERED",
                 )
@@ -1903,13 +1904,20 @@ class SheetsClient:
 
         first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
         if not first_row or all(not c.strip() for c in first_row):
+            if ws.col_count < len(PRINTER_ACTIVE_HEADERS):
+                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(PRINTER_ACTIVE_HEADERS)))
             _retry_on_quota(
                 lambda: ws.update(
-                    range_name="A1:I1",
+                    range_name="A1:J1",
                     values=[PRINTER_ACTIVE_HEADERS],
                     value_input_option="USER_ENTERED",
                 )
             )
+        else:
+            if ws.col_count < len(PRINTER_ACTIVE_HEADERS):
+                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(PRINTER_ACTIVE_HEADERS)))
+            if len(first_row) < 10 or not str(first_row[9] or "").strip():
+                _retry_on_quota(lambda: ws.update_cell(1, 10, "Комментарий"))
         return ws
 
     @staticmethod
@@ -2065,7 +2073,7 @@ class SheetsClient:
                             ",", " "
                         )
                     )
-                rng = f"A{start_row}:I{end_row}"
+                rng = f"A{start_row}:J{end_row}"
                 chunk = (
                     _retry_on_quota(
                         lambda r=rng: ws.get(r, value_render_option="FORMATTED_VALUE"),
@@ -2083,7 +2091,7 @@ class SheetsClient:
                 empty_chunks = 0
                 for offset, row in enumerate(chunk):
                     row_num = start_row + offset
-                    padded = list(row) + [""] * max(0, 9 - len(row))
+                    padded = list(row) + [""] * max(0, 10 - len(row))
                     if row_num <= 6 and self._is_printer_header_or_title_row(padded):
                         continue
                     client = padded[0].strip()
@@ -2121,7 +2129,7 @@ class SheetsClient:
                             "master": master,
                             "work_time": work_time,
                             "cost": cost,
-                            "comment": "",
+                            "comment": padded[9].strip(),
                         }
                     )
 
@@ -2167,6 +2175,9 @@ class SheetsClient:
         if cost_val.startswith("="):
             cost_val = "'" + cost_val
 
+        comment_val = str(record.get("comment") or "").strip()
+        if ws.col_count < 10:
+            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=10))
         if has_receipt:
             row_values = [
                 str(record.get("client") or "").strip(),
@@ -2178,6 +2189,7 @@ class SheetsClient:
                 sheet_date,
                 str(record.get("master") or "").strip(),
                 cost_val,
+                comment_val,
             ]
         else:
             row_values = [
@@ -2190,9 +2202,10 @@ class SheetsClient:
                 str(record.get("master") or "").strip(),
                 str(record.get("work_time") or "").strip(),
                 cost_val,
+                comment_val,
             ]
         resp = _retry_on_quota(
-            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:I1")
+            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:J1")
         )
         row_num = 0
         try:
@@ -2234,6 +2247,9 @@ class SheetsClient:
         if cost_val.startswith("="):
             cost_val = "'" + cost_val
 
+        comment_val = str(record.get("comment") or "").strip()
+        if ws.col_count < 10:
+            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=10))
         if has_receipt:
             row_values = [
                 str(record.get("client") or "").strip(),
@@ -2245,6 +2261,7 @@ class SheetsClient:
                 sheet_date,
                 str(record.get("master") or "").strip(),
                 cost_val,
+                comment_val,
             ]
         else:
             row_values = [
@@ -2257,10 +2274,11 @@ class SheetsClient:
                 str(record.get("master") or "").strip(),
                 str(record.get("work_time") or "").strip(),
                 cost_val,
+                comment_val,
             ]
         _retry_on_quota(
             lambda: ws.update(
-                range_name=f"A{row_num}:I{row_num}",
+                range_name=f"A{row_num}:J{row_num}",
                 values=[row_values],
                 value_input_option="USER_ENTERED",
             )

@@ -31,6 +31,8 @@ AVATAR_CATALOG: List[Dict[str, str]] = [
     {"id": "perch_striped", "name": "Окунь", "category": "Животные", "bg": "#D7EFE2"},
     {"id": "boar_tusks", "name": "Кабан", "category": "Животные", "bg": "#F1DFD2"},
     {"id": "toad_chill", "name": "Жаба", "category": "Животные", "bg": "#DFF0D0"},
+    {"id": "macaque_monkey", "name": "Макака", "category": "Животные", "bg": "#F7E4CF"},
+    {"id": "snow_leopard", "name": "Снежный барс", "category": "Животные", "bg": "#DCEBF3"},
     # --- Техника и сервис (6) ---
     {"id": "rocket_go", "name": "Ракета", "category": "Техника", "bg": "#D6EEDC"},
     {"id": "gear_wrench", "name": "Шестерёнка и ключ", "category": "Техника", "bg": "#EAD7EE"},
@@ -487,6 +489,93 @@ def _draw_avatar_art(p: QPainter, aid: str) -> None:
         p.setPen(_pen(2.8))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawArc(QRectF(30, 48, 40, 18), 200 * 16, 140 * 16)
+
+    elif aid == "macaque_monkey":
+        p.setPen(_pen(3.2))
+        # Round side ears with light inner ear
+        p.setBrush(QColor("#A9744F"))
+        p.drawEllipse(QRectF(15, 36, 17, 19))
+        p.drawEllipse(QRectF(68, 36, 17, 19))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#F2CEAE"))
+        p.drawEllipse(QRectF(19, 41, 9, 10))
+        p.drawEllipse(QRectF(72, 41, 9, 10))
+        # Main head & cheeky top fur tuft
+        p.setPen(_pen(3.2))
+        p.setBrush(QColor("#A9744F"))
+        p.drawEllipse(QRectF(24, 24, 52, 51))
+        p.drawPolygon(QPolygonF([QPointF(44, 25), QPointF(50, 15), QPointF(56, 25)]))
+        # Classic heart-shaped beige macaque face mask
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#F4D4B5"))
+        p.drawEllipse(QRectF(31, 32, 22, 22))
+        p.drawEllipse(QRectF(47, 32, 22, 22))
+        p.drawEllipse(QRectF(31, 46, 38, 28))
+        # Subtle muzzle outline & nose dots
+        p.setPen(_pen(2.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(34, 52, 32, 20), 200 * 16, 140 * 16)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_OUTLINE)
+        p.drawEllipse(QPointF(46, 54), 1.9, 1.5)
+        p.drawEllipse(QPointF(54, 54), 1.9, 1.5)
+        # Eyes & friendly grin
+        _draw_minimal_eyes(p, 44)
+        p.setPen(_pen(2.4))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(40, 56, 20, 10), 200 * 16, 140 * 16)
+
+    elif aid == "snow_leopard":
+        p.setPen(_pen(3.2))
+        # Rounded snow leopard ears
+        p.setBrush(QColor("#DCE3E8"))
+        p.drawEllipse(QRectF(22, 21, 18, 18))
+        p.drawEllipse(QRectF(60, 21, 18, 18))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#9EAAB4"))
+        p.drawEllipse(QRectF(26, 25, 10, 10))
+        p.drawEllipse(QRectF(64, 25, 10, 10))
+        # Broad snowy-grey feline head
+        p.setPen(_pen(3.2))
+        p.setBrush(QColor("#EDF2F5"))
+        p.drawEllipse(QRectF(22, 28, 56, 48))
+        # Characteristic charcoal leopard spots/rosettes on forehead & cheeks
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#5D6D7E"))
+        p.drawEllipse(QPointF(50, 35), 3.4, 2.6)
+        p.drawEllipse(QPointF(39, 38), 2.8, 2.2)
+        p.drawEllipse(QPointF(61, 38), 2.8, 2.2)
+        p.drawEllipse(QPointF(30, 52), 3.2, 2.5)
+        p.drawEllipse(QPointF(70, 52), 3.2, 2.5)
+        p.drawEllipse(QPointF(33, 62), 2.5, 2.0)
+        p.drawEllipse(QPointF(67, 62), 2.5, 2.0)
+        # Lighter white muzzle pads
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QRectF(36, 52, 15, 14))
+        p.drawEllipse(QRectF(49, 52, 15, 14))
+        # Icy pale-blue eyes with dark pupils
+        p.setPen(_pen(2.2))
+        p.setBrush(QColor("#A9D6E5"))
+        p.drawEllipse(QPointF(40, 47), 4.6, 4.2)
+        p.drawEllipse(QPointF(60, 47), 4.6, 4.2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_OUTLINE)
+        p.drawEllipse(QPointF(40, 47), 2.1, 2.3)
+        p.drawEllipse(QPointF(60, 47), 2.1, 2.3)
+        # Pinkish-slate feline nose & mouth
+        p.setPen(_pen(2.2))
+        p.setBrush(QColor("#D98880"))
+        p.drawPolygon(QPolygonF([QPointF(45, 55), QPointF(55, 55), QPointF(50, 61)]))
+        p.drawLine(QPointF(50, 61), QPointF(50, 65))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(42, 61, 8, 6), 190 * 16, 150 * 16)
+        p.drawArc(QRectF(50, 61, 8, 6), 200 * 16, 150 * 16)
+        # Short crisp whiskers
+        p.setPen(_pen(2.0, QColor("#566573")))
+        p.drawLine(QPointF(16, 57), QPointF(31, 58))
+        p.drawLine(QPointF(17, 63), QPointF(31, 62))
+        p.drawLine(QPointF(84, 57), QPointF(69, 58))
+        p.drawLine(QPointF(83, 63), QPointF(69, 62))
 
     elif aid == "rocket_go":
         p.setPen(_pen(3.2))
