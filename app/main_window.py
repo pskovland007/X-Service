@@ -3350,11 +3350,27 @@ class MainWindow(QMainWindow):
         self._arcade_window.raise_()
         self._arcade_window.activateWindow()
 
+    @staticmethod
+    def _normalize_arcade_season_key(raw_gid: str) -> Tuple[str, str]:
+        """Normalizes 'tetris' -> ('tetris:YYYY-MM', 'Тетрис') so v0.1.54 & v0.1.55 share monthly seasons cleanly."""
+        s = str(raw_gid or "").strip().lower()
+        if ":" in s:
+            base, stag = s.split(":", 1)
+            base, stag = base.strip(), stag.strip()
+        else:
+            base = s
+            stag = datetime.now().strftime("%Y-%m")
+        lbl = {"tetris": "Тетрис", "snake": "Змейка", "arkanoid": "Арканоид"}.get(base, base)
+        return (f"{base}:{stag}" if (base and stag) else s), lbl
+
     def _on_local_arcade_score(self, game_id: str, score: int) -> None:
+        skey, g_lbl = self._normalize_arcade_season_key(game_id)
+        if not skey or int(score or 0) <= 0:
+            return
         prof = self.config.get_user_profile()
         dt_str = datetime.now().strftime("%d.%m.%Y")
         is_new_best = self.cache_db.upsert_arcade_score(
-            game_id=game_id,
+            game_id=skey,
             user_id=prof["user_id"],
             user_name=prof["user_name"],
             user_avatar=prof["user_avatar"],
@@ -3371,7 +3387,7 @@ class MainWindow(QMainWindow):
                     sheet_name="_Рекорды",
                     local_record_id=0,
                     payload={
-                        "game_id": game_id,
+                        "game_id": skey,
                         "user_id": prof["user_id"],
                         "user_name": prof["user_name"],
                         "user_avatar": prof["user_avatar"],
@@ -3383,28 +3399,31 @@ class MainWindow(QMainWindow):
             if self._online_peers:
                 self._lan_chat.broadcast_arcade_score_async(
                     self._online_peers,
-                    game_id=game_id,
+                    game_id=skey,
                     best_score=int(score),
                     achieved_at=dt_str,
                 )
-            self.statusBar().showMessage(f"X-Arcade: новый личный рекорд — {int(score):,}".replace(",", " "), 6000)
+            self.statusBar().showMessage(
+                f"X-Arcade: новый рекорд месяца в «{g_lbl}» — {int(score):,}!".replace(",", " "),
+                6500,
+            )
         if self._arcade_window is not None and self._arcade_window.isVisible():
             self._arcade_window.refresh_leaderboard()
 
     def _on_remote_arcade_score(self, data: Dict[str, Any]) -> None:
-        gid = str(data.get("game_id") or "").strip().lower()
+        raw_gid = str(data.get("game_id") or "").strip().lower()
         uid = str(data.get("user_id") or "").strip()
         sc = int(data.get("best_score") or 0)
-        if not gid or not uid or sc <= 0 or uid == str(self.config.get_user_id() or ""):
+        if not raw_gid or not uid or sc <= 0 or uid == str(self.config.get_user_id() or ""):
             return
+        skey, g_lbl = self._normalize_arcade_season_key(raw_gid)
         uname = str(data.get("user_name") or "Сотрудник")
         uav = str(data.get("user_avatar") or "cap_master")
         dt_str = str(data.get("achieved_at") or datetime.now().strftime("%d.%m.%Y"))
-        updated = self.cache_db.upsert_arcade_score(gid, uid, uname, uav, sc, achieved_at=dt_str)
+        updated = self.cache_db.upsert_arcade_score(skey, uid, uname, uav, sc, achieved_at=dt_str)
         if updated:
-            g_lbl = {"tetris": "Тетрис", "snake": "Змейка", "arkanoid": "Арканоид"}.get(gid, gid)
             self.statusBar().showMessage(
-                f"X-Arcade: {uname} поставил новый рекорд в «{g_lbl}» — {sc:,}!".replace(",", " "),
+                f"X-Arcade: {uname} поставил новый рекорд месяца в «{g_lbl}» — {sc:,}!".replace(",", " "),
                 7000,
             )
             if self._arcade_window is not None and self._arcade_window.isVisible():
@@ -3625,6 +3644,8 @@ class MainWindow(QMainWindow):
 
         if was_full_sync and online:
             self._initial_sync_done = True
+            if self._arcade_window is not None and self._arcade_window.isVisible():
+                self._arcade_window.refresh_leaderboard()
 
         # Notify LAN colleagues immediately when THIS PC flushed sheet edits to Google (instant multi-PC sync!)
         if online and flushed_ids and self._online_peers:
