@@ -3012,6 +3012,8 @@ class MainWindow(QMainWindow):
         if bool(info.get("price")):
             self._dirty_tabs.add("price")
             self.cache_db.set_tab_last_sync("price", ts_label)
+            if self.price_tab._loaded:
+                self.price_tab.refresh_all(preserve_state=True)
         if bool(info.get("catalogs")):
             for tab in self.employee_tabs.values():
                 tab.reload_autocomplete()
@@ -3103,6 +3105,9 @@ class MainWindow(QMainWindow):
         if not main_tbl:
             return
         w = PushListsWorker(self.sheets, main_tbl)
+        sid = str(main_tbl.get("spreadsheet_id") or "")
+        if sid:
+            w.finished.connect(lambda s=sid: self._broadcast_sheet_sync_hint([s]))
         self._track_worker(w)
         w.start()
 
@@ -3369,7 +3374,10 @@ class MainWindow(QMainWindow):
         for rest in queued[1:]:
             if rest not in self._pending_sync_targets:
                 self._pending_sync_targets.append(rest)
-        self._start_sync(target_file_id=first, silent=True, include_shared=False)
+        main_tbl = self.config.get_main_table()
+        main_sid = str(main_tbl.get("spreadsheet_id") or "") if main_tbl else ""
+        want_shared = bool(main_sid and main_sid in queued)
+        self._start_sync(target_file_id=first, silent=True, include_shared=want_shared)
 
     def _on_typo_orders_changed(self, event_payload: Dict[str, Any]) -> None:
         if isinstance(event_payload, dict):

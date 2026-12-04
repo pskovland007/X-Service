@@ -877,6 +877,16 @@ class SheetsClient:
 
             if push_local:
                 merged = local_list
+            elif key in smap and remote_list:
+                # Cloud list is the single source of truth: deletions/renames on one PC propagate to all PCs!
+                merged = []
+                seen = set()
+                for item in remote_list:
+                    if key == "repair_parts" and item.lower() == "чип":
+                        continue
+                    if item.lower() not in seen:
+                        seen.add(item.lower())
+                        merged.append(item)
             else:
                 merged = []
                 seen = set()
