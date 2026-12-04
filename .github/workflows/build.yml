@@ -1,4 +1,4 @@
-name: Build X-Service Windows EXE
+name: Build X-Service Windows (Fast --onedir ZIP)
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows 10/11 (x64)
+    name: Build Windows 10/11 (x64 --onedir ZIP)
     runs-on: windows-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -43,27 +43,32 @@ jobs:
         run: |
           python -c "from pathlib import Path; from PIL import Image; p=Path('assets/icon.png'); ico=Path('assets/icon.ico'); p.exists() and Image.open(p).convert('RGBA').save(ico, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 
-      - name: Build X-Service.exe
+      - name: Build X-Service (--onedir)
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+          pyinstaller --noconfirm --clean --noupx --onedir --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+
+      - name: Pack X-Service.zip (flat root for 1-click update & manual extract)
+        shell: pwsh
+        run: |
+          python -c "import os, zipfile; from pathlib import Path; src=Path('dist/X-Service'); dst=Path('dist/X-Service.zip'); zf=zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(Path(r)/f, (Path(r)/f).relative_to(src).as_posix()) for r,_,fs in os.walk(src) for f in fs]; zf.close(); print(f'Packed {dst}: {dst.stat().st_size:,} bytes')"
 
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Path "dist/X-Service.exe" -Algorithm SHA256).Hash.ToLower()
-          "$hash  X-Service.exe" | Out-File -FilePath "dist/X-Service.exe.sha256" -Encoding ascii
+          $hash = (Get-FileHash -Path "dist/X-Service.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  X-Service.zip" | Out-File -FilePath "dist/X-Service.zip.sha256" -Encoding ascii
 
       - name: Upload Win10/11 artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-win10
           path: |
-            dist/X-Service.exe
-            dist/X-Service.exe.sha256
+            dist/X-Service.zip
+            dist/X-Service.zip.sha256
 
   build-windows-win7:
-    name: Build Windows 7 (x64)
+    name: Build Windows 7 (x64 --onedir ZIP)
     runs-on: windows-latest
 
     steps:
@@ -84,24 +89,29 @@ jobs:
       - name: Adapt code for PySide2 (Windows 7)
         run: python scripts/convert_to_win7.py .
 
-      - name: Build X-Service-Win7.exe
+      - name: Build X-Service-Win7 (--onedir)
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service-Win7" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+          pyinstaller --noconfirm --clean --noupx --onedir --windowed --name "X-Service-Win7" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+
+      - name: Pack X-Service-Win7.zip (flat root for 1-click update & manual extract)
+        shell: pwsh
+        run: |
+          python -c "import os, zipfile; from pathlib import Path; src=Path('dist/X-Service-Win7'); dst=Path('dist/X-Service-Win7.zip'); zf=zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(Path(r)/f, (Path(r)/f).relative_to(src).as_posix()) for r,_,fs in os.walk(src) for f in fs]; zf.close(); print(f'Packed {dst}: {dst.stat().st_size:,} bytes')"
 
       - name: Generate SHA-256 checksum (Win7)
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Path "dist/X-Service-Win7.exe" -Algorithm SHA256).Hash.ToLower()
-          "$hash  X-Service-Win7.exe" | Out-File -FilePath "dist/X-Service-Win7.exe.sha256" -Encoding ascii
+          $hash = (Get-FileHash -Path "dist/X-Service-Win7.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  X-Service-Win7.zip" | Out-File -FilePath "dist/X-Service-Win7.zip.sha256" -Encoding ascii
 
       - name: Upload Win7 artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-win7
           path: |
-            dist/X-Service-Win7.exe
-            dist/X-Service-Win7.exe.sha256
+            dist/X-Service-Win7.zip
+            dist/X-Service-Win7.zip.sha256
 
   publish-release:
     name: Publish GitHub Release
@@ -127,10 +137,10 @@ jobs:
           tag_name: v${{ needs.build-windows.outputs.version }}
           name: X-Сервис v${{ needs.build-windows.outputs.version }}
           files: |
-            release-files/X-Service.exe
-            release-files/X-Service.exe.sha256
-            release-files/X-Service-Win7.exe
-            release-files/X-Service-Win7.exe.sha256
+            release-files/X-Service.zip
+            release-files/X-Service.zip.sha256
+            release-files/X-Service-Win7.zip
+            release-files/X-Service-Win7.zip.sha256
           make_latest: true
           generate_release_notes: true
         env:
