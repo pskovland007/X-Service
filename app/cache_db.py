@@ -1805,6 +1805,68 @@ class CacheDB:
             )
         return len(rows_data)
 
+    def replace_remote_profiles(self, profiles: List[Dict[str, Any]], keep_user_id: str = "") -> int:
+        """Replaces cached user_profiles with authoritative cloud _Профили rows (so deleted profiles vanish everywhere)."""
+        rows_data = []
+        keep_uid = (keep_user_id or "").strip()
+        remote_uids = set()
+        for p in (profiles or []):
+            uid = str(p.get("user_id") or "").strip()
+            if not uid:
+                continue
+            remote_uids.add(uid)
+            rows_data.append(
+                (
+                    uid,
+                    str(p.get("user_name") or "").strip(),
+                    str(p.get("user_avatar") or "cap_master").strip() or "cap_master",
+                    str(p.get("updated_at") or "").strip(),
+                )
+            )
+        with self._connect() as conn:
+            if remote_uids:
+                placeholders = ",".join("?" for _ in remote_uids)
+                params = list(remote_uids)
+                if keep_uid:
+                    conn.execute(
+                        f"DELETE FROM user_profiles WHERE user_id NOT IN ({placeholders}) AND user_id != ?",
+                        params + [keep_uid],
+                    )
+                else:
+                    conn.execute(
+                        f"DELETE FROM user_profiles WHERE user_id NOT IN ({placeholders})",
+                        params,
+                    )
+                conn.executemany(
+                    """
+                    INSERT INTO user_profiles (user_id, user_name, user_avatar, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        user_name = excluded.user_name,
+                        user_avatar = excluded.user_avatar,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows_data,
+                )
+            else:
+                if keep_uid:
+                    conn.execute("DELETE FROM user_profiles WHERE user_id != ?", (keep_uid,))
+                else:
+                    conn.execute("DELETE FROM user_profiles")
+        return len(rows_data)
+
+    def delete_user_profile(self, user_id: str) -> None:
+        uid = (user_id or "").strip()
+        if not uid:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (uid,))
+
+    def get_all_profiles(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM user_profiles ORDER BY user_name ASC").fetchall()
+        return [dict(r) for r in rows]
+
     def get_other_profiles(self, exclude_user_id: str = "") -> List[Dict[str, Any]]:
         ex = (exclude_user_id or "").strip()
         with self._connect() as conn:

@@ -210,6 +210,7 @@ class SettingsDialog(QDialog):
     toners_updated = Signal()
     typo_services_updated = Signal()
     price_updated = Signal()
+    open_user_admin_requested = Signal()
     update_install_requested = Signal(str)
     ui_scale_changed = Signal(int)
     update_downloaded = Signal(str, str)
@@ -297,25 +298,6 @@ class SettingsDialog(QDialog):
         form = QFormLayout(work_box)
         form.setSpacing(9)
 
-        master_row = QHBoxLayout()
-        self.master_combo = QComboBox()
-        self.master_combo.addItems(list(config.get("masters") or ["Костя", "Дэн"]))
-        cur_master = str(config.get("current_master", "Костя"))
-        idx = self.master_combo.findText(cur_master)
-        if idx >= 0:
-            self.master_combo.setCurrentIndex(idx)
-        btn_add_master = QPushButton("+ Добавить")
-        btn_add_master.clicked.connect(self._add_master)
-        btn_edit_master = QPushButton("Изменить")
-        btn_edit_master.clicked.connect(self._rename_master)
-        btn_del_master = QPushButton("Удалить")
-        btn_del_master.clicked.connect(self._delete_master)
-        master_row.addWidget(self.master_combo, 1)
-        master_row.addWidget(btn_add_master)
-        master_row.addWidget(btn_edit_master)
-        master_row.addWidget(btn_del_master)
-        form.addRow("Мастер на этом ПК:", master_row)
-
         prof_info = config.get_user_profile()
         prof_row = QHBoxLayout()
         prof_row.setSpacing(8)
@@ -329,7 +311,11 @@ class SettingsDialog(QDialog):
             "и очистит чужой запас номеров, сохранив все Google Таблицы и настройки."
         )
         self.btn_new_pc_profile.clicked.connect(self._reset_pc_profile_now)
+        self.btn_user_admin = QPushButton("Пользователи (Мастер-админ)")
+        self.btn_user_admin.setToolTip("Просмотр, редактирование и удаление профилей пользователей (требуется пароль Мастер-админа)")
+        self.btn_user_admin.clicked.connect(self.open_user_admin_requested.emit)
         prof_row.addWidget(self.pc_profile_lbl, 1)
+        prof_row.addWidget(self.btn_user_admin)
         prof_row.addWidget(self.btn_new_pc_profile)
         form.addRow("Профиль ПК (сеть):", prof_row)
 
@@ -683,7 +669,6 @@ class SettingsDialog(QDialog):
         self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
         self.catalog_tab.typo_services_changed.connect(self.typo_services_updated.emit)
         self.catalog_tab.price_changed.connect(self.price_updated.emit)
-        self.catalog_tab.masters_changed.connect(self._sync_masters_combo_from_config)
         self._pages.addWidget(self.catalog_tab)
 
         # ==================== Page 4: Бэкап (Dedicated tab!) ====================
@@ -798,7 +783,7 @@ class SettingsDialog(QDialog):
             self._apply_draft_to_config(save=False)
             self.sheets.reset_client()
             b_size = int(self.config.get("counter_block_size", 15))
-            master = self.master_combo.currentText().strip() or str(self.config.get("current_master", "Костя"))
+            master = str(self.config.get_user_profile().get("user_name") or self.config.get("current_master") or "Костя")
             s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
             self.config.add_reserved_block(s_num, e_num)
             self.counter_spin.setValue(int(self.config.get("counter_start", e_num + 1)))
@@ -1123,66 +1108,6 @@ class SettingsDialog(QDialog):
         if self.tables_draft and not any(t.get("is_main") for t in self.tables_draft):
             self.tables_draft[0]["is_main"] = True
         self._refresh_table_list()
-
-    def _sync_masters_combo_from_config(self) -> None:
-        cur = self.master_combo.currentText().strip()
-        masters = list(self.config.get("masters") or ["Костя", "Дэн"])
-        self.master_combo.blockSignals(True)
-        self.master_combo.clear()
-        self.master_combo.addItems(masters)
-        idx = self.master_combo.findText(cur)
-        if idx >= 0:
-            self.master_combo.setCurrentIndex(idx)
-        elif masters:
-            self.master_combo.setCurrentIndex(0)
-        self.master_combo.blockSignals(False)
-
-    def _add_master(self) -> None:
-        name, ok = QInputDialog.getText(self, "Новый мастер", "Введите имя мастера:")
-        if ok and name.strip():
-            clean = name.strip()
-            self.config.add_unique_list_item("masters", clean)
-            if self.master_combo.findText(clean) < 0:
-                self.master_combo.addItem(clean)
-            self.master_combo.setCurrentText(clean)
-            self.catalog_was_modified = True
-            self.toners_updated.emit()
-
-    def _rename_master(self) -> None:
-        old_name = self.master_combo.currentText().strip()
-        if not old_name:
-            return
-        new_name, ok = QInputDialog.getText(self, "Редактировать мастера", "Новое имя мастера:", text=old_name)
-        if not ok or not new_name.strip():
-            return
-        clean = new_name.strip()
-        if clean == old_name:
-            return
-        self.config.rename_list_item("masters", old_name, clean)
-        idx = self.master_combo.currentIndex()
-        if idx >= 0:
-            self.master_combo.setItemText(idx, clean)
-        self.catalog_was_modified = True
-        self.toners_updated.emit()
-
-    def _delete_master(self) -> None:
-        if self.master_combo.count() <= 1:
-            QMessageBox.warning(self, "Мастера", "В списке должен остаться хотя бы один мастер.")
-            return
-        cur = self.master_combo.currentText().strip()
-        if not cur:
-            return
-        if QMessageBox.question(
-            self,
-            "Удалить мастера",
-            f"Удалить мастера «{cur}» из списка?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        self.config.delete_list_item("masters", cur)
-        self._sync_masters_combo_from_config()
-        self.catalog_was_modified = True
-        self.toners_updated.emit()
 
     def _test_connections(self) -> None:
         self._apply_draft_to_config(save=False)
@@ -1589,14 +1514,11 @@ class SettingsDialog(QDialog):
 
     def _apply_draft_to_config(self, save: bool = True) -> None:
         self._sync_tabs_and_colors_draft()
-        masters = [self.master_combo.itemText(i) for i in range(self.master_combo.count())]
         self.config.set("credentials_path", self.cred_edit.text().strip() or "credentials.json", autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
         self.config.set_printers_table(self.printers_draft, autosave=False)
         self.config.set("tab_colors", self._tab_colors_draft, autosave=False)
         self.config.set_hidden_tabs(sorted(self._hidden_tabs_draft), autosave=False)
-        self.config.set("masters", masters, autosave=False)
-        self.config.set("current_master", self.master_combo.currentText().strip(), autosave=False)
         self.config.set("active_year", self.year_edit.text().strip() or "2027", autosave=False)
         self.config.set("sync_mode", str(self.sync_mode_combo.currentData() or "lazy"), autosave=False)
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)

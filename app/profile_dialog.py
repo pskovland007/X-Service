@@ -101,13 +101,13 @@ class ProfileDialog(QDialog):
             else "Имя и иконка должны быть уникальными — уже занятые коллегами иконки приглушены:"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #2C3E50; font-size: 9.2pt; background: transparent;")
+        hint.setStyleSheet("QLabel { color: #2C3E50; font-size: 9.2pt; background: transparent; border: none; }")
         name_col.addWidget(hint)
 
         name_row = QHBoxLayout()
         name_row.setSpacing(8)
         lbl_n = QLabel("Ваше имя:")
-        lbl_n.setStyleSheet("font-weight: 700; color: #145A32; background: transparent;")
+        lbl_n.setStyleSheet("QLabel { font-weight: 700; color: #145A32; background: transparent; border: none; }")
         self.name_edit = QLineEdit()
         self.name_edit.setFixedHeight(30)
         self.name_edit.setPlaceholderText("Например: Костя, Андрей, Офис...")
@@ -127,15 +127,20 @@ class ProfileDialog(QDialog):
         self.chk_is_master.setToolTip(
             "Если отмечено и такого мастера ещё нет в списке мастеров — он создастся автоматически."
         )
-        self.chk_is_master.setStyleSheet("font-weight: 600; color: #1C2833; background: transparent;")
+        self.chk_is_master.setStyleSheet("QCheckBox { font-weight: 600; color: #1C2833; background: transparent; }")
         existing_masters_low = {str(m or "").strip().lower() for m in (config.get("masters") or []) if str(m or "").strip()}
-        self.chk_is_master.setChecked(bool(init_name and init_name.lower() in existing_masters_low))
+        saved_is_m = config.get("user_is_master", None)
+        if saved_is_m is None:
+            is_m_init = bool(init_name and init_name.lower() in existing_masters_low)
+        else:
+            is_m_init = bool(saved_is_m)
+        self.chk_is_master.setChecked(is_m_init)
 
         self.chk_is_admin = QCheckBox("Админ (цены и прайс)")
         self.chk_is_admin.setToolTip(
             "Права на редактирование Прайса и отправку цен в Прайс из Справочников (требуется пароль)."
         )
-        self.chk_is_admin.setStyleSheet("font-weight: 600; color: #9A5B06; background: transparent;")
+        self.chk_is_admin.setStyleSheet("QCheckBox { font-weight: 600; color: #9A5B06; background: transparent; }")
         self.chk_is_admin.setChecked(self._is_admin_state)
         self.chk_is_admin.toggled.connect(self._on_admin_toggled)
 
@@ -147,7 +152,7 @@ class ProfileDialog(QDialog):
         tn_row = QHBoxLayout()
         tn_row.setSpacing(6)
         lbl_tn = QLabel("Типография:")
-        lbl_tn.setStyleSheet("font-weight: 600; color: #34495E; font-size: 8.8pt; background: transparent;")
+        lbl_tn.setStyleSheet("QLabel { font-weight: 600; color: #34495E; font-size: 8.8pt; background: transparent; border: none; }")
         self.typo_notify_combo = QComboBox()
         self.typo_notify_combo.setFixedHeight(26)
         self.typo_notify_combo.addItem("Печатник (все новые заказы)", "printer")
@@ -161,7 +166,7 @@ class ProfileDialog(QDialog):
         name_col.addLayout(tn_row)
 
         self.avatar_caption = QLabel("")
-        self.avatar_caption.setStyleSheet("color: #5D7366; font-size: 8.8pt; font-weight: 600; background: transparent;")
+        self.avatar_caption.setStyleSheet("QLabel { color: #5D7366; font-size: 8.8pt; font-weight: 600; background: transparent; border: none; }")
         name_col.addWidget(self.avatar_caption)
 
         tc_lay.addLayout(name_col, 1)
@@ -203,7 +208,7 @@ class ProfileDialog(QDialog):
             cat_row.addWidget(btn)
         cat_row.addStretch()
         self.taken_hint_lbl = QLabel("")
-        self.taken_hint_lbl.setStyleSheet("color: #7F8C8D; font-size: 8.6pt; background: transparent;")
+        self.taken_hint_lbl.setStyleSheet("QLabel { color: #7F8C8D; font-size: 8.6pt; background: transparent; border: none; }")
         cat_row.addWidget(self.taken_hint_lbl)
         self._update_taken_hint()
         root.addLayout(cat_row)
@@ -419,12 +424,13 @@ class ProfileDialog(QDialog):
             return
         self.config.set("typo_notify_mode", str(self.typo_notify_combo.currentData() or "printer"), autosave=False)
         self.config.set("user_is_admin", bool(self.chk_is_admin.isChecked()), autosave=False)
+        is_master_now = bool(self.chk_is_master.isChecked())
+        self.config.set("user_is_master", is_master_now, autosave=False)
         self.config.set_user_profile(name, self._selected_avatar)
-        if self.chk_is_master.isChecked():
+        if is_master_now:
             existing_low = {str(m or "").strip().lower() for m in (self.config.get("masters") or []) if str(m or "").strip()}
             if name.lower() not in existing_low:
                 self.config.add_unique_list_item("masters", name)
                 self.master_added = True
-            if self.first_run:
-                self.config.set("current_master", name)
+            self.config.set("current_master", name)
         self.accept()

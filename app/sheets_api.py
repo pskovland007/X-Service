@@ -1494,7 +1494,26 @@ class SheetsClient:
                     "updated_at": padded[3].strip(),
                 }
             )
-        return cache_db.merge_remote_profiles(parsed)
+        my_uid = str(self.config.get_user_id() or "").strip()
+        return cache_db.replace_remote_profiles(parsed, keep_user_id=my_uid)
+
+    def delete_remote_profile(self, main_table: Dict[str, Any], user_id: str) -> bool:
+        uid = str(user_id or "").strip()
+        if not main_table or not uid:
+            return False
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.PROFILES_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            return False
+        values = _retry_on_quota(lambda: ws.get("A2:A", value_render_option="FORMATTED_VALUE")) or []
+        to_delete = []
+        for idx, row in enumerate(values, start=2):
+            if row and str(row[0]).strip() == uid:
+                to_delete.append(idx)
+        for row_idx in sorted(to_delete, reverse=True):
+            _retry_on_quota(lambda ri=row_idx: ws.delete_rows(ri))
+        return bool(to_delete)
 
     AUDIT_SHEET_NAME = "_История"
     AUDIT_HEADERS = [
@@ -2348,6 +2367,9 @@ class SheetsClient:
                 elif op_type == "upsert_profile":
                     main_tbl = self.config.get_main_table() or tbl
                     self.upsert_remote_profile(main_tbl, payload)
+                elif op_type == "delete_profile":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.delete_remote_profile(main_tbl, str(payload.get("user_id") or ""))
                 elif op_type == "sync_typo_orders":
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_typo_orders_sheet(main_tbl, cache_db)

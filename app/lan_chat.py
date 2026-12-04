@@ -68,6 +68,7 @@ class LanChatService(QObject):
 
     message_received = Signal(dict)
     message_edited = Signal(dict)
+    admin_profile_command = Signal(dict)
     send_finished = Signal(str, bool, str)  # msg_uid, ok, error_msg
     typo_event_received = Signal(dict)
     typo_file_downloaded = Signal(str, str, str, bool, str)  # order_uid, file_uid, local_path, ok, error
@@ -176,6 +177,15 @@ class LanChatService(QObject):
             if not isinstance(hdr, dict):
                 return
             app_tag = hdr.get("app")
+
+            # ---- Master-Admin live profile edit / delete broadcast ----
+            if app_tag == "xservice_admin_profile":
+                try:
+                    conn.sendall(b'{"ok":true}')
+                except Exception:
+                    pass
+                self.admin_profile_command.emit(dict(hdr))
+                return
 
             # ---- Variant B: Real-time Typography order event push ----
             if app_tag == "xservice_typo_event":
@@ -492,6 +502,56 @@ class LanChatService(QObject):
                     conn.sendall(chunk)
         except Exception:
             pass
+
+    def broadcast_admin_profile_cmd_async(
+        self,
+        peers: List[Dict[str, Any]],
+        action: str,
+        target_uid: str,
+        user_name: str = "",
+        user_avatar: str = "",
+    ) -> None:
+        if not peers or not target_uid:
+            return
+        targets = []
+        for p in peers:
+            ip = str(p.get("ip") or "").strip()
+            port = int(p.get("chat_port") or DEFAULT_CHAT_PORT)
+            if ip and port > 0:
+                targets.append((ip, port))
+        if not targets:
+            return
+        packet = {
+            "app": "xservice_admin_profile",
+            "action": str(action or "").strip(),
+            "target_uid": str(target_uid or "").strip(),
+            "user_name": str(user_name or "").strip(),
+            "user_avatar": str(user_avatar or "").strip(),
+            "sender_uid": self._uid,
+        }
+        hdr_bytes = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+
+        def _send_one(ip: str, port: int) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(2.5)
+                sock.connect((ip, port))
+                sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                sock.sendall(hdr_bytes)
+                try:
+                    sock.recv(64)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        for ip, port in targets:
+            threading.Thread(target=_send_one, args=(ip, port), name="LanAdminProfile", daemon=True).start()
 
     def broadcast_typo_event_async(self, peers: List[Dict[str, Any]], event_payload: Dict[str, Any]) -> None:
         if not peers:

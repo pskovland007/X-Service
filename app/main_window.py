@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.backup import DailyBackupThread
-from app.avatars import render_avatar_icon
+from app.avatars import render_avatar_icon, render_avatar_pixmap
 from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
 from app.chat_dialog import ChatDialog
 from app.chat_stickers import sticker_preview_text
@@ -42,6 +42,7 @@ from app.lan_chat import DEFAULT_CHAT_PORT, LanChatService
 from app.lan_presence import LanPresenceService
 from app.motivation import pick_motivation_message, plan_daily_motivation_minutes, render_motivation_icon
 from app.profile_dialog import ProfileDialog
+from app.user_admin_dialog import UserAdminDialog, verify_master_admin_password
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
@@ -566,6 +567,86 @@ class _ProfilesFetchWorker(QThread):
             pass
 
 
+class _HeaderAvatarTile(QFrame):
+    """Clickable header avatar tile: larger 36x36 circular avatar + concise nickname directly underneath."""
+
+    clicked = Signal()
+    right_clicked = Signal(QPoint)
+
+    def __init__(
+        self,
+        avatar_id: str,
+        display_name: str,
+        online: bool = True,
+        is_self: bool = False,
+        unread_count: int = 0,
+        tooltip: str = "",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("HeaderAvatarTile")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setFixedWidth(56)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(1)
+
+        self._icon_lbl = QLabel()
+        self._icon_lbl.setFixedSize(40, 38)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl.setStyleSheet("QLabel { background: transparent; border: none; }")
+        self._icon_lbl.setPixmap(
+            render_avatar_pixmap(
+                avatar_id,
+                size=36,
+                online_dot=online,
+                highlight_ring=is_self,
+                unread_count=unread_count,
+                dimmed=not online,
+            )
+        )
+
+        short_nm = str(display_name or "").strip() or "—"
+        if len(short_nm) > 9:
+            short_nm = short_nm[:8] + "…"
+        self._name_lbl = QLabel(short_nm)
+        self._name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if unread_count > 0:
+            nm_col, nm_w = "#C0392B", "700"
+        elif is_self:
+            nm_col, nm_w = "#145A32", "700"
+        elif online:
+            nm_col, nm_w = "#2C3E50", "600"
+        else:
+            nm_col, nm_w = "#7F8C8D", "600"
+        self._name_lbl.setStyleSheet(
+            f"QLabel {{ font-size: 7.8pt; font-weight: {nm_w}; color: {nm_col}; background: transparent; border: none; }}"
+        )
+
+        lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(self._name_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        if unread_count <= 0:
+            hover_bg = "#E6F7EC" if is_self else "#EBF5FB"
+            self.setStyleSheet(
+                f"QFrame#HeaderAvatarTile {{ background: transparent; border: 1px solid transparent; border-radius: 8px; }}"
+                f"QFrame#HeaderAvatarTile:hover {{ background: {hover_bg}; border-color: #C8DDD0; }}"
+            )
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self.right_clicked.emit(event.pos())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class _CleanTabBar(QTabBar):
     """Uniform-width, compact tab bar scaled cleanly with ui_scale_pct (Option 2)."""
 
@@ -903,6 +984,7 @@ class MainWindow(QMainWindow):
         chat_port = self._lan_chat.start()
         self._lan_chat.message_received.connect(self._on_chat_message_received)
         self._lan_chat.message_edited.connect(self._on_chat_message_edited)
+        self._lan_chat.admin_profile_command.connect(self._on_admin_profile_command)
         self._lan_chat.send_finished.connect(self._on_chat_send_finished)
         self._lan_chat.set_typo_file_resolver(self.typo_tab.resolve_local_file_for_peer)
         self._lan_chat.typo_event_received.connect(self._on_typo_remote_event)
@@ -924,6 +1006,7 @@ class MainWindow(QMainWindow):
 
         if prof["configured"]:
             self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
+            self._sync_default_master_from_profile()
         else:
             if getattr(self.config, "cloned_machine_reset", False):
                 self.statusBar().showMessage(
@@ -1015,7 +1098,7 @@ class MainWindow(QMainWindow):
         header_card = QFrame()
         header_card.setObjectName("HeaderCard")
         hdr_lay = QHBoxLayout(header_card)
-        hdr_lay.setContentsMargins(12, 7, 12, 7)
+        hdr_lay.setContentsMargins(12, 4, 12, 4)
         hdr_lay.setSpacing(10)
 
         lbl_title = QLabel(f"{APP_NAME}")
@@ -1043,12 +1126,20 @@ class MainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self._open_settings)
         hdr_lay.addWidget(self.btn_settings)
 
-        hdr_lay.addSpacing(10)
-        hdr_lay.addWidget(QLabel("Мастер:"))
+        self.master_hdr_host = QWidget()
+        self.master_hdr_host.setObjectName("HeaderMasterHost")
+        self.master_hdr_host.setStyleSheet("QWidget#HeaderMasterHost { background: transparent; }")
+        mh_lay = QHBoxLayout(self.master_hdr_host)
+        mh_lay.setContentsMargins(6, 0, 0, 0)
+        mh_lay.setSpacing(6)
+        lbl_m_hdr = QLabel("Мастер:")
+        lbl_m_hdr.setStyleSheet("QLabel { background: transparent; border: none; }")
         self.master_combo = UnifiedSelectBox(min_width=112, fixed_width=118, accent_hex="#198744")
         self._populate_masters()
         self.master_combo.currentTextChanged.connect(self._on_master_changed)
-        hdr_lay.addWidget(self.master_combo)
+        mh_lay.addWidget(lbl_m_hdr)
+        mh_lay.addWidget(self.master_combo)
+        hdr_lay.addWidget(self.master_hdr_host)
 
         root.addWidget(header_card)
 
@@ -1380,6 +1471,21 @@ class MainWindow(QMainWindow):
             self.master_combo.setCurrentIndex(idx)
         self.master_combo.blockSignals(False)
 
+    def _sync_default_master_from_profile(self) -> None:
+        prof = self.config.get_user_profile()
+        uname = str(prof.get("user_name") or "").strip()
+        if not uname:
+            return
+        masters = list(self.config.get("masters") or [])
+        saved_flag = self.config.get("user_is_master", None)
+        match = next((m for m in masters if str(m or "").strip().lower() == uname.lower()), "")
+        if saved_flag is True or (saved_flag is None and match):
+            target = match or uname
+            if not match:
+                self.config.add_unique_list_item("masters", uname)
+            self.config.set("current_master", target)
+            self._populate_masters()
+
     def _on_master_changed(self, text: str) -> None:
         clean = (text or "").strip()
         if clean:
@@ -1601,6 +1707,7 @@ class MainWindow(QMainWindow):
 
         self.pages_stack.setCurrentWidget(w)
         self._sync_seamless_active_tab_visual(w)
+        self.master_hdr_host.setVisible(isinstance(w, EmployeeTab) or (self.printers_tab is not None and w is self.printers_tab))
         key = self._tab_key_for_widget(w)
         if key in self._dirty_tabs:
             self._refresh_widget_from_cache(w)
@@ -2018,8 +2125,8 @@ class MainWindow(QMainWindow):
 
     def _after_profile_saved(self, master_added: bool = False) -> None:
         prof = self.config.get_user_profile()
+        self._populate_masters()
         if master_added:
-            self._populate_masters()
             if self.printers_tab is not None:
                 self.printers_tab.reload_autocomplete()
             self._push_lists_async()
@@ -2088,7 +2195,150 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         act_new = menu.addAction("Создать новый профиль для этого ПК...")
         act_new.triggered.connect(self._reset_workstation_profile_now)
+        menu.addSeparator()
+        act_adm = menu.addAction("Управление пользователями (Мастер-админ)...")
+        act_adm.triggered.connect(self._open_user_admin_dialog)
         menu.exec(btn.mapToGlobal(pos))
+
+    def _open_user_admin_dialog(self, parent_widget: Optional[QWidget] = None) -> None:
+        host = parent_widget if isinstance(parent_widget, QWidget) else self
+        if not verify_master_admin_password(self.config, parent=host):
+            return
+        dlg = UserAdminDialog(
+            config=self.config,
+            cache_db=self.cache_db,
+            online_peers_provider=lambda: list(self._online_peers),
+            parent=host,
+        )
+        dlg.profile_updated.connect(self._on_admin_edit_user)
+        dlg.profile_deleted.connect(self._on_admin_delete_user)
+        dlg.refresh_requested.connect(lambda d=dlg: self._refresh_admin_dialog_from_google(d))
+        self._refresh_admin_dialog_from_google(dlg)
+        dlg.exec()
+
+    def _refresh_admin_dialog_from_google(self, dlg: UserAdminDialog) -> None:
+        if not self._has_google_connection_configured():
+            return
+        worker = _ProfilesFetchWorker(self.config, self.cache_db, self.sheets, parent=self)
+        def _on_loaded(_rows: List[Dict[str, Any]], d: UserAdminDialog = dlg) -> None:
+            try:
+                if d.isVisible():
+                    d.reload_users()
+            except RuntimeError:
+                pass
+        worker.profiles_loaded.connect(_on_loaded)
+        self._track_worker(worker)
+        worker.start()
+
+    def _on_admin_edit_user(self, payload: Dict[str, Any]) -> None:
+        uid = str(payload.get("user_id") or "").strip()
+        uname = str(payload.get("user_name") or "").strip()
+        uav = str(payload.get("user_avatar") or "cap_master").strip()
+        if not uid or not uname:
+            return
+        my_uid = str(self.config.get_user_id() or "").strip()
+        self.cache_db.upsert_user_profile(uid, uname, uav)
+        self.cache_db.update_chat_peer_identity(uid, uname, uav)
+        if uid == my_uid:
+            self.config.set_user_profile(uname, uav)
+            self._lan_presence.update_identity(uname, uav)
+            self._lan_chat.update_identity(uname, uav)
+            self._sync_default_master_from_profile()
+        else:
+            for p in self._online_peers:
+                if str(p.get("uid") or "") == uid:
+                    p["name"] = uname
+                    p["avatar"] = uav
+            self._lan_chat.broadcast_admin_profile_cmd_async(
+                self._online_peers,
+                action="update",
+                target_uid=uid,
+                user_name=uname,
+                user_avatar=uav,
+            )
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.enqueue_op(
+                op_type="upsert_profile",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="_Профили",
+                local_record_id=0,
+                payload={"user_id": uid, "user_name": uname, "user_avatar": uav},
+            )
+            self._start_sync(only_flush_queue=True, silent=True)
+        self._refresh_online_avatars()
+
+    def _on_admin_delete_user(self, target_uid: str) -> None:
+        uid = str(target_uid or "").strip()
+        if not uid:
+            return
+        my_uid = str(self.config.get_user_id() or "").strip()
+        self.cache_db.delete_user_profile(uid)
+        self._online_peers = [p for p in self._online_peers if str(p.get("uid") or "") != uid]
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            self.cache_db.enqueue_op(
+                op_type="delete_profile",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="_Профили",
+                local_record_id=0,
+                payload={"user_id": uid},
+            )
+            self._start_sync(only_flush_queue=True, silent=True)
+        if uid == my_uid:
+            self.config.reset_workstation_identity(autosave=True)
+            self._restart_for_ui_scale()
+            return
+        self._lan_chat.broadcast_admin_profile_cmd_async(
+            self._lan_presence.get_online_peers(),
+            action="delete",
+            target_uid=uid,
+        )
+        self._refresh_online_avatars()
+
+    def _on_admin_profile_command(self, cmd: Dict[str, Any]) -> None:
+        target_uid = str(cmd.get("target_uid") or "").strip()
+        action = str(cmd.get("action") or "").strip().lower()
+        my_uid = str(self.config.get_user_id() or "").strip()
+        if not target_uid:
+            return
+        if target_uid != my_uid:
+            if action == "delete":
+                self.cache_db.delete_user_profile(target_uid)
+                self._online_peers = [p for p in self._online_peers if str(p.get("uid") or "") != target_uid]
+                self._refresh_online_avatars()
+            elif action == "update":
+                uname = str(cmd.get("user_name") or "").strip()
+                uav = str(cmd.get("user_avatar") or "cap_master").strip()
+                if uname:
+                    self.cache_db.upsert_user_profile(target_uid, uname, uav)
+                    self.cache_db.update_chat_peer_identity(target_uid, uname, uav)
+                    self._refresh_online_avatars()
+            return
+
+        if action == "update":
+            uname = str(cmd.get("user_name") or "").strip()
+            uav = str(cmd.get("user_avatar") or "cap_master").strip()
+            if uname:
+                self.config.set_user_profile(uname, uav)
+                self.cache_db.upsert_user_profile(my_uid, uname, uav)
+                self._lan_presence.update_identity(uname, uav)
+                self._lan_chat.update_identity(uname, uav)
+                self._sync_default_master_from_profile()
+                self._refresh_online_avatars()
+                self.statusBar().showMessage(f"Мастер-админ обновил ваш профиль: {uname}", 8000)
+        elif action == "delete":
+            self.cache_db.delete_user_profile(my_uid)
+            self.config.reset_workstation_identity(autosave=True)
+            QMessageBox.information(
+                self,
+                "Профиль сброшен Мастер-админом",
+                "Мастер-админ удалил старый профиль этого ПК (для устранения дублей).\n"
+                "Сейчас выберите свободное имя и аватарку.",
+            )
+            self._prompt_first_run_profile()
 
     def _reset_workstation_profile_now(self) -> None:
         ans = QMessageBox.question(
@@ -2471,18 +2721,18 @@ class MainWindow(QMainWindow):
             6500,
         )
 
-    def _style_unread_avatar_btn(self, btn: QToolButton, phase: int) -> None:
+    def _style_unread_avatar_btn(self, btn: QWidget, phase: int) -> None:
         if phase % 2 == 0:
             btn.setStyleSheet(
-                "QToolButton { background-color: #FADBD8; border: 2px solid #E74C3C; "
-                "border-radius: 17px; padding: 1px; }"
-                "QToolButton:hover { background-color: #F5B7B1; }"
+                "QFrame#HeaderAvatarTile { background-color: #FADBD8; border: 1.5px solid #E74C3C; "
+                "border-radius: 8px; }"
+                "QFrame#HeaderAvatarTile:hover { background-color: #F5B7B1; }"
             )
         else:
             btn.setStyleSheet(
-                "QToolButton { background-color: #FCF3CF; border: 2px solid #F39C12; "
-                "border-radius: 17px; padding: 1px; }"
-                "QToolButton:hover { background-color: #F9E79F; }"
+                "QFrame#HeaderAvatarTile { background-color: #FCF3CF; border: 1.5px solid #F39C12; "
+                "border-radius: 8px; }"
+                "QFrame#HeaderAvatarTile:hover { background-color: #F9E79F; }"
             )
 
     def _style_unread_status_btn(self, phase: int) -> None:
@@ -2730,41 +2980,34 @@ class MainWindow(QMainWindow):
 
         prof = self.config.get_user_profile()
         my_uid = str(prof.get("user_id") or "").strip()
-        my_name_low = str(prof.get("user_name") or "").strip().lower()
+        my_name = str(prof.get("user_name") or "").strip() or "Вы"
         unread_map = self.cache_db.get_unread_counts()
 
-        # Self avatar (clickable to change name/icon anytime)
-        self_btn = QToolButton()
-        self_btn.setIcon(render_avatar_icon(prof["user_avatar"], size=28, online_dot=True, highlight_ring=True))
-        self_btn.setIconSize(QSize(28, 28))
-        self_btn.setFixedSize(32, 32)
-        self_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self_btn.setToolTip(
-            f"Вы: {prof['user_name']} (в сети · ID: {my_uid})\n"
-            f"ЛКМ — изменить имя/иконку | ПКМ — создать новый профиль для этого ПК"
+        # Self avatar tile (larger 36x36 + nickname underneath)
+        self_tile = _HeaderAvatarTile(
+            avatar_id=prof["user_avatar"],
+            display_name=my_name,
+            online=True,
+            is_self=True,
+            unread_count=0,
+            tooltip=(
+                f"Вы: {my_name} (в сети · ID: {my_uid})\n"
+                f"ЛКМ — изменить имя/иконку | ПКМ — меню профиля / Мастер-админ"
+            ),
         )
-        self_btn.setStyleSheet(
-            "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
-            "QToolButton:hover { background: #E6F7EC; }"
-        )
-        self_btn.clicked.connect(self._open_profile_dialog)
-        self_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self_btn.customContextMenuRequested.connect(
-            lambda pos, b=self_btn: self._show_self_avatar_menu(b, pos)
-        )
-        self.online_avatars_lay.addWidget(self_btn)
+        self_tile.clicked.connect(self._open_profile_dialog)
+        self_tile.right_clicked.connect(lambda pos, b=self_tile: self._show_self_avatar_menu(b, pos))
+        self.online_avatars_lay.addWidget(self_tile)
 
         shown_uids = {my_uid} if my_uid else set()
         shown_ips: Set[str] = set()
 
-        # Online LAN colleagues (deduplicated by uid and IP; click opens office mini-chat!)
+        # Online LAN colleagues (36x36 + nickname underneath)
         for peer in self._online_peers:
             uid = str(peer.get("uid") or "").strip()
             p_ip = str(peer.get("ip") or "").strip()
             p_name = str(peer.get("name") or "Сотрудник").strip()
             if not uid or uid in shown_uids:
-                continue
-            if p_ip and p_ip in shown_ips and p_name.lower() == my_name_low:
                 continue
             if p_ip and p_ip in shown_ips:
                 continue
@@ -2772,37 +3015,25 @@ class MainWindow(QMainWindow):
             if p_ip:
                 shown_ips.add(p_ip)
             p_av = str(peer.get("avatar") or "cap_master")
-            p_ip = str(peer.get("ip") or "")
             u_cnt = unread_map.get(uid, 0)
 
-            p_btn = QToolButton()
-            p_btn.setIcon(
-                render_avatar_icon(
-                    p_av,
-                    size=28,
-                    online_dot=True,
-                    highlight_ring=False,
-                    unread_count=u_cnt,
-                )
-            )
-            p_btn.setIconSize(QSize(28, 28))
-            p_btn.setFixedSize(34 if u_cnt > 0 else 32, 34 if u_cnt > 0 else 32)
-            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             ip_note = f" ({p_ip})" if p_ip else ""
             unread_note = f"\n! Непрочитанных сообщений: {u_cnt}" if u_cnt > 0 else ""
-            p_btn.setToolTip(f"{p_name} — в сети{ip_note}{unread_note}\nНажмите, чтобы открыть чат / отправить файл")
+            p_tile = _HeaderAvatarTile(
+                avatar_id=p_av,
+                display_name=p_name,
+                online=True,
+                is_self=False,
+                unread_count=u_cnt,
+                tooltip=f"{p_name} — в сети{ip_note}{unread_note}\nНажмите, чтобы открыть чат / отправить файл",
+            )
             if u_cnt > 0:
-                self._style_unread_avatar_btn(p_btn, self._unread_pulse_phase)
-                self._unread_avatar_buttons.append(p_btn)
-            else:
-                p_btn.setStyleSheet(
-                    "QToolButton { background: transparent; border: none; border-radius: 16px; padding: 2px; }"
-                    "QToolButton:hover { background: #EBF5FB; }"
-                )
-            p_btn.clicked.connect(lambda _=False, pr=dict(peer): self._open_chat_with_peer(pr, online=True))
-            self.online_avatars_lay.addWidget(p_btn)
+                self._style_unread_avatar_btn(p_tile, self._unread_pulse_phase)
+                self._unread_avatar_buttons.append(p_tile)
+            p_tile.clicked.connect(lambda pr=dict(peer): self._open_chat_with_peer(pr, online=True))
+            self.online_avatars_lay.addWidget(p_tile)
 
-        # Offline colleagues who still have unread messages (use freshest display name from user_profiles)
+        # Offline colleagues who still have unread messages
         fresh_profiles = {
             str(r.get("user_id") or "").strip(): r
             for r in self.cache_db.get_other_profiles(exclude_user_id=my_uid)
@@ -2817,27 +3048,18 @@ class MainWindow(QMainWindow):
                 u_peer = dict(u_peer)
                 u_peer["name"] = str(fp.get("user_name") or u_peer["name"])
                 u_peer["avatar"] = str(fp.get("user_avatar") or u_peer["avatar"])
-            p_btn = QToolButton()
-            p_btn.setIcon(
-                render_avatar_icon(
-                    u_peer["avatar"],
-                    size=28,
-                    online_dot=False,
-                    highlight_ring=False,
-                    unread_count=u_peer["unread"],
-                    dimmed=True,
-                )
+            p_tile = _HeaderAvatarTile(
+                avatar_id=u_peer["avatar"],
+                display_name=u_peer["name"],
+                online=False,
+                is_self=False,
+                unread_count=int(u_peer.get("unread") or 0),
+                tooltip=f"{u_peer['name']} — не в сети\n! Непрочитанных сообщений: {u_peer['unread']}\nНажмите, чтобы прочитать",
             )
-            p_btn.setIconSize(QSize(28, 28))
-            p_btn.setFixedSize(34, 34)
-            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            p_btn.setToolTip(
-                f"{u_peer['name']} — не в сети\n! Непрочитанных сообщений: {u_peer['unread']}\nНажмите, чтобы прочитать"
-            )
-            self._style_unread_avatar_btn(p_btn, self._unread_pulse_phase)
-            self._unread_avatar_buttons.append(p_btn)
-            p_btn.clicked.connect(lambda _=False, pr=dict(u_peer): self._open_chat_with_peer(pr, online=False))
-            self.online_avatars_lay.addWidget(p_btn)
+            self._style_unread_avatar_btn(p_tile, self._unread_pulse_phase)
+            self._unread_avatar_buttons.append(p_tile)
+            p_tile.clicked.connect(lambda pr=dict(u_peer): self._open_chat_with_peer(pr, online=False))
+            self.online_avatars_lay.addWidget(p_tile)
 
         self._update_unread_indicators(unread_map)
 
@@ -2849,6 +3071,7 @@ class MainWindow(QMainWindow):
         dlg.price_updated.connect(self._on_price_updated_from_settings)
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
+        dlg.open_user_admin_requested.connect(lambda d=dlg: self._open_user_admin_dialog(parent_widget=d))
         res = dlg.exec()
         if getattr(dlg, "restart_requested", False):
             self._restart_for_ui_scale()
