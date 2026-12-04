@@ -4,7 +4,7 @@ import threading
 import time
 from datetime import datetime
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Set
 
 from PySide6.QtCore import QEvent, QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap
@@ -40,6 +40,7 @@ from app.chat_dialog import ChatDialog
 from app.chat_stickers import sticker_preview_text
 from app.lan_chat import DEFAULT_CHAT_PORT, LanChatService
 from app.lan_presence import LanPresenceService
+from app.motivation import pick_motivation_message, plan_daily_motivation_minutes, render_motivation_icon
 from app.profile_dialog import ProfileDialog
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
@@ -716,6 +717,8 @@ class _SilentTrayToast(QFrame):
             self._apply_accent("#E74C3C", "#922B21")
         elif kind == "typo":
             self._apply_accent("#2874A6", "#1B4F72")
+        elif kind == "motivation":
+            self._apply_accent("#F39C12", "#9A5B06")
         else:
             self._apply_accent("#198744", "#145A32")
 
@@ -876,6 +879,16 @@ class MainWindow(QMainWindow):
         self._backup_timer.start(4 * 60 * 60 * 1000)
         QTimer.singleShot(4500, self._trigger_daily_backup)
 
+        # Random motivational notifications (2–3 times per workday, silent & non-intrusive)
+        self._motivation_plan_date: str = ""
+        self._motivation_schedule: List[int] = []
+        self._motivation_fired_today: Set[int] = set()
+        self._motivation_used_indices: List[int] = []
+        self._motivation_timer = QTimer(self)
+        self._motivation_timer.setInterval(60_000)
+        self._motivation_timer.timeout.connect(self._check_motivation_tick)
+        self._motivation_timer.start()
+
         prof = self.config.get_user_profile()
         self._online_peers: List[Dict[str, Any]] = []
         self._chat_windows: Dict[str, ChatDialog] = {}
@@ -889,6 +902,7 @@ class MainWindow(QMainWindow):
         )
         chat_port = self._lan_chat.start()
         self._lan_chat.message_received.connect(self._on_chat_message_received)
+        self._lan_chat.message_edited.connect(self._on_chat_message_edited)
         self._lan_chat.send_finished.connect(self._on_chat_send_finished)
         self._lan_chat.set_typo_file_resolver(self.typo_tab.resolve_local_file_for_peer)
         self._lan_chat.typo_event_received.connect(self._on_typo_remote_event)
@@ -2103,11 +2117,10 @@ class MainWindow(QMainWindow):
             uid = str(peer.get("uid") or "").strip()
             if uid:
                 peers_by_uid[uid] = peer
-                self.cache_db.upsert_user_profile(
-                    uid,
-                    str(peer.get("name") or "Сотрудник"),
-                    str(peer.get("avatar") or "cap_master"),
-                )
+                p_nm = str(peer.get("name") or "Сотрудник")
+                p_av = str(peer.get("avatar") or "cap_master")
+                self.cache_db.upsert_user_profile(uid, p_nm, p_av)
+                self.cache_db.update_chat_peer_identity(uid, p_nm, p_av)
         for uid, win in list(self._chat_windows.items()):
             if uid in peers_by_uid:
                 win.update_peer_info(peers_by_uid[uid], online=True)
@@ -2155,11 +2168,14 @@ class MainWindow(QMainWindow):
             if not self._base_app_icon.isNull():
                 win.setWindowIcon(self._base_app_icon)
             win.send_payload_requested.connect(self._on_chat_send_requested)
+            win.edit_payload_requested.connect(self._on_chat_edit_requested)
             win.marked_read.connect(lambda _u: self._refresh_online_avatars())
             win.sound_toggled.connect(self._sync_chat_sound_buttons)
             self._chat_windows[uid] = win
         else:
             win.update_peer_info(peer, online=online)
+            if self.cache_db.get_unread_counts().get(uid, 0) > 0:
+                win.reload_history(preserve_unread_highlight=True)
 
         self.cache_db.mark_chat_read(uid)
         self._refresh_online_avatars()
@@ -2226,6 +2242,43 @@ class MainWindow(QMainWindow):
             if win is not None:
                 win.show_send_error(err or "Не удалось доставить сообщение")
             self.statusBar().showMessage(f"Чат: {err}", 5000)
+
+    def _on_chat_edit_requested(self, payload: Dict[str, Any]) -> None:
+        peer_uid = str(payload.get("peer_uid") or "").strip()
+        msg_uid = str(payload.get("msg_uid") or "").strip()
+        new_text = str(payload.get("new_text") or "").strip()
+        if not peer_uid or not msg_uid or not new_text:
+            return
+        self.cache_db.update_chat_message_text(peer_uid, msg_uid, new_text)
+        win = self._chat_windows.get(peer_uid)
+        if win is not None:
+            win.reload_history(preserve_unread_highlight=False)
+
+        target_ip = str(payload.get("peer_ip") or "")
+        target_port = int(payload.get("peer_chat_port") or 0)
+        for p in self._online_peers:
+            if str(p.get("uid") or "") == peer_uid:
+                target_ip = str(p.get("ip") or target_ip)
+                target_port = int(p.get("chat_port") or target_port)
+                break
+        if target_ip:
+            self._lan_chat.send_edit_async(
+                target_ip=target_ip,
+                target_port=target_port or DEFAULT_CHAT_PORT,
+                msg_uid=msg_uid,
+                new_text=new_text,
+            )
+
+    def _on_chat_message_edited(self, data: Dict[str, Any]) -> None:
+        peer_uid = str(data.get("peer_uid") or "").strip()
+        msg_uid = str(data.get("msg_uid") or "").strip()
+        new_text = str(data.get("new_text") or "")
+        if not peer_uid or not msg_uid:
+            return
+        if self.cache_db.update_chat_message_text(peer_uid, msg_uid, new_text):
+            win = self._chat_windows.get(peer_uid)
+            if win is not None:
+                win.reload_history(preserve_unread_highlight=False)
 
     def _on_chat_message_received(self, msg: Dict[str, Any]) -> None:
         peer_uid = str(msg.get("peer_uid") or "").strip()
@@ -2670,9 +2723,14 @@ class MainWindow(QMainWindow):
         while self.online_avatars_lay.count():
             it = self.online_avatars_lay.takeAt(0)
             if it.widget():
-                it.widget().deleteLater()
+                w_old = it.widget()
+                w_old.hide()
+                w_old.setParent(None)
+                w_old.deleteLater()
 
         prof = self.config.get_user_profile()
+        my_uid = str(prof.get("user_id") or "").strip()
+        my_name_low = str(prof.get("user_name") or "").strip().lower()
         unread_map = self.cache_db.get_unread_counts()
 
         # Self avatar (clickable to change name/icon anytime)
@@ -2682,7 +2740,7 @@ class MainWindow(QMainWindow):
         self_btn.setFixedSize(32, 32)
         self_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self_btn.setToolTip(
-            f"Вы: {prof['user_name']} (в сети · ID: {prof['user_id']})\n"
+            f"Вы: {prof['user_name']} (в сети · ID: {my_uid})\n"
             f"ЛКМ — изменить имя/иконку | ПКМ — создать новый профиль для этого ПК"
         )
         self_btn.setStyleSheet(
@@ -2696,13 +2754,23 @@ class MainWindow(QMainWindow):
         )
         self.online_avatars_lay.addWidget(self_btn)
 
-        shown_uids = set()
+        shown_uids = {my_uid} if my_uid else set()
+        shown_ips: Set[str] = set()
 
-        # Online LAN colleagues (click opens office mini-chat!)
+        # Online LAN colleagues (deduplicated by uid and IP; click opens office mini-chat!)
         for peer in self._online_peers:
-            uid = str(peer.get("uid") or "")
+            uid = str(peer.get("uid") or "").strip()
+            p_ip = str(peer.get("ip") or "").strip()
+            p_name = str(peer.get("name") or "Сотрудник").strip()
+            if not uid or uid in shown_uids:
+                continue
+            if p_ip and p_ip in shown_ips and p_name.lower() == my_name_low:
+                continue
+            if p_ip and p_ip in shown_ips:
+                continue
             shown_uids.add(uid)
-            p_name = str(peer.get("name") or "Сотрудник")
+            if p_ip:
+                shown_ips.add(p_ip)
             p_av = str(peer.get("avatar") or "cap_master")
             p_ip = str(peer.get("ip") or "")
             u_cnt = unread_map.get(uid, 0)
@@ -2734,11 +2802,21 @@ class MainWindow(QMainWindow):
             p_btn.clicked.connect(lambda _=False, pr=dict(peer): self._open_chat_with_peer(pr, online=True))
             self.online_avatars_lay.addWidget(p_btn)
 
-        # Offline colleagues who still have unread messages (so messages are never missed!)
+        # Offline colleagues who still have unread messages (use freshest display name from user_profiles)
+        fresh_profiles = {
+            str(r.get("user_id") or "").strip(): r
+            for r in self.cache_db.get_other_profiles(exclude_user_id=my_uid)
+        }
         for u_peer in self.cache_db.get_unread_peers_info():
-            uid = u_peer["uid"]
-            if uid in shown_uids:
+            uid = str(u_peer.get("uid") or "").strip()
+            if not uid or uid in shown_uids:
                 continue
+            shown_uids.add(uid)
+            fp = fresh_profiles.get(uid)
+            if fp:
+                u_peer = dict(u_peer)
+                u_peer["name"] = str(fp.get("user_name") or u_peer["name"])
+                u_peer["avatar"] = str(fp.get("user_avatar") or u_peer["avatar"])
             p_btn = QToolButton()
             p_btn.setIcon(
                 render_avatar_icon(
@@ -3562,8 +3640,53 @@ class MainWindow(QMainWindow):
         elif kind == "typo":
             self.restore_from_tray()
             self._open_typo_from_alert()
+        elif kind == "motivation":
+            return
         else:
             self.restore_from_tray()
+
+    def _check_motivation_tick(self) -> None:
+        if not bool(self.config.get("motivation_enabled", True)):
+            return
+        now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        if self._motivation_plan_date != today_str:
+            self._motivation_plan_date = today_str
+            self._motivation_fired_today = set()
+            my_uid = str(self.config.get_user_id() or "")
+            self._motivation_schedule = plan_daily_motivation_minutes(now.date(), seed_salt=my_uid)
+            # Mark slots already in the past at app startup so we don't fire stale notifications immediately
+            cur_min = now.hour * 60 + now.minute
+            for slot in self._motivation_schedule:
+                if slot < cur_min - 2:
+                    self._motivation_fired_today.add(slot)
+
+        cur_min = now.hour * 60 + now.minute
+        for slot in self._motivation_schedule:
+            if slot in self._motivation_fired_today:
+                continue
+            if cur_min >= slot:
+                self._motivation_fired_today.add(slot)
+                idx, icon_key, msg_txt = pick_motivation_message(self._motivation_used_indices)
+                self._motivation_used_indices.append(idx)
+                if len(self._motivation_used_indices) >= 24:
+                    self._motivation_used_indices = self._motivation_used_indices[-8:]
+                try:
+                    pix = render_motivation_icon(icon_key, size=34)
+                    prof = self.config.get_user_profile()
+                    uname = str(prof.get("user_name") or "").strip()
+                    title = f"{uname}, минутка настроения" if uname else "Х-Сервис — минутка настроения"
+                    self._tray_toast.show_toast(
+                        title=title,
+                        message=msg_txt,
+                        pixmap=pix,
+                        kind="motivation",
+                        urgent=False,
+                        timeout_ms=7000,
+                    )
+                except Exception:
+                    pass
+                break
 
     def _on_tray_activated(self, reason) -> None:
         act_ns = getattr(QSystemTrayIcon, "ActivationReason", QSystemTrayIcon)

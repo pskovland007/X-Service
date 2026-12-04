@@ -184,7 +184,8 @@ class CacheDB:
                     file_path TEXT NOT NULL DEFAULT '',
                     file_size INTEGER NOT NULL DEFAULT 0,
                     timestamp_str TEXT NOT NULL DEFAULT '',
-                    is_read INTEGER NOT NULL DEFAULT 0
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    is_edited INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_chat_peer ON chat_messages(peer_uid, id);
@@ -286,6 +287,9 @@ class CacheDB:
             rec_cols = {row["name"] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
             if "pending" not in rec_cols:
                 conn.execute("ALTER TABLE records ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+            chat_cols = {row["name"] for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
+            if "is_edited" not in chat_cols:
+                conn.execute("ALTER TABLE chat_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0")
             if "org_explicit" not in rec_cols:
                 # -1 means "legacy row before v0.1.5 -> fall back to automatic consecutive comparison"
                 conn.execute("ALTER TABLE records ADD COLUMN org_explicit INTEGER NOT NULL DEFAULT -1")
@@ -1891,6 +1895,30 @@ class CacheDB:
             conn.execute(
                 "UPDATE chat_messages SET is_read = 1 WHERE peer_uid = ? AND direction = 'in' AND is_read = 0",
                 (str(peer_uid or "").strip(),),
+            )
+
+    def update_chat_message_text(self, peer_uid: str, msg_uid: str, new_text: str) -> bool:
+        puid = str(peer_uid or "").strip()
+        muid = str(msg_uid or "").strip()
+        if not puid or not muid:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE chat_messages SET text = ?, is_edited = 1 WHERE peer_uid = ? AND msg_uid = ?",
+                (str(new_text or ""), puid, muid),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def update_chat_peer_identity(self, peer_uid: str, peer_name: str, peer_avatar: str) -> None:
+        puid = str(peer_uid or "").strip()
+        pname = str(peer_name or "").strip()
+        pav = str(peer_avatar or "").strip()
+        if not puid or not pname:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE chat_messages SET peer_name = ?, peer_avatar = ? WHERE peer_uid = ?",
+                (pname, pav or "cap_master", puid),
             )
 
     def get_unread_counts(self) -> Dict[str, int]:

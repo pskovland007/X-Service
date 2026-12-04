@@ -463,6 +463,13 @@ class SettingsDialog(QDialog):
         self.typo_notify_combo.setCurrentIndex(tn_idx if tn_idx >= 0 else 0)
         form.addRow("Уведомления Типографии:", self.typo_notify_combo)
 
+        self.chk_motivation = QCheckBox("Показывать случайные мотивирующие сообщения (2–3 раза в день)")
+        self.chk_motivation.setToolTip(
+            "Тихие всплывающие сообщения для настроения — без звука и без отвлечения от работы."
+        )
+        self.chk_motivation.setChecked(bool(config.get("motivation_enabled", True)))
+        form.addRow("Настроение:", self.chk_motivation)
+
         tw_lay.addWidget(work_box)
 
         # Updates Box on Page 0
@@ -1601,6 +1608,7 @@ class SettingsDialog(QDialog):
         self.config.set("autostart_windows", want_autostart, autosave=False)
         self.config.set("minimize_to_tray", bool(self.chk_min_to_tray.isChecked()), autosave=False)
         self.config.set("typo_notify_mode", str(self.typo_notify_combo.currentData() or "printer"), autosave=False)
+        self.config.set("motivation_enabled", bool(self.chk_motivation.isChecked()), autosave=False)
         if save:
             self.config.save()
             if os.name == "nt":

@@ -58,6 +58,7 @@ class LanPresenceService(QObject):
         self._avatar = (user_avatar or "").strip() or "cap_master"
         if self._running:
             self._send_packet("hello")
+            QTimer.singleShot(350, lambda: self._send_packet("hello") if self._running else None)
 
     def start(self) -> None:
         if self._running:
@@ -193,13 +194,25 @@ class LanPresenceService(QObject):
                 if msg_type == "bye":
                     self._peers.pop(uid, None)
                 elif msg_type == "hello":
+                    peer_ip = str(addr[0]) if addr else ""
+                    peer_port = int(data.get("chat_port") or 0)
+                    # Remove stale duplicate entry if the same workstation/IP switched profile UID
+                    if peer_ip:
+                        dup_uids = [
+                            ou for ou, oinfo in self._peers.items()
+                            if ou != uid
+                            and str(oinfo.get("ip") or "") == peer_ip
+                            and (peer_port <= 0 or int(oinfo.get("chat_port") or 0) == peer_port)
+                        ]
+                        for du in dup_uids:
+                            self._peers.pop(du, None)
                     self._peers[uid] = {
                         "uid": uid,
                         "name": str(data.get("name") or "Сотрудник")[:40],
                         "avatar": str(data.get("avatar") or "cap_master")[:40],
                         "ver": str(data.get("ver") or "")[:20],
-                        "chat_port": int(data.get("chat_port") or 0),
-                        "ip": str(addr[0]) if addr else "",
+                        "chat_port": peer_port,
+                        "ip": peer_ip,
                         "last_seen": time.monotonic(),
                     }
 

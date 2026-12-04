@@ -67,6 +67,7 @@ class LanChatService(QObject):
     """
 
     message_received = Signal(dict)
+    message_edited = Signal(dict)
     send_finished = Signal(str, bool, str)  # msg_uid, ok, error_msg
     typo_event_received = Signal(dict)
     typo_file_downloaded = Signal(str, str, str, bool, str)  # order_uid, file_uid, local_path, ok, error
@@ -190,6 +191,23 @@ class LanChatService(QObject):
             # ---- Variant B: Direct LAN TCP pull for Typography order files ----
             if app_tag == "xservice_typo_file_req":
                 self._serve_typo_file(conn, hdr)
+                return
+
+            if app_tag == "xservice_chat_edit":
+                try:
+                    conn.sendall(b'{"ok":true}')
+                except Exception:
+                    pass
+                sender_uid = str(hdr.get("sender_uid") or "").strip()
+                msg_uid = str(hdr.get("msg_uid") or "").strip()
+                if sender_uid and msg_uid:
+                    self.message_edited.emit(
+                        {
+                            "peer_uid": sender_uid,
+                            "msg_uid": msg_uid,
+                            "new_text": str(hdr.get("text") or ""),
+                        }
+                    )
                 return
 
             if app_tag != "xservice_chat":
@@ -349,6 +367,45 @@ class LanChatService(QObject):
             except Exception:
                 pass
 
+
+    def send_edit_async(
+        self,
+        target_ip: str,
+        target_port: int,
+        msg_uid: str,
+        new_text: str,
+    ) -> None:
+        if not target_ip or not msg_uid:
+            return
+        port = int(target_port or DEFAULT_CHAT_PORT)
+        hdr = {
+            "app": "xservice_chat_edit",
+            "sender_uid": self._uid,
+            "msg_uid": str(msg_uid),
+            "text": str(new_text or ""),
+        }
+        hdr_bytes = json.dumps(hdr, ensure_ascii=False).encode("utf-8")
+
+        def _worker() -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(5.0)
+                sock.connect((target_ip, port))
+                sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                sock.sendall(hdr_bytes)
+                try:
+                    sock.recv(64)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="LanChatEdit", daemon=True).start()
 
     # ==================== VARIANT B: TYPOGRAPHY LAN P2P EVENTS & FILE PULL ====================
     def _serve_typo_file(self, conn: socket.socket, hdr: Dict[str, Any]) -> None:

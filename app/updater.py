@@ -112,34 +112,70 @@ def _fetch_expected_sha256(sha_url: str, headers: Dict[str, str]) -> str:
     return ""
 
 
-def _fetch_latest_release_info() -> Tuple[Optional[Dict[str, Any]], str]:
+def _release_has_asset(rel: Dict[str, Any], asset_name: str) -> bool:
+    want = (asset_name or "").strip().lower()
+    if not want:
+        return True
+    for a in (rel.get("assets") or []):
+        if str(a.get("name") or "").strip().lower() == want and int(a.get("size") or 0) > 1_000_000:
+            return True
+    return False
+
+
+def _select_newest_release(releases: Any, asset_name: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(releases, list):
+        return None
+    valid = [
+        r
+        for r in releases
+        if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
+    ]
+    if not valid:
+        return None
+    valid.sort(key=lambda r: parse_version(str(r.get("tag_name") or "")), reverse=True)
+    # Prefer the highest version whose EXE asset is already built & attached!
+    for r in valid:
+        if _release_has_asset(r, asset_name):
+            return r
+    return valid[0]
+
+
+def _fetch_latest_release_info(asset_name: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Fetches up to 25 recent releases from GitHub and picks the strictly highest semantic version
+    that has our target EXE asset attached — guaranteeing a direct jump to the newest version
+    (e.g. 0.1.45 -> 0.1.48) without stepping through intermediate releases.
+    """
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"X-Service-Updater/{APP_VERSION}",
+        "Cache-Control": "no-cache",
     }
-    url_latest = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    target_asset = asset_name or _target_exe_asset_name()
+    last_err = ""
+
+    url_list = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=25"
     try:
-        resp = requests.get(url_latest, headers=headers, timeout=(10, 15))
+        resp = requests.get(url_list, headers=headers, timeout=(10, 15))
         if resp.status_code == 200:
-            return resp.json(), ""
+            best = _select_newest_release(resp.json(), target_asset)
+            if best is not None:
+                return best, ""
+            return None, "На GitHub пока нет опубликованных релизов."
         if resp.status_code == 403:
             return None, "GitHub временно ограничил число проверок (лимит API). Попробуйте через пару минут."
+        last_err = f"HTTP {resp.status_code}"
     except Exception as exc:
         last_err = str(exc)
-    else:
-        last_err = f"HTTP {resp.status_code}"
 
-    url_list = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5"
+    # Fallback to /releases/latest
+    url_latest = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     try:
-        resp2 = requests.get(url_list, headers=headers, timeout=(10, 15))
+        resp2 = requests.get(url_latest, headers=headers, timeout=(10, 15))
         if resp2.status_code == 200:
-            rel_list = resp2.json()
-            if isinstance(rel_list, list):
-                valid = [r for r in rel_list if isinstance(r, dict) and not r.get("draft")]
-                if valid:
-                    valid.sort(key=lambda r: parse_version(str(r.get("tag_name") or "")), reverse=True)
-                    return valid[0], ""
-            return None, "На GitHub пока нет опубликованных релизов."
+            return resp2.json(), ""
+        if resp2.status_code == 403:
+            return None, "GitHub временно ограничил число проверок (лимит API). Попробуйте через пару минут."
         return None, f"GitHub ответил ошибкой: HTTP {resp2.status_code}"
     except Exception as exc2:
         return None, f"Не удалось связаться с GitHub: {exc2 or last_err}"
@@ -173,7 +209,8 @@ class UpdateCheckerThread(QThread):
 
     def _run_locked(self) -> None:
         self.status_update.emit("Проверка наличия новой версии на GitHub...")
-        data, err = _fetch_latest_release_info()
+        asset_name = _target_exe_asset_name()
+        data, err = _fetch_latest_release_info(asset_name)
         if not data:
             self.check_failed.emit(err or "Не удалось получить информацию о релизе.")
             return
@@ -197,7 +234,6 @@ class UpdateCheckerThread(QThread):
             self.up_to_date.emit(self.already_downloaded_version)
             return
 
-        asset_name = _target_exe_asset_name()
         download_url = ""
         expected_size = 0
         sha_url = ""

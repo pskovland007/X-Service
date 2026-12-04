@@ -27,6 +27,10 @@ AVATAR_CATALOG: List[Dict[str, str]] = [
     {"id": "bunny_soft", "name": "Заяц", "category": "Животные", "bg": "#FBE0EB"},
     {"id": "wolf_grey", "name": "Волк", "category": "Животные", "bg": "#D7E3F0"},
     {"id": "penguin_cool", "name": "Пингвин", "category": "Животные", "bg": "#D3EFF7"},
+    {"id": "catfish_whiskers", "name": "Сом", "category": "Животные", "bg": "#CFE8EA"},
+    {"id": "perch_striped", "name": "Окунь", "category": "Животные", "bg": "#D7EFE2"},
+    {"id": "boar_tusks", "name": "Кабан", "category": "Животные", "bg": "#F1DFD2"},
+    {"id": "toad_chill", "name": "Жаба", "category": "Животные", "bg": "#DFF0D0"},
     # --- Техника и сервис (6) ---
     {"id": "rocket_go", "name": "Ракета", "category": "Техника", "bg": "#D6EEDC"},
     {"id": "gear_wrench", "name": "Шестерёнка и ключ", "category": "Техника", "bg": "#EAD7EE"},
@@ -348,6 +352,141 @@ def _draw_avatar_art(p: QPainter, aid: str) -> None:
         p.setBrush(QColor("#F39C38"))
         p.drawPolygon(QPolygonF([QPointF(43, 52), QPointF(57, 52), QPointF(50, 62)]))
         _draw_minimal_eyes(p, 45)
+
+    elif aid == "catfish_whiskers":
+        p.setPen(_pen(3.2))
+        # Side pectoral fins
+        p.setBrush(QColor("#6E8B94"))
+        p.drawEllipse(QRectF(14, 52, 18, 12))
+        p.drawEllipse(QRectF(68, 52, 18, 12))
+        # Broad flat catfish head
+        p.setBrush(QColor("#7E9BA4"))
+        p.drawEllipse(QRectF(20, 29, 60, 44))
+        # Pale belly chin
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#C6D9DD"))
+        p.drawChord(QRectF(25, 42, 50, 29), 180 * 16, 180 * 16)
+        # Re-stroke head outline
+        p.setPen(_pen(3.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(20, 29, 60, 44))
+        # Long signature catfish whiskers (barbels)
+        p.setPen(_pen(2.8))
+        w1 = QPainterPath(QPointF(26, 56))
+        w1.quadTo(QPointF(14, 62), QPointF(10, 74))
+        p.drawPath(w1)
+        w2 = QPainterPath(QPointF(74, 56))
+        w2.quadTo(QPointF(86, 62), QPointF(90, 74))
+        p.drawPath(w2)
+        w3 = QPainterPath(QPointF(28, 63))
+        w3.quadTo(QPointF(20, 72), QPointF(18, 82))
+        p.drawPath(w3)
+        w4 = QPainterPath(QPointF(72, 63))
+        w4.quadTo(QPointF(80, 72), QPointF(82, 82))
+        p.drawPath(w4)
+        # Wide grin & wide-set small eyes
+        p.setPen(_pen(2.6))
+        p.drawArc(QRectF(33, 50, 34, 14), 195 * 16, 150 * 16)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_OUTLINE)
+        p.drawEllipse(QPointF(34, 43), 2.7, 2.7)
+        p.drawEllipse(QPointF(66, 43), 2.7, 2.7)
+
+    elif aid == "perch_striped":
+        p.setPen(_pen(3.0))
+        # Spiky dorsal fin
+        p.setBrush(QColor("#6C9B68"))
+        p.drawPolygon(QPolygonF([
+            QPointF(32, 34), QPointF(38, 19), QPointF(45, 29),
+            QPointF(52, 18), QPointF(59, 29), QPointF(66, 22), QPointF(69, 36),
+        ]))
+        # Red tail & lower fins (signature European perch!)
+        p.setBrush(QColor("#E06652"))
+        p.drawPolygon(QPolygonF([QPointF(73, 50), QPointF(89, 36), QPointF(86, 50), QPointF(89, 64)]))
+        p.drawPolygon(QPolygonF([QPointF(42, 66), QPointF(52, 79), QPointF(58, 66)]))
+        # Fish body
+        p.setBrush(QColor("#92BD78"))
+        p.drawEllipse(QRectF(17, 32, 60, 36))
+        # Dark vertical perch stripes
+        p.setPen(_pen(3.4, QColor("#36593A")))
+        p.drawLine(QPointF(42, 35), QPointF(44, 54))
+        p.drawLine(QPointF(53, 34), QPointF(55, 55))
+        p.drawLine(QPointF(64, 37), QPointF(65, 53))
+        # Eye & gill & smile
+        p.setPen(_pen(2.4))
+        p.setBrush(QColor("#F7D469"))
+        p.drawEllipse(QPointF(29, 46), 4.6, 4.6)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_OUTLINE)
+        p.drawEllipse(QPointF(29, 46), 2.2, 2.2)
+        p.setPen(_pen(2.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(33, 41, 10, 18), -60 * 16, 120 * 16)
+
+    elif aid == "boar_tusks":
+        p.setPen(_pen(3.2))
+        # Pointed ears
+        p.setBrush(QColor("#8C6750"))
+        p.drawPolygon(QPolygonF([QPointF(24, 41), QPointF(23, 21), QPointF(41, 31)]))
+        p.drawPolygon(QPolygonF([QPointF(76, 41), QPointF(77, 21), QPointF(59, 31)]))
+        # Head
+        p.setBrush(QColor("#9F765B"))
+        p.drawEllipse(QRectF(23, 28, 54, 48))
+        # Mohawk tuft
+        p.setBrush(QColor("#694A38"))
+        p.drawPolygon(QPolygonF([QPointF(42, 29), QPointF(50, 16), QPointF(58, 29)]))
+        # Snout (пятачок)
+        p.setBrush(QColor("#D9A690"))
+        p.drawEllipse(QRectF(34, 49, 32, 22))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_OUTLINE)
+        p.drawEllipse(QPointF(44, 59), 2.8, 3.6)
+        p.drawEllipse(QPointF(56, 59), 2.8, 3.6)
+        # Curved white tusks!
+        p.setPen(_pen(2.8))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPolygon(QPolygonF([QPointF(33, 64), QPointF(24, 51), QPointF(37, 57)]))
+        p.drawPolygon(QPolygonF([QPointF(67, 64), QPointF(76, 51), QPointF(63, 57)]))
+        # Determined eyebrows & eyes
+        p.setPen(_pen(2.6))
+        p.drawLine(QPointF(34, 40), QPointF(44, 43))
+        p.drawLine(QPointF(66, 40), QPointF(56, 43))
+        _draw_minimal_eyes(p, 46)
+
+    elif aid == "toad_chill":
+        p.setPen(_pen(3.2))
+        # Big bumpy top eyes
+        p.setBrush(QColor("#82B366"))
+        p.drawEllipse(QRectF(26, 21, 20, 20))
+        p.drawEllipse(QRectF(54, 21, 20, 20))
+        # Wide toad face
+        p.drawEllipse(QRectF(19, 33, 62, 43))
+        # Lighter chin
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#CBE3B4"))
+        p.drawChord(QRectF(24, 44, 52, 30), 180 * 16, 180 * 16)
+        # Cute warts / cheek spots
+        p.setBrush(QColor("#6C9A52"))
+        p.drawEllipse(QPointF(28, 52), 3.0, 3.0)
+        p.drawEllipse(QPointF(72, 52), 3.0, 3.0)
+        p.drawEllipse(QPointF(25, 58), 2.0, 2.0)
+        p.drawEllipse(QPointF(75, 58), 2.0, 2.0)
+        # Re-stroke face
+        p.setPen(_pen(3.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(19, 33, 62, 43))
+        # Eye whites & pupils
+        p.setBrush(QColor("#FFF9D6"))
+        p.drawEllipse(QRectF(30, 25, 12, 12))
+        p.drawEllipse(QRectF(58, 25, 12, 12))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_OUTLINE)
+        p.drawEllipse(QPointF(36, 31), 2.8, 2.8)
+        p.drawEllipse(QPointF(64, 31), 2.8, 2.8)
+        # Wide chill smile
+        p.setPen(_pen(2.8))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(30, 48, 40, 18), 200 * 16, 140 * 16)
 
     elif aid == "rocket_go":
         p.setPen(_pen(3.2))
