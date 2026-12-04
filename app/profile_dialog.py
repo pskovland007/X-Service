@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -68,6 +69,7 @@ class ProfileDialog(QDialog):
         self._active_category: str = "Все"
         self._avatar_buttons: Dict[str, QToolButton] = {}
         self.master_added: bool = False
+        self._is_admin_state: bool = bool(config.get("user_is_admin", False))
 
         self.setWindowTitle("Знакомство — Профиль пользователя" if first_run else "Мой профиль (имя и иконка)")
         self.setMinimumWidth(560)
@@ -118,14 +120,29 @@ class ProfileDialog(QDialog):
         name_row.addWidget(self.name_edit, 1)
         name_col.addLayout(name_row)
 
-        self.chk_is_master = QCheckBox("Мастер (добавить в список мастеров)")
+        roles_row = QHBoxLayout()
+        roles_row.setSpacing(14)
+
+        self.chk_is_master = QCheckBox("Мастер")
         self.chk_is_master.setToolTip(
             "Если отмечено и такого мастера ещё нет в списке мастеров — он создастся автоматически."
         )
         self.chk_is_master.setStyleSheet("font-weight: 600; color: #1C2833; background: transparent;")
         existing_masters_low = {str(m or "").strip().lower() for m in (config.get("masters") or []) if str(m or "").strip()}
         self.chk_is_master.setChecked(bool(init_name and init_name.lower() in existing_masters_low))
-        name_col.addWidget(self.chk_is_master)
+
+        self.chk_is_admin = QCheckBox("Админ (цены и прайс)")
+        self.chk_is_admin.setToolTip(
+            "Права на редактирование Прайса и отправку цен в Прайс из Справочников (требуется пароль)."
+        )
+        self.chk_is_admin.setStyleSheet("font-weight: 600; color: #9A5B06; background: transparent;")
+        self.chk_is_admin.setChecked(self._is_admin_state)
+        self.chk_is_admin.toggled.connect(self._on_admin_toggled)
+
+        roles_row.addWidget(self.chk_is_master)
+        roles_row.addWidget(self.chk_is_admin)
+        roles_row.addStretch(1)
+        name_col.addLayout(roles_row)
 
         tn_row = QHBoxLayout()
         tn_row.setSpacing(6)
@@ -346,6 +363,36 @@ class ProfileDialog(QDialog):
         meta = AVATAR_BY_ID.get(self._selected_avatar, AVATAR_CATALOG[0])
         self.avatar_caption.setText(f"Выбрана иконка: {meta['name']}")
 
+    def _on_admin_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._is_admin_state = False
+            return
+        if self._is_admin_state:
+            return
+        expected = str(self.config.get("price_password", "1234") or "1234")
+        pwd, ok = QInputDialog.getText(
+            self,
+            "Права администратора",
+            "Введите пароль для включения прав администратора (правка цен и прайса):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            self.chk_is_admin.blockSignals(True)
+            self.chk_is_admin.setChecked(False)
+            self.chk_is_admin.blockSignals(False)
+            return
+        if pwd != expected:
+            QMessageBox.warning(
+                self,
+                "Неверный пароль",
+                "Пароль не подходит. Права администратора не включены.",
+            )
+            self.chk_is_admin.blockSignals(True)
+            self.chk_is_admin.setChecked(False)
+            self.chk_is_admin.blockSignals(False)
+            return
+        self._is_admin_state = True
+
     def _on_save(self) -> None:
         name = self.name_edit.text().strip()
         if not name:
@@ -371,6 +418,7 @@ class ProfileDialog(QDialog):
             )
             return
         self.config.set("typo_notify_mode", str(self.typo_notify_combo.currentData() or "printer"), autosave=False)
+        self.config.set("user_is_admin", bool(self.chk_is_admin.isChecked()), autosave=False)
         self.config.set_user_profile(name, self._selected_avatar)
         if self.chk_is_master.isChecked():
             existing_low = {str(m or "").strip().lower() for m in (self.config.get("masters") or []) if str(m or "").strip()}

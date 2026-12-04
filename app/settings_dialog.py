@@ -418,20 +418,22 @@ class SettingsDialog(QDialog):
         counter_row.addStretch()
         form.addRow("Следующий блок № с:", counter_row)
 
-        pwd_row = QHBoxLayout()
+        self._is_admin_settings = bool(config.get("user_is_admin", False))
         self.pwd_edit = QLineEdit(str(config.get("price_password", "1234")))
         self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.pwd_edit.setMaximumWidth(180)
-        chk_show_pwd = QCheckBox("Показать")
-        chk_show_pwd.toggled.connect(
-            lambda checked: self.pwd_edit.setEchoMode(
-                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        if self._is_admin_settings:
+            pwd_row = QHBoxLayout()
+            chk_show_pwd = QCheckBox("Показать")
+            chk_show_pwd.toggled.connect(
+                lambda checked: self.pwd_edit.setEchoMode(
+                    QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+                )
             )
-        )
-        pwd_row.addWidget(self.pwd_edit)
-        pwd_row.addWidget(chk_show_pwd)
-        pwd_row.addStretch()
-        form.addRow("Пароль на прайс:", pwd_row)
+            pwd_row.addWidget(self.pwd_edit)
+            pwd_row.addWidget(chk_show_pwd)
+            pwd_row.addStretch()
+            form.addRow("Пароль админа / прайса:", pwd_row)
 
         self.chk_autostart = QCheckBox("Запускать Х-Сервис в свёрнутом виде при входе в Windows")
         self.chk_autostart.setToolTip(
@@ -1593,7 +1595,8 @@ class SettingsDialog(QDialog):
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)
         self.config.set("ui_scale_pct", clamp_ui_scale_pct(int(self.ui_scale_spin.value())), autosave=False)
         self.config.set("counter_start", int(self.counter_spin.value()), autosave=False)
-        self.config.set("price_password", self.pwd_edit.text().strip() or "1234", autosave=False)
+        if self._is_admin_settings:
+            self.config.set("price_password", self.pwd_edit.text().strip() or "1234", autosave=False)
         want_autostart = bool(self.chk_autostart.isChecked())
         self.config.set("autostart_windows", want_autostart, autosave=False)
         self.config.set("minimize_to_tray", bool(self.chk_min_to_tray.isChecked()), autosave=False)

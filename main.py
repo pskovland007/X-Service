@@ -6,80 +6,6 @@ import sys
 import threading
 from typing import Optional
 
-def _demote_pyi_splash_topmost() -> None:
-    """
-    Removes WS_EX_TOPMOST from PyInstaller's splash window on Windows so the loading screen
-    never blocks other applications while X-Service starts up.
-    Only touches Tk / PyInstaller splash windows owned by this process or its bootloader parent.
-    """
-    if os.name != "nt":
-        return
-    if not (getattr(sys, "frozen", False) or os.environ.get("_PYI_SPLASH_IPC")):
-        return
-    try:
-        user32 = ctypes.windll.user32
-        target_pids = {os.getpid()}
-        try:
-            ppid = os.getppid()
-            if ppid and ppid > 4:
-                target_pids.add(ppid)
-        except Exception:
-            pass
-
-        GWL_EXSTYLE = -20
-        WS_EX_TOPMOST = 0x00000008
-        HWND_NOTOPMOST = -2
-        SWP_NOSIZE = 0x0001
-        SWP_NOMOVE = 0x0002
-        SWP_NOACTIVATE = 0x0010
-
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        cls_buf = ctypes.create_unicode_buffer(128)
-        pid_out = ctypes.c_ulong(0)
-
-        def _cb(hwnd, _lp):
-            try:
-                if not user32.IsWindowVisible(hwnd):
-                    return True
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_out))
-                if int(pid_out.value) not in target_pids:
-                    return True
-                ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                if not (ex & WS_EX_TOPMOST):
-                    return True
-                user32.GetClassNameW(hwnd, cls_buf, 127)
-                cls_low = str(cls_buf.value or "").lower()
-                if cls_low.startswith("tk") or "pyinstaller" in cls_low or "splash" in cls_low:
-                    user32.SetWindowPos(
-                        hwnd,
-                        HWND_NOTOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-            except Exception:
-                pass
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(_cb), 0)
-    except Exception:
-        pass
-
-
-# Immediately remove "always on top" from the splash screen before heavy Qt imports!
-if any(str(a or "").strip().lower() in ("--minimized", "-m") for a in sys.argv[1:]):
-    try:
-        import pyi_splash as _ps_early
-
-        _ps_early.close()
-    except Exception:
-        pass
-else:
-    _demote_pyi_splash_topmost()
-
-
 # Configure native Qt scaling BEFORE creating QApplication (instant, zero runtime stylesheet lag!)
 from app.ui_scale import apply_ui_scale, build_app_stylesheet, configure_qt_scale_env
 
@@ -87,7 +13,8 @@ _STARTUP_SCALE_PCT = configure_qt_scale_env()
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
-from PySide6.QtWidgets import QApplication
+from pathlib import Path
+from PySide6.QtWidgets import QApplication, QSplashScreen
 
 from app.cache_db import CacheDB
 from app.config import AppConfig, sync_autostart_command_if_enabled
@@ -105,6 +32,38 @@ def _close_pyi_splash() -> None:
         pyi_splash.close()
     except Exception:
         pass
+
+
+def _find_splash_png() -> Optional[Path]:
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "splash.png")
+    candidates.append(Path(__file__).resolve().parent / "assets" / "splash.png")
+    candidates.append(get_app_dir() / "assets" / "splash.png")
+    for p in candidates:
+        try:
+            if p.is_file():
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _create_normal_splash() -> Optional[QSplashScreen]:
+    """Creates a regular (NON-topmost!) frameless Qt splash screen so it never blocks other windows."""
+    try:
+        sp_path = _find_splash_png()
+        if sp_path is None:
+            return None
+        pix = QPixmap(str(sp_path))
+        if pix.isNull():
+            return None
+        splash = QSplashScreen(pix, Qt.WindowType.FramelessWindowHint)
+        splash.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+        return splash
+    except Exception:
+        return None
 
 
 class _SingleInstanceGuard(QObject):
@@ -267,7 +226,6 @@ def main() -> int:
         return 0
 
     config = AppConfig()
-    _demote_pyi_splash_topmost()
     # Apply saved UI scale once BEFORE creating MainWindow (instant, zero freeze, Win7 & Win11 safe!)
     apply_ui_scale(app, int(config.get("ui_scale_pct", 100) or 100))
 
@@ -285,10 +243,16 @@ def main() -> int:
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
 
+    start_minimized = any(str(arg or "").strip().lower() in ("--minimized", "-m") for arg in sys.argv[1:])
+    splash: Optional[QSplashScreen] = None
+    if not start_minimized:
+        splash = _create_normal_splash()
+        if splash is not None:
+            splash.show()
+            app.processEvents()
+
     cache_db = CacheDB()
     sheets = SheetsClient(config)
-
-    start_minimized = any(str(arg or "").strip().lower() in ("--minimized", "-m") for arg in sys.argv[1:])
     sync_autostart_command_if_enabled()
 
     window = MainWindow(config, cache_db, sheets)
@@ -304,6 +268,8 @@ def main() -> int:
             window.showMinimized()
     else:
         window.show()
+        if splash is not None:
+            splash.finish(window)
 
     _close_pyi_splash()
     app.processEvents()

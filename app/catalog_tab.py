@@ -523,6 +523,9 @@ class CatalogTab(QWidget):
             self._initialized_data = True
             self.refresh_all()
 
+    def _is_admin(self) -> bool:
+        return bool(self.config.get("user_is_admin", False))
+
     def _get_price_links(self) -> Dict[str, str]:
         raw = self.config.get("model_price_links")
         return dict(raw) if isinstance(raw, dict) else {}
@@ -1046,7 +1049,7 @@ class CatalogTab(QWidget):
         self._refresh_price_link_status(model_nm)
 
     def _refresh_model_prices_summary(self, pmap: Dict[str, Dict[str, int]]) -> None:
-        if self._active_section != "models":
+        if self._active_section != "models" or not self._is_admin():
             self.model_prices_summary.setVisible(False)
             return
         if not pmap:
@@ -1090,9 +1093,10 @@ class CatalogTab(QWidget):
         self.ed_price.setValue(0)
         self.ed_cogs.setValue(0)
         self.ed_typo_price.setValue(0)
+        is_admin = self._is_admin()
         self.model_prices_summary.setVisible(False)
         self.typo_fields_host.setVisible(False)
-        self.price_sync_box.setVisible(sec == "models")
+        self.price_sync_box.setVisible(sec == "models" and is_admin)
 
         if sec == "orgs":
             self.lbl_type.setVisible(False)
@@ -1113,8 +1117,8 @@ class CatalogTab(QWidget):
             self.ed_type_combo.addItem("Струйный (без №)", True)
             self.ed_type_combo.blockSignals(False)
             self._populate_model_parts_combo(False)
-            self.model_part_host.setVisible(True)
-            self.price_host.setVisible(True)
+            self.model_part_host.setVisible(is_admin)
+            self.price_host.setVisible(is_admin)
             self.btn_merge_sel.setVisible(True)
             self.btn_merge_sel.setText("Объединить дубли...")
             self.btn_switch_laser.setVisible(True)
@@ -1138,7 +1142,7 @@ class CatalogTab(QWidget):
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
             self.model_part_host.setVisible(False)
-            self.price_host.setVisible(True)
+            self.price_host.setVisible(is_admin)
             self.btn_merge_sel.setVisible(False)
             self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Например: ТО, Замена печки...")
@@ -1152,6 +1156,7 @@ class CatalogTab(QWidget):
             self.btn_switch_laser.setVisible(False)
             self._populate_typo_categories()
             self.ed_typo_unit.setCurrentText("шт")
+            self.ed_typo_price.setEnabled(is_admin)
             self.ed_name.setPlaceholderText("Например: Ч/Б печать А4, Ламинация А4...")
         elif sec == "part_brands":
             self.lbl_type.setVisible(False)
@@ -1597,16 +1602,18 @@ class CatalogTab(QWidget):
             self.cache_db.upsert_org(name)
         elif sec == "models":
             self.cache_db.upsert_model(name, bool(self.ed_type_combo.currentData()))
-            part_nm = self.ed_model_part_combo.currentText().strip()
-            if part_nm and (self.ed_price.value() > 0 or self.ed_cogs.value() > 0):
-                self.config.set_model_part_price(name, part_nm, self.ed_price.value(), self.ed_cogs.value())
+            if self._is_admin():
+                part_nm = self.ed_model_part_combo.currentText().strip()
+                if part_nm and (self.ed_price.value() > 0 or self.ed_cogs.value() > 0):
+                    self.config.set_model_part_price(name, part_nm, self.ed_price.value(), self.ed_cogs.value())
         elif sec == "parts":
             lk = str(self.ed_type_combo.currentData() or "repair_parts")
             self.config.add_unique_list_item(lk, name)
             self.toners_changed.emit()
         elif sec == "printer_works":
             self.config.add_unique_list_item("printer_works", name)
-            self.config.set_item_pricing("printer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
+            if self._is_admin():
+                self.config.set_item_pricing("printer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
         elif sec == "part_brands":
             self.config.add_unique_list_item("part_brands", name)
@@ -1659,9 +1666,10 @@ class CatalogTab(QWidget):
                 if old_name.lower() in links:
                     links[new_name.lower()] = links.pop(old_name.lower())
                     self.config.set("model_price_links", links, autosave=False)
-            part_nm = self.ed_model_part_combo.currentText().strip()
-            if part_nm:
-                self.config.set_model_part_price(new_name, part_nm, self.ed_price.value(), self.ed_cogs.value())
+            if self._is_admin():
+                part_nm = self.ed_model_part_combo.currentText().strip()
+                if part_nm:
+                    self.config.set_model_part_price(new_name, part_nm, self.ed_price.value(), self.ed_cogs.value())
         elif sec == "parts":
             old_lk = old_row.get("list_key", "repair_parts")
             new_lk = str(self.ed_type_combo.currentData() or old_lk)
@@ -1675,7 +1683,8 @@ class CatalogTab(QWidget):
             self.config.rename_list_item("printer_works", old_name, new_name)
             if old_name != new_name:
                 self.config.delete_item_pricing("printer_work_prices", old_name, autosave=False)
-            self.config.set_item_pricing("printer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
+            if self._is_admin():
+                self.config.set_item_pricing("printer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
         elif sec == "part_brands":
             self.config.rename_list_item("part_brands", old_name, new_name)
@@ -1694,7 +1703,7 @@ class CatalogTab(QWidget):
                 "category": cat,
                 "name": new_name,
                 "unit": unit,
-                "price": int(self.ed_typo_price.value()),
+                "price": int(self.ed_typo_price.value()) if self._is_admin() else int(old_row.get("price") or 0),
             })
             self._populate_typo_categories()
             self._queue_typo_services_sync()

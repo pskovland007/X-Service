@@ -1,10 +1,11 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -192,6 +193,54 @@ def _make_backspace_icon(color_hex: str = "#566573", size: int = 14) -> QIcon:
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
+
+def _make_flame_pixmap(size: int = 14) -> QPixmap:
+    """Crisp color vector flame icon (🔥 lookalike on both Windows 7 and Windows 11 — zero tofu!)."""
+    S = size * 2
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    # Outer orange-red flame
+    outer = QPainterPath()
+    outer.moveTo(S * 0.50, S * 0.06)
+    outer.cubicTo(S * 0.72, S * 0.28, S * 0.90, S * 0.48, S * 0.84, S * 0.70)
+    outer.cubicTo(S * 0.79, S * 0.88, S * 0.65, S * 0.95, S * 0.50, S * 0.95)
+    outer.cubicTo(S * 0.31, S * 0.95, S * 0.16, S * 0.84, S * 0.16, S * 0.66)
+    outer.cubicTo(S * 0.16, S * 0.50, S * 0.26, S * 0.36, S * 0.34, S * 0.28)
+    outer.cubicTo(S * 0.33, S * 0.40, S * 0.40, S * 0.44, S * 0.42, S * 0.34)
+    outer.cubicTo(S * 0.45, S * 0.22, S * 0.48, S * 0.14, S * 0.50, S * 0.06)
+    outer.closeSubpath()
+    p.setBrush(QColor("#E74C3C"))
+    p.drawPath(outer)
+
+    # Mid orange body
+    mid = QPainterPath()
+    mid.moveTo(S * 0.50, S * 0.28)
+    mid.cubicTo(S * 0.68, S * 0.46, S * 0.76, S * 0.60, S * 0.72, S * 0.75)
+    mid.cubicTo(S * 0.68, S * 0.88, S * 0.59, S * 0.93, S * 0.50, S * 0.93)
+    mid.cubicTo(S * 0.38, S * 0.93, S * 0.27, S * 0.84, S * 0.28, S * 0.70)
+    mid.cubicTo(S * 0.29, S * 0.56, S * 0.41, S * 0.42, S * 0.50, S * 0.28)
+    mid.closeSubpath()
+    p.setBrush(QColor("#F39C12"))
+    p.drawPath(mid)
+
+    # Inner bright yellow core
+    inner = QPainterPath()
+    inner.moveTo(S * 0.50, S * 0.52)
+    inner.cubicTo(S * 0.61, S * 0.64, S * 0.64, S * 0.76, S * 0.59, S * 0.85)
+    inner.cubicTo(S * 0.56, S * 0.90, S * 0.53, S * 0.92, S * 0.50, S * 0.92)
+    inner.cubicTo(S * 0.43, S * 0.92, S * 0.37, S * 0.85, S * 0.38, S * 0.75)
+    inner.cubicTo(S * 0.39, S * 0.66, S * 0.45, S * 0.58, S * 0.50, S * 0.52)
+    inner.closeSubpath()
+    p.setBrush(QColor("#F9E79F"))
+    p.drawPath(inner)
+
+    p.end()
+    return pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
 def _open_local_path(path_str: str) -> None:
     p = Path(path_str)
     if not p.exists():
@@ -297,8 +346,124 @@ def _relocate_draft_files_to_final_dir(
     return updated
 
 
-def _format_deadline_badge_lines(order: Dict[str, Any]) -> Tuple[str, str]:
-    """Splits deadline text cleanly into (top_line, bottom_line) for the dark Variant-2 badge."""
+def _parse_created_date(created_at: str) -> Optional[date]:
+    m = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{2,4})", str(created_at or ""))
+    if not m:
+        return None
+    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if y < 100:
+        y += 2000
+    try:
+        return date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def _normalize_deadline_for_storage(raw_text: str, ref_date: Optional[date] = None) -> str:
+    """Converts relative words ('Сегодня к 18:00', 'Завтра к 00:05') into concrete dd.MM.yyyy dates on save."""
+    raw = str(raw_text or "").strip()
+    if not raw:
+        return ""
+    anchor = ref_date or date.today()
+    m_rel = re.match(r"^(послезавтра|завтра|сегодня|вчера)(?:\s+(.*))?$", raw, flags=re.IGNORECASE)
+    if m_rel:
+        kw = m_rel.group(1).lower()
+        rest = str(m_rel.group(2) or "").strip()
+        offs = {"вчера": -1, "сегодня": 0, "завтра": 1, "послезавтра": 2}[kw]
+        tgt = anchor + timedelta(days=offs)
+        d_str = f"{tgt.day:02d}.{tgt.month:02d}.{tgt.year:04d}"
+        return f"{d_str} {rest}".strip()
+    return raw
+
+
+def _resolve_live_deadline_parts(
+    raw_text: str,
+    created_at: str = "",
+    today: Optional[date] = None,
+) -> Tuple[str, str]:
+    """
+    Resolves deadline text dynamically relative to `today`:
+      - Yesterday's 'Завтра к 00:05' becomes ('Сегодня', 'к 00:05') today!
+      - Concrete '05.12.2026 к 12:00' renders as 'Завтра', 'Сегодня', 'Вчера', or '05.12'.
+    """
+    raw = str(raw_text or "").strip()
+    if not raw:
+        return "", ""
+    cur_today = today or date.today()
+    anchor = _parse_created_date(created_at) or cur_today
+
+    target_d: Optional[date] = None
+    rest = ""
+
+    # 1. Explicit full date: dd.MM.yyyy [к HH:MM]
+    m_full = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})(?:\s+(.*))?$", raw)
+    if m_full:
+        dd, mm, yy = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+        if yy < 100:
+            yy += 2000
+        try:
+            target_d = date(yy, mm, dd)
+            rest = str(m_full.group(4) or "").strip()
+        except ValueError:
+            target_d = None
+
+    # 2. Explicit short date: dd.MM [к HH:MM]
+    if target_d is None:
+        m_short = re.match(r"^(\d{1,2})\.(\d{1,2})(?!\.\d)(?:\s+(.*))?$", raw)
+        if m_short:
+            dd, mm = int(m_short.group(1)), int(m_short.group(2))
+            yy = anchor.year
+            if anchor.month == 12 and mm == 1:
+                yy += 1
+            elif anchor.month == 1 and mm == 12:
+                yy -= 1
+            try:
+                target_d = date(yy, mm, dd)
+                rest = str(m_short.group(3) or "").strip()
+            except ValueError:
+                target_d = None
+
+    # 3. Legacy relative wording ('Завтра к 00:05', 'Сегодня к 14:00') anchored to order created_at!
+    if target_d is None:
+        m_rel = re.match(r"^(послезавтра|завтра|сегодня|вчера)(?:\s+(.*))?$", raw, flags=re.IGNORECASE)
+        if m_rel:
+            kw = m_rel.group(1).lower()
+            rest = str(m_rel.group(2) or "").strip()
+            offs = {"вчера": -1, "сегодня": 0, "завтра": 1, "послезавтра": 2}[kw]
+            target_d = anchor + timedelta(days=offs)
+
+    if target_d is not None:
+        diff = (target_d - cur_today).days
+        if diff == 0:
+            day_lbl = "Сегодня"
+        elif diff == 1:
+            day_lbl = "Завтра"
+        elif diff == -1:
+            day_lbl = "Вчера"
+        else:
+            day_lbl = f"{target_d.day:02d}.{target_d.month:02d}"
+        return day_lbl, rest
+
+    low = raw.lower()
+    if " к " in low:
+        idx = low.index(" к ")
+        return raw[:idx].strip(), raw[idx + 1:].strip()
+    if " " in raw and len(raw) > 12:
+        p1, p2 = raw.split(" ", 1)
+        return p1.strip(), p2.strip()
+    return raw, ""
+
+
+def _format_live_deadline_inline(order: Dict[str, Any], today: Optional[date] = None) -> str:
+    raw = str(order.get("deadline_agreed") or order.get("deadline_requested") or "").strip()
+    if not raw:
+        return ""
+    d_lbl, rest = _resolve_live_deadline_parts(raw, created_at=str(order.get("created_at") or ""), today=today)
+    return f"{d_lbl} {rest}".strip() if rest else d_lbl
+
+
+def _format_deadline_badge_lines(order: Dict[str, Any], today: Optional[date] = None) -> Tuple[str, str]:
+    """Splits live-resolved deadline cleanly into (top_line, bottom_line) for the dark Variant-2 badge."""
     raw = str(order.get("deadline_agreed") or order.get("deadline_requested") or "").strip()
     if not raw:
         created = str(order.get("created_at") or "").strip()
@@ -306,14 +471,8 @@ def _format_deadline_badge_lines(order: Dict[str, Any]) -> Tuple[str, str]:
         if len(parts) >= 2:
             return parts[0][:5], parts[1][:5]
         return "КАК ГОТОВО", ""
-    low = raw.lower()
-    if " к " in low:
-        idx = low.index(" к ")
-        return raw[:idx].strip().upper(), raw[idx + 1:].strip()
-    if " " in raw and len(raw) > 12:
-        p1, p2 = raw.split(" ", 1)
-        return p1.upper(), p2.strip()
-    return raw.upper(), ""
+    d_lbl, rest = _resolve_live_deadline_parts(raw, created_at=str(order.get("created_at") or ""), today=today)
+    return d_lbl.upper(), rest
 
 
 class _TypoServiceEditDialog(QDialog):
@@ -865,12 +1024,12 @@ class _TypoCalendarTimeDialog(QDialog):
         self._pick_hm_and_accept(hm)
 
     def _pick_hm_and_accept(self, hm: str) -> None:
-        self._result_text = f"{self._date_label(self._picked_date)} к {hm}"
+        self._result_text = f"{self._picked_date.toString('dd.MM.yyyy')} к {hm}"
         self.accept()
 
     def _accept_spinners(self) -> None:
         hm = f"{int(self.hour_spin.value()):02d}:{int(self.min_spin.value()):02d}"
-        self._result_text = f"{self._date_label(self._picked_date)} к {hm}"
+        self._result_text = f"{self._picked_date.toString('dd.MM.yyyy')} к {hm}"
         self.accept()
 
     def deadline_text(self) -> str:
@@ -1030,8 +1189,15 @@ class _TypoOrderCard(QFrame):
         client = str(order.get("client") or "Без клиента")
         if is_individual_client(client):
             client = FL_DISPLAY
-        urg_part = ' <span style="color:#C0392B;font-weight:800;">[!]</span>' if order.get("urgent") else ""
-        title_lbl = QLabel(f"<b>{escape(client)}</b>{urg_part}")
+        if order.get("urgent"):
+            fl_lbl = QLabel()
+            fl_lbl.setPixmap(_make_flame_pixmap(14))
+            fl_lbl.setFixedSize(16, 16)
+            fl_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fl_lbl.setToolTip("Срочный заказ")
+            fl_lbl.setStyleSheet("background: transparent; border: none;")
+            r1.addWidget(fl_lbl)
+        title_lbl = QLabel(f"<b>{escape(client)}</b>")
         title_lbl.setTextFormat(Qt.TextFormat.RichText)
         title_lbl.setStyleSheet("font-size: 9.5pt; color: #1C2833; background: transparent; border: none;")
         r1.addWidget(title_lbl, 1)
@@ -1064,12 +1230,12 @@ class _TypoOrderCard(QFrame):
         r3.setSpacing(6)
 
         meta_parts = []
-        dl_agreed = str(order.get("deadline_agreed") or "").strip()
-        dl_req = str(order.get("deadline_requested") or "").strip()
-        if dl_agreed:
-            meta_parts.append(f"<b>{escape(dl_agreed)}</b>")
-        elif dl_req:
-            meta_parts.append(escape(dl_req))
+        live_dl = _format_live_deadline_inline(order)
+        if live_dl:
+            if str(order.get("deadline_agreed") or "").strip():
+                meta_parts.append(f"<b>{escape(live_dl)}</b>")
+            else:
+                meta_parts.append(escape(live_dl))
         if files:
             fcnt = len(files)
             f_word = "файл" if fcnt == 1 else ("файла" if 2 <= fcnt <= 4 else "файлов")
@@ -1263,8 +1429,6 @@ class _TypoFeedRow(_DropFilesFrame):
         cl_html = f"<b>{escape(client)}</b>"
         if phone:
             cl_html += f" <span style='color:#566573;font-size:8.6pt;'>• {escape(phone)}</span>"
-        if c_name:
-            cl_html += f" <span style='color:#7F8C8D;font-size:8.2pt;'>({escape(c_name)})</span>"
         cl_lbl = QLabel(cl_html)
         cl_lbl.setTextFormat(Qt.TextFormat.RichText)
         cl_lbl.setWordWrap(True)
@@ -1374,6 +1538,16 @@ class _TypoFeedRow(_DropFilesFrame):
             c2_lay.addWidget(f_host)
 
         c2_lay.addStretch(1)
+        if c_name:
+            acc_row = QHBoxLayout()
+            acc_row.setContentsMargins(0, 2, 0, 0)
+            acc_row.addStretch(1)
+            acc_lbl = QLabel(f"Принял: {c_name}")
+            acc_lbl.setStyleSheet(
+                "QLabel { color: #7F8C8D; font-size: 8.1pt; font-weight: 600; background: transparent; border: none; }"
+            )
+            acc_row.addWidget(acc_lbl)
+            c2_lay.addLayout(acc_row)
         outer.addLayout(c2_lay, 1)
 
         # Vertical subtle divider
@@ -1522,6 +1696,12 @@ class TypographyTab(QWidget):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._rebuild_both_panes)
+
+        self._last_rendered_date: date = date.today()
+        self._day_rollover_timer = QTimer(self)
+        self._day_rollover_timer.setInterval(300_000)
+        self._day_rollover_timer.timeout.connect(self._check_day_rollover)
+        self._day_rollover_timer.start()
 
         self.cache_db.ensure_default_typo_services_seeded()
         self._build_ui()
@@ -1981,7 +2161,14 @@ class TypographyTab(QWidget):
                 self._flt_btns["all"].setChecked(True)
         self._rebuild_both_panes()
 
+    def _check_day_rollover(self) -> None:
+        today = date.today()
+        if today != self._last_rendered_date:
+            self._last_rendered_date = today
+            self._rebuild_both_panes()
+
     def _rebuild_both_panes(self) -> None:
+        self._last_rendered_date = date.today()
         self._rebuild_queue()
         if self.right_stack.currentIndex() != 2:
             self._rebuild_right_feed()
@@ -2170,7 +2357,7 @@ class TypographyTab(QWidget):
             return
         prof = self.config.get_user_profile()
         req = str(order.get("deadline_requested") or "").strip()
-        agreed = req or "Согласовано"
+        agreed = _normalize_deadline_for_storage(req, ref_date=_parse_created_date(str(order.get("created_at") or ""))) or "Согласовано"
         order["deadline_agreed"] = agreed
         order["deadline_status"] = "accepted"
         order["deadline_by"] = prof["user_name"]
@@ -2540,7 +2727,7 @@ class TypographyTab(QWidget):
         self.form_client_box.setText(FL_DISPLAY if is_individual_client(cl) else cl)
         self.form_phone_edit.setText(str(order.get("phone") or ""))
         self.form_urgent_chk.setChecked(bool(order.get("urgent")))
-        self.form_deadline_edit.setText(str(order.get("deadline_requested") or ""))
+        self.form_deadline_edit.setText(_format_live_deadline_inline({"deadline_requested": order.get("deadline_requested"), "created_at": order.get("created_at")}))
         self.form_comment_edit.setText(str(order.get("comment") or ""))
 
         for it in parse_json_list(order.get("items_json")):
@@ -2762,7 +2949,7 @@ class TypographyTab(QWidget):
             order["urgent"] = 1 if self.form_urgent_chk.isChecked() else 0
             order["items_json"] = json.dumps(items_out, ensure_ascii=False)
             order["files_json"] = json.dumps(self._draft_files, ensure_ascii=False)
-            new_req = self.form_deadline_edit.text().strip()
+            new_req = _normalize_deadline_for_storage(self.form_deadline_edit.text().strip())
             if new_req != str(existing.get("deadline_requested") or "").strip():
                 order["deadline_requested"] = new_req
                 order["deadline_status"] = "pending"
@@ -2800,7 +2987,7 @@ class TypographyTab(QWidget):
                 "created_at": now_str,
                 "history_json": "[]",
                 "deleted": 0,
-                "deadline_requested": self.form_deadline_edit.text().strip(),
+                "deadline_requested": _normalize_deadline_for_storage(self.form_deadline_edit.text().strip()),
                 "deadline_agreed": "",
                 "deadline_status": "pending",
                 "deadline_by": "",

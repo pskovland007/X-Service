@@ -788,7 +788,7 @@ class PriceTab(QWidget):
         saved_cat = str(config.get("price_last_category", "laser_mono") or "laser_mono")
         self._active_category: str = saved_cat if saved_cat in valid_cats else "laser_mono"
         self._active_brand: str = str(config.get("price_last_brand", "") or "")
-        self._edit_unlocked: bool = False
+        self._edit_unlocked: bool = bool(config.get("user_is_admin", False))
         self._row_widgets: List[PriceAccordionRow] = []
 
         saved_w = config.get_column_widths("price_table_v1")
@@ -809,6 +809,7 @@ class PriceTab(QWidget):
         self._loaded: bool = False
         self._build_ui()
         self._apply_styles()
+        self.apply_admin_mode()
 
     def ensure_loaded(self) -> None:
         if self._loaded:
@@ -878,11 +879,9 @@ class PriceTab(QWidget):
         self.btn_reload_tpl.setToolTip("Обновить цены и добавить все недостающие модели из прайса от 13.02.26")
         self.btn_reload_tpl.clicked.connect(self._apply_builtin_price_template)
 
-        self.btn_lock = QPushButton("🔒 Редактировать")
+        self.btn_lock = QPushButton("Редактировать")
         self.btn_lock.setFixedHeight(32)
-        self.btn_lock.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_lock.setToolTip("Разблокировать правку цен и видов ремонта по паролю")
-        self.btn_lock.clicked.connect(self._toggle_edit_mode)
+        self.btn_lock.setVisible(False)
 
         self.btn_print = QPushButton("Печать прайса / PDF")
         self.btn_print.setFixedHeight(32)
@@ -1196,39 +1195,15 @@ class PriceTab(QWidget):
 
         self.count_lbl.setText(f"Позиций: {len(items)}")
 
-    def _toggle_edit_mode(self) -> None:
-        if self._edit_unlocked:
-            self._edit_unlocked = False
-            self.btn_lock.setText("🔒 Редактировать")
-            self.btn_lock.setStyleSheet("")
-            self.btn_add_model.setVisible(False)
-            self.btn_reload_tpl.setVisible(False)
-            for rw in self._row_widgets:
-                rw.set_edit_mode(False)
-            return
-
-        expected = str(self.config.get("price_password", "1234"))
-        pwd, ok = QInputDialog.getText(
-            self,
-            "Доступ к редактированию прайса",
-            "Введите пароль для изменения цен и состава работ:",
-            QLineEdit.EchoMode.Password,
-        )
-        if not ok:
-            return
-        if pwd != expected:
-            QMessageBox.warning(self, "Неверный пароль", "Пароль не подходит. Прайс остался в режиме просмотра.")
-            return
-
-        self._edit_unlocked = True
-        self.btn_lock.setText("🔓 Завершить правку")
-        self.btn_lock.setStyleSheet(
-            "QPushButton { background-color: #FEF9E7; color: #7D6608; border: 1.5px solid #F4D03F; font-weight: 700; }"
-        )
-        self.btn_add_model.setVisible(True)
-        self.btn_reload_tpl.setVisible(True)
+    def apply_admin_mode(self) -> None:
+        """Automatically enables Price editing for Admin users and locks it to view-only for regular users."""
+        is_admin = bool(self.config.get("user_is_admin", False))
+        self._edit_unlocked = is_admin
+        self.btn_lock.setVisible(False)
+        self.btn_add_model.setVisible(is_admin)
+        self.btn_reload_tpl.setVisible(is_admin)
         for rw in self._row_widgets:
-            rw.set_edit_mode(True)
+            rw.set_edit_mode(is_admin)
 
     def _apply_builtin_price_template(self) -> None:
         if not self._edit_unlocked:

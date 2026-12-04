@@ -905,6 +905,7 @@ class MainWindow(QMainWindow):
         self._lan_presence.peers_changed.connect(self._on_lan_peers_changed)
         self._refresh_online_avatars()
         self._refresh_typo_unread_state()
+        self.price_tab.apply_admin_mode()
         self._lan_presence.start()
 
         if prof["configured"]:
