@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QStackedWidget,
+    QStatusBar,
     QSystemTrayIcon,
     QTabBar,
     QTableView,
@@ -966,6 +967,49 @@ class _MotivationCard(QFrame):
         self.raise_()
 
 
+class _PersistentStatusBar(QStatusBar):
+    """
+    Custom QStatusBar with a permanently visible left slot (for Online/Offline/Queue badge)
+    followed by a dedicated status message label so showMessage() NEVER hides the left badge.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setSizeGripEnabled(True)
+        self._left_host = QWidget()
+        self._left_host.setObjectName("StatusLeftHost")
+        self._left_host.setStyleSheet("QWidget#StatusLeftHost { background: transparent; }")
+        self._left_lay = QHBoxLayout(self._left_host)
+        self._left_lay.setContentsMargins(4, 1, 8, 1)
+        self._left_lay.setSpacing(8)
+
+        self._msg_lbl = QLabel("")
+        self._msg_lbl.setStyleSheet("QLabel { color: #2C3E50; font-size: 8.6pt; background: transparent; border: none; }")
+        self._left_lay.addWidget(self._msg_lbl, 1)
+
+        self._clear_timer = QTimer(self)
+        self._clear_timer.setSingleShot(True)
+        self._clear_timer.timeout.connect(self._clear_text)
+
+        self.addPermanentWidget(self._left_host, 1)
+
+    def add_left_permanent_widget(self, widget: QWidget) -> None:
+        self._left_lay.insertWidget(max(0, self._left_lay.count() - 1), widget)
+
+    def _clear_text(self) -> None:
+        self._msg_lbl.setText("")
+
+    def showMessage(self, message: str, timeout: int = 0) -> None:
+        self._clear_timer.stop()
+        self._msg_lbl.setText(str(message or ""))
+        if int(timeout or 0) > 0:
+            self._clear_timer.start(int(timeout))
+
+    def clearMessage(self) -> None:
+        self._clear_timer.stop()
+        self._msg_lbl.setText("")
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets: SheetsClient):
         super().__init__()
@@ -1216,12 +1260,6 @@ class MainWindow(QMainWindow):
         lbl_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #145A32;")
         hdr_lay.addWidget(lbl_title)
 
-        self.btn_conn_status = QPushButton("● Онлайн")
-        self.btn_conn_status.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_conn_status.setToolTip("Нажмите для немедленной синхронизации и отправки очереди")
-        self.btn_conn_status.clicked.connect(lambda: self._start_sync())
-        hdr_lay.addWidget(self.btn_conn_status)
-
         self.online_avatars_host = QWidget()
         self.online_avatars_host.setObjectName("OnlineAvatarsHost")
         self.online_avatars_host.setStyleSheet("QWidget#OnlineAvatarsHost { background: transparent; }")
@@ -1348,6 +1386,17 @@ class MainWindow(QMainWindow):
 
         self.reports_tab = ReportsTab(self.config, self.cache_db)
         self.reports_tab.billed_changed.connect(self._on_reports_billed_changed)
+
+        self._persistent_sb = _PersistentStatusBar(self)
+        self.setStatusBar(self._persistent_sb)
+
+        self.btn_conn_status = QPushButton("● Онлайн")
+        self.btn_conn_status.setObjectName("FooterConnStatusBtn")
+        self.btn_conn_status.setFixedHeight(22)
+        self.btn_conn_status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_conn_status.setToolTip("Статус связи с Google — нажмите для немедленной синхронизации и отправки очереди")
+        self.btn_conn_status.clicked.connect(lambda: self._start_sync())
+        self._persistent_sb.add_left_permanent_widget(self.btn_conn_status)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
@@ -2155,16 +2204,16 @@ class MainWindow(QMainWindow):
                 txt = f"● Отправка очереди: {pending}"
             self.btn_conn_status.setText(txt)
             self.btn_conn_status.setStyleSheet(
-                "QPushButton { background: #FEF5E7; color: #B9770E; border: 1.5px solid #F5B041; "
-                "font-weight: 700; padding: 4px 10px; border-radius: 12px; }"
-                "QPushButton:hover { background: #FDEBD0; }"
+                "QPushButton#FooterConnStatusBtn { background: #FEF5E7; color: #B9770E; border: 1px solid #F5B041; "
+                "font-size: 8.4pt; font-weight: 700; padding: 1px 9px; border-radius: 10px; }"
+                "QPushButton#FooterConnStatusBtn:hover { background: #FDEBD0; }"
             )
         else:
             self.btn_conn_status.setText("● Онлайн")
             self.btn_conn_status.setStyleSheet(
-                "QPushButton { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; "
-                "font-weight: 600; padding: 4px 10px; border-radius: 12px; }"
-                "QPushButton:hover { background: #D4EFDF; }"
+                "QPushButton#FooterConnStatusBtn { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; "
+                "font-size: 8.4pt; font-weight: 600; padding: 1px 9px; border-radius: 10px; }"
+                "QPushButton#FooterConnStatusBtn:hover { background: #D4EFDF; }"
             )
 
         self._update_minimal_footer()

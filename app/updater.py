@@ -1,12 +1,14 @@
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from PySide6.QtCore import QThread, Signal
@@ -24,6 +26,21 @@ except Exception:
 # Prevents parallel background + manual Settings update downloads from colliding on the same .part/.new file (WinError 32!)
 _UPDATE_DOWNLOAD_LOCK = threading.Lock()
 
+MANIFEST_FILENAME = "_xservice_app_manifest.txt"
+
+# Protected workstation files/folders that an update MUST NEVER delete or overwrite
+PROTECTED_USER_ROOTS = {
+    "config.json",
+    "cache.db",
+    "cache.db-wal",
+    "cache.db-shm",
+    "credentials.json",
+    "backup",
+    "chat_files",
+    "typo_files",
+    "logs",
+}
+
 PYINSTALLER_ENV_VARS = (
     "_MEIPASS",
     "_MEIPASS2",
@@ -38,15 +55,50 @@ PYINSTALLER_ENV_VARS = (
 )
 
 
-def _target_exe_asset_name() -> str:
-    """Returns X-Service-Win7.exe on Windows 7/8 (major < 10), otherwise X-Service.exe."""
+def _is_win7_or_8() -> bool:
     if os.name == "nt":
         try:
-            if sys.getwindowsversion().major < 10:
-                return "X-Service-Win7.exe"
+            return sys.getwindowsversion().major < 10
         except Exception:
             pass
+    return False
+
+
+def _target_exe_asset_name() -> str:
+    """Returns X-Service-Win7.exe on Windows 7/8 (major < 10), otherwise X-Service.exe."""
+    if _is_win7_or_8():
+        return "X-Service-Win7.exe"
     return EXE_ASSET_NAME
+
+
+def _target_zip_asset_name() -> str:
+    """Returns X-Service-Win7.zip on Windows 7/8 (major < 10), otherwise X-Service.zip."""
+    if _is_win7_or_8():
+        return "X-Service-Win7.zip"
+    return "X-Service.zip"
+
+
+def _preferred_asset_names() -> List[str]:
+    """Prefers fast --onedir ZIP bundle when published; falls back seamlessly to legacy single .exe."""
+    return [_target_zip_asset_name(), _target_exe_asset_name()]
+
+
+def _local_new_zip_path(app_dir: Optional[Path] = None) -> Path:
+    return (app_dir or get_app_dir()) / "X-Service.zip.new"
+
+
+def _local_new_exe_path(app_dir: Optional[Path] = None) -> Path:
+    return (app_dir or get_app_dir()) / f"{EXE_ASSET_NAME}.new"
+
+
+def _is_zip_update_path(path: Path) -> bool:
+    low = path.name.lower()
+    if low.endswith(".zip") or low.endswith(".zip.new"):
+        return True
+    try:
+        return path.exists() and zipfile.is_zipfile(str(path))
+    except Exception:
+        return False
 
 
 def parse_version(version_str: str) -> Tuple[int, ...]:
@@ -83,7 +135,7 @@ def _safe_unlink(path: Path, retries: int = 4, delay: float = 0.25) -> None:
 def _safe_replace(src: Path, dst: Path, retries: int = 12, delay: float = 0.45) -> None:
     """
     Atomically replaces dst with src, retrying on Windows WinError 32/5
-    when antivirus briefly scans a freshly downloaded .exe/.part file.
+    when antivirus briefly scans a freshly downloaded file.
     """
     last_exc: Optional[Exception] = None
     for i in range(max(1, retries)):
@@ -112,17 +164,45 @@ def _fetch_expected_sha256(sha_url: str, headers: Dict[str, str]) -> str:
     return ""
 
 
-def _release_has_asset(rel: Dict[str, Any], asset_name: str) -> bool:
-    want = (asset_name or "").strip().lower()
-    if not want:
+def _release_has_any_asset(rel: Dict[str, Any], candidate_names: List[str]) -> bool:
+    wants = {str(n or "").strip().lower() for n in (candidate_names or []) if str(n or "").strip()}
+    if not wants:
         return True
     for a in (rel.get("assets") or []):
-        if str(a.get("name") or "").strip().lower() == want and int(a.get("size") or 0) > 1_000_000:
+        aname = str(a.get("name") or "").strip().lower()
+        if aname in wants and int(a.get("size") or 0) > 1_000_000:
             return True
     return False
 
 
-def _select_newest_release(releases: Any, asset_name: str) -> Optional[Dict[str, Any]]:
+def _pick_asset_from_release(
+    rel: Dict[str, Any],
+    candidate_names: List[str],
+) -> Tuple[str, str, int, str]:
+    """Returns (matched_asset_name, download_url, expected_size, sha_url) honoring priority order."""
+    assets = rel.get("assets") or []
+    by_low: Dict[str, Dict[str, Any]] = {}
+    for a in assets:
+        if isinstance(a, dict):
+            k = str(a.get("name") or "").strip().lower()
+            if k:
+                by_low[k] = a
+
+    for cand in candidate_names:
+        low = str(cand or "").strip().lower()
+        a = by_low.get(low)
+        if a is not None and int(a.get("size") or 0) > 1_000_000:
+            sha_a = by_low.get(f"{low}.sha256")
+            return (
+                str(a.get("name") or cand),
+                str(a.get("browser_download_url") or ""),
+                int(a.get("size") or 0),
+                str(sha_a.get("browser_download_url") or "") if sha_a else "",
+            )
+    return "", "", 0, ""
+
+
+def _select_newest_release(releases: Any, candidate_names: List[str]) -> Optional[Dict[str, Any]]:
     if not isinstance(releases, list):
         return None
     valid = [
@@ -133,32 +213,31 @@ def _select_newest_release(releases: Any, asset_name: str) -> Optional[Dict[str,
     if not valid:
         return None
     valid.sort(key=lambda r: parse_version(str(r.get("tag_name") or "")), reverse=True)
-    # Prefer the highest version whose EXE asset is already built & attached!
+    # Prefer the highest version whose ZIP or EXE asset is already built & attached!
     for r in valid:
-        if _release_has_asset(r, asset_name):
+        if _release_has_any_asset(r, candidate_names):
             return r
     return valid[0]
 
 
-def _fetch_latest_release_info(asset_name: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
+def _fetch_latest_release_info(candidate_names: Optional[List[str]] = None) -> Tuple[Optional[Dict[str, Any]], str]:
     """
     Fetches up to 25 recent releases from GitHub and picks the strictly highest semantic version
-    that has our target EXE asset attached — guaranteeing a direct jump to the newest version
-    (e.g. 0.1.45 -> 0.1.48) without stepping through intermediate releases.
+    that has our target ZIP (--onedir) or EXE (--onefile) asset attached.
     """
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"X-Service-Updater/{APP_VERSION}",
         "Cache-Control": "no-cache",
     }
-    target_asset = asset_name or _target_exe_asset_name()
+    candidates = list(candidate_names) if candidate_names else _preferred_asset_names()
     last_err = ""
 
     url_list = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=25"
     try:
         resp = requests.get(url_list, headers=headers, timeout=(10, 15))
         if resp.status_code == 200:
-            best = _select_newest_release(resp.json(), target_asset)
+            best = _select_newest_release(resp.json(), candidates)
             if best is not None:
                 return best, ""
             return None, "На GitHub пока нет опубликованных релизов."
@@ -168,7 +247,6 @@ def _fetch_latest_release_info(asset_name: str = "") -> Tuple[Optional[Dict[str,
     except Exception as exc:
         last_err = str(exc)
 
-    # Fallback to /releases/latest
     url_latest = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     try:
         resp2 = requests.get(url_latest, headers=headers, timeout=(10, 15))
@@ -209,8 +287,8 @@ class UpdateCheckerThread(QThread):
 
     def _run_locked(self) -> None:
         self.status_update.emit("Проверка наличия новой версии на GitHub...")
-        asset_name = _target_exe_asset_name()
-        data, err = _fetch_latest_release_info(asset_name)
+        candidates = _preferred_asset_names()
+        data, err = _fetch_latest_release_info(candidates)
         if not data:
             self.check_failed.emit(err or "Не удалось получить информацию о релизе.")
             return
@@ -225,49 +303,45 @@ class UpdateCheckerThread(QThread):
             self.up_to_date.emit(APP_VERSION)
             return
 
+        asset_name, download_url, expected_size, sha_url = _pick_asset_from_release(data, candidates)
+        if not download_url:
+            self.check_failed.emit(
+                f"Найден релиз v{clean_new}, но файл обновления ({candidates[0]} / {candidates[-1]}) ещё собирается."
+            )
+            return
+
+        is_zip_pkg = asset_name.lower().endswith(".zip")
+        app_dir = get_app_dir()
+        target_new = _local_new_zip_path(app_dir) if is_zip_pkg else _local_new_exe_path(app_dir)
+        other_new = _local_new_exe_path(app_dir) if is_zip_pkg else _local_new_zip_path(app_dir)
+        tmp_prefix = "X-Service.zip" if is_zip_pkg else EXE_ASSET_NAME
+        tmp_part = app_dir / f"{tmp_prefix}.{clean_new}.part"
+
         if (
             not self.manual
             and self.already_downloaded_version
             and parse_version(clean_new) <= parse_version(self.already_downloaded_version)
-            and (get_app_dir() / f"{EXE_ASSET_NAME}.new").exists()
+            and target_new.exists()
         ):
             self.up_to_date.emit(self.already_downloaded_version)
-            return
-
-        download_url = ""
-        expected_size = 0
-        sha_url = ""
-        for asset in data.get("assets") or []:
-            aname = str(asset.get("name", "")).lower()
-            if aname == asset_name.lower():
-                download_url = str(asset.get("browser_download_url") or "")
-                expected_size = int(asset.get("size") or 0)
-            elif aname == f"{asset_name.lower()}.sha256":
-                sha_url = str(asset.get("browser_download_url") or "")
-
-        if not download_url:
-            self.check_failed.emit(
-                f"Найден релиз v{clean_new}, но файл {asset_name} ещё собирается или не прикреплён."
-            )
             return
 
         base_headers = {"User-Agent": f"X-Service-Updater/{APP_VERSION}"}
         expected_sha = _fetch_expected_sha256(sha_url, base_headers)
 
-        app_dir = get_app_dir()
-        target_new = app_dir / f"{EXE_ASSET_NAME}.new"
-        tmp_part = app_dir / f"{EXE_ASSET_NAME}.{clean_new}.part"
-
         # Clean stale .part files from older versions
-        for old_part in app_dir.glob(f"{EXE_ASSET_NAME}*.part"):
-            if old_part != tmp_part:
-                _safe_unlink(old_part, retries=2, delay=0.15)
+        for pat in (f"{EXE_ASSET_NAME}*.part", "X-Service.zip*.part"):
+            for old_part in app_dir.glob(pat):
+                if old_part != tmp_part:
+                    _safe_unlink(old_part, retries=2, delay=0.15)
 
-        # Already downloaded and verified (e.g. by background worker just seconds ago)?
+        # Already downloaded and verified?
         if target_new.exists() and expected_size > 1_000_000:
             try:
                 if target_new.stat().st_size == expected_size:
-                    if (not expected_sha) or (_sha256_file(target_new) == expected_sha):
+                    sha_ok = (not expected_sha) or (_sha256_file(target_new) == expected_sha)
+                    zip_ok = (not is_zip_pkg) or _verify_zip_integrity(target_new)
+                    if sha_ok and zip_ok:
                         _write_pending_update_version(target_new, clean_new)
                         self.download_progress.emit(clean_new, 100)
                         self.update_ready.emit(clean_new, str(target_new))
@@ -371,86 +445,121 @@ class UpdateCheckerThread(QThread):
                 self.check_failed.emit("Контрольная сумма SHA-256 не совпала (файл повреждён при передаче). Повторите загрузку.")
                 return
 
+        if is_zip_pkg:
+            self.status_update.emit(f"Проверка архива v{clean_new}...")
+            if not _verify_zip_integrity(tmp_part):
+                _safe_unlink(tmp_part)
+                self.check_failed.emit("Архив обновления повреждён. Повторите загрузку.")
+                return
+
         self.status_update.emit(f"Подготовка файла v{clean_new}...")
         _safe_replace(tmp_part, target_new, retries=12, delay=0.45)
         _write_pending_update_version(target_new, clean_new)
 
+        # Clean obsolete pending update file of the other format (e.g. old .exe.new when .zip.new arrived)
+        _safe_unlink(other_new, retries=2, delay=0.1)
+        _safe_unlink(_pending_version_file(other_new), retries=2, delay=0.1)
+        _safe_unlink(_pending_attempt_file(other_new), retries=2, delay=0.1)
+
         self.download_progress.emit(clean_new, 100)
         self.update_ready.emit(clean_new, str(target_new))
+
+
+def _verify_zip_integrity(zip_path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(str(zip_path), "r") as zf:
+            names = zf.namelist()
+            if not names:
+                return False
+            has_exe = any(n.lower().endswith(".exe") for n in names)
+            if not has_exe:
+                return False
+            return zf.testzip() is None
+    except Exception:
+        return False
+
+
+def _stage_zip_bundle(zip_path: Path, current_exe_name: str) -> Tuple[Optional[Path], Optional[Path], str]:
+    """
+    Extracts an --onedir ZIP bundle into a clean temp staging directory using Python's built-in zipfile
+    (100% compatible with Windows 7 PowerShell 2.0 and Windows 10/11), normalizes the root EXE filename
+    to match `current_exe_name` (so pinned taskbar icons & shortcuts keep working!), and writes a manifest.
+    Returns (stage_container_dir, stage_root_dir, error_msg).
+    """
+    stage_container = Path(tempfile.gettempdir()) / f"xservice_upd_stage_{os.getpid()}_{int(time.time())}"
+    try:
+        if stage_container.exists():
+            shutil.rmtree(stage_container, ignore_errors=True)
+        stage_container.mkdir(parents=True, exist_ok=True)
+
+        with zipfile.ZipFile(str(zip_path), "r") as zf:
+            for member in zf.infolist():
+                # Zip-slip path traversal guard
+                rel = Path(member.filename)
+                if rel.is_absolute() or ".." in rel.parts:
+                    continue
+                zf.extract(member, str(stage_container))
+
+        # Locate actual root directory containing the .exe (handles flat ZIP or single top-level folder)
+        stage_root = stage_container
+        top_exes = [p for p in stage_root.iterdir() if p.is_file() and p.suffix.lower() == ".exe"]
+        if not top_exes:
+            subdirs = [p for p in stage_root.iterdir() if p.is_dir()]
+            for sd in subdirs:
+                if any(p.is_file() and p.suffix.lower() == ".exe" for p in sd.iterdir()):
+                    stage_root = sd
+                    top_exes = [p for p in stage_root.iterdir() if p.is_file() and p.suffix.lower() == ".exe"]
+                    break
+
+        if not top_exes:
+            shutil.rmtree(stage_container, ignore_errors=True)
+            return None, None, "В архиве обновления не найден исполняемый файл .exe."
+
+        # Strip any accidental user-data files from staging so user workstation files can NEVER be overwritten
+        for child in list(stage_root.iterdir()):
+            if child.name.lower() in PROTECTED_USER_ROOTS:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    _safe_unlink(child, retries=2, delay=0.1)
+
+        # Ensure the staged main EXE matches the running EXE filename so shortcuts/autostart never break
+        want_name = str(current_exe_name or _target_exe_asset_name()).strip()
+        if want_name and not (stage_root / want_name).exists():
+            src_exe = None
+            for cand in top_exes:
+                if cand.name.lower().startswith("x-service"):
+                    src_exe = cand
+                    break
+            if src_exe is None:
+                src_exe = top_exes[0]
+            try:
+                src_exe.rename(stage_root / want_name)
+            except Exception:
+                pass
+
+        # Write relative file manifest so future --onedir updates can clean up obsolete DLLs safely
+        rel_files: List[str] = []
+        for root_d, _dirs, files in os.walk(str(stage_root)):
+            for fn in files:
+                full = Path(root_d) / fn
+                rel_p = str(full.relative_to(stage_root)).replace("/", "\\")
+                if rel_p.lower() != MANIFEST_FILENAME.lower():
+                    rel_files.append(rel_p)
+        rel_files.sort()
+        (stage_root / MANIFEST_FILENAME).write_text("\n".join(rel_files), encoding="utf-8")
+
+        return stage_container, stage_root, ""
+    except Exception as exc:
+        shutil.rmtree(stage_container, ignore_errors=True)
+        return None, None, f"Не удалось распаковать архив обновления: {exc}"
 
 
 def _ps_escape(s: str) -> str:
     return s.replace("'", "''")
 
 
-def _launch_ps_swap(new_exe_path: str, relaunch: bool = True) -> Tuple[bool, str]:
-    new_path = Path(new_exe_path)
-    if not new_path.exists():
-        return False, "Файл обновления не найден."
-
-    if not is_frozen() or os.name != "nt":
-        return False, f"Обновление скачано в:\n{new_path}\n(Автозамена работает в собранном .exe на Windows.)"
-
-    current_exe = Path(sys.executable).resolve()
-    work_dir = current_exe.parent
-    pid = os.getpid()
-    ppid = os.getppid() if hasattr(os, "getppid") else 0
-
-    clear_vars_ps = "\n".join(
-        f"Remove-Item Env:{var} -ErrorAction SilentlyContinue" for var in PYINSTALLER_ENV_VARS
-    )
-
-    relaunch_block = (
-        """if (Test-Path -LiteralPath $curExe) {
-    Start-Process -FilePath $curExe -WorkingDirectory $workDir
-}"""
-        if relaunch
-        else "# Silent swap on exit — do not reopen app"
-    )
-
-    ps_script = f"""$ErrorActionPreference = 'SilentlyContinue'
-{clear_vars_ps}
-$pids = @({pid}, {ppid}) | Where-Object {{ $_ -gt 0 }}
-$newExe = '{_ps_escape(str(new_path))}'
-$curExe = '{_ps_escape(str(current_exe))}'
-$workDir = '{_ps_escape(str(work_dir))}'
-
-for ($i = 0; $i -lt 32; $i++) {{
-    $alive = @()
-    foreach ($p in $pids) {{
-        $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -like 'X-Service*') {{
-            $alive += $proc
-        }}
-    }}
-    if ($alive.Count -eq 0) {{ break }}
-    Start-Sleep -Milliseconds 250
-}}
-
-foreach ($p in $pids) {{
-    $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
-    if ($proc -and $proc.ProcessName -like 'X-Service*') {{
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    }}
-}}
-Start-Sleep -Milliseconds 400
-
-for ($j = 0; $j -lt 25; $j++) {{
-    try {{
-        if (Test-Path -LiteralPath $newExe) {{
-            Move-Item -LiteralPath $newExe -Destination $curExe -Force -ErrorAction Stop
-            break
-        }}
-    }} catch {{
-        Start-Sleep -Milliseconds 350
-    }}
-}}
-
-{relaunch_block}
-
-Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-"""
-
+def _spawn_hidden_powershell(ps_script: str, work_dir: Path) -> Tuple[bool, str]:
     ps_path = Path(tempfile.gettempdir()) / "xservice_apply_update.ps1"
     ps_path.write_text(ps_script, encoding="utf-8-sig")
 
@@ -486,42 +595,230 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
         return False, f"Не удалось запустить скрипт обновления:\n{exc}"
 
 
+def _build_wait_pids_ps(pid: int, ppid: int) -> str:
+    return f"""$pids = @({pid}, {ppid}) | Where-Object {{ $_ -gt 0 }}
+for ($i = 0; $i -lt 32; $i++) {{
+    $alive = @()
+    foreach ($p in $pids) {{
+        $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -like 'X-Service*') {{
+            $alive += $proc
+        }}
+    }}
+    if ($alive.Count -eq 0) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+
+foreach ($p in $pids) {{
+    $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+    if ($proc -and $proc.ProcessName -like 'X-Service*') {{
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }}
+}}
+Start-Sleep -Milliseconds 450"""
+
+
+def _launch_ps_exe_swap(new_path: Path, relaunch: bool = True) -> Tuple[bool, str]:
+    current_exe = Path(sys.executable).resolve()
+    work_dir = current_exe.parent
+    pid = os.getpid()
+    ppid = os.getppid() if hasattr(os, "getppid") else 0
+
+    clear_vars_ps = "\n".join(
+        f"Remove-Item Env:{var} -ErrorAction SilentlyContinue" for var in PYINSTALLER_ENV_VARS
+    )
+    relaunch_block = (
+        """if (Test-Path -LiteralPath $curExe) {
+    Start-Process -FilePath $curExe -WorkingDirectory $workDir
+}"""
+        if relaunch
+        else "# Silent swap on exit — do not reopen app"
+    )
+
+    ver_file = _pending_version_file(new_path)
+    att_file = _pending_attempt_file(new_path)
+
+    ps_script = f"""$ErrorActionPreference = 'SilentlyContinue'
+{clear_vars_ps}
+$newExe = '{_ps_escape(str(new_path))}'
+$verFile = '{_ps_escape(str(ver_file))}'
+$attFile = '{_ps_escape(str(att_file))}'
+$curExe = '{_ps_escape(str(current_exe))}'
+$workDir = '{_ps_escape(str(work_dir))}'
+
+{_build_wait_pids_ps(pid, ppid)}
+
+for ($j = 0; $j -lt 25; $j++) {{
+    try {{
+        if (Test-Path -LiteralPath $newExe) {{
+            Move-Item -LiteralPath $newExe -Destination $curExe -Force -ErrorAction Stop
+            break
+        }}
+    }} catch {{
+        Start-Sleep -Milliseconds 350
+    }}
+}}
+
+Remove-Item -LiteralPath $verFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $attFile -Force -ErrorAction SilentlyContinue
+
+{relaunch_block}
+
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"""
+    return _spawn_hidden_powershell(ps_script, work_dir)
+
+
+def _launch_ps_zip_swap(zip_path: Path, relaunch: bool = True) -> Tuple[bool, str]:
+    current_exe = Path(sys.executable).resolve()
+    work_dir = current_exe.parent
+    pid = os.getpid()
+    ppid = os.getppid() if hasattr(os, "getppid") else 0
+
+    stage_container, stage_root, err = _stage_zip_bundle(zip_path, current_exe.name)
+    if stage_container is None or stage_root is None:
+        return False, err or "Не удалось подготовить файлы обновления."
+
+    clear_vars_ps = "\n".join(
+        f"Remove-Item Env:{var} -ErrorAction SilentlyContinue" for var in PYINSTALLER_ENV_VARS
+    )
+    relaunch_block = (
+        """if (Test-Path -LiteralPath $curExe) {
+    Start-Process -FilePath $curExe -WorkingDirectory $workDir
+}"""
+        if relaunch
+        else "# Silent swap on exit — do not reopen app"
+    )
+
+    ver_file = _pending_version_file(zip_path)
+    att_file = _pending_attempt_file(zip_path)
+    manifest_dst = work_dir / MANIFEST_FILENAME
+    manifest_src = stage_root / MANIFEST_FILENAME
+    protected_ps = ", ".join(f"'{_ps_escape(x)}'" for x in sorted(PROTECTED_USER_ROOTS))
+
+    ps_script = f"""$ErrorActionPreference = 'SilentlyContinue'
+{clear_vars_ps}
+$zipFile = '{_ps_escape(str(zip_path))}'
+$verFile = '{_ps_escape(str(ver_file))}'
+$attFile = '{_ps_escape(str(att_file))}'
+$stageContainer = '{_ps_escape(str(stage_container))}'
+$stageRoot = '{_ps_escape(str(stage_root))}'
+$curExe = '{_ps_escape(str(current_exe))}'
+$workDir = '{_ps_escape(str(work_dir))}'
+$oldManifest = '{_ps_escape(str(manifest_dst))}'
+$newManifest = '{_ps_escape(str(manifest_src))}'
+$protected = @({protected_ps})
+
+{_build_wait_pids_ps(pid, ppid)}
+
+# Remove old _internal directory (PyInstaller 6 --onedir runtime) so no stale DLLs remain
+$oldInternal = Join-Path $workDir '_internal'
+if (Test-Path -LiteralPath $oldInternal) {{
+    for ($k = 0; $k -lt 15; $k++) {{
+        try {{
+            Remove-Item -LiteralPath $oldInternal -Recurse -Force -ErrorAction Stop
+            break
+        }} catch {{
+            Start-Sleep -Milliseconds 350
+        }}
+    }}
+}}
+
+# Clean obsolete files listed in previous app manifest (never touches protected user data!)
+if ((Test-Path -LiteralPath $oldManifest) -and (Test-Path -LiteralPath $newManifest)) {{
+    $newSet = @{{}}
+    foreach ($ln in (Get-Content -LiteralPath $newManifest)) {{
+        $t = ($ln -as [string]).Trim().ToLower()
+        if ($t) {{ $newSet[$t] = $true }}
+    }}
+    foreach ($ln in (Get-Content -LiteralPath $oldManifest)) {{
+        $rel = ($ln -as [string]).Trim()
+        if (-not $rel) {{ continue }}
+        $low = $rel.ToLower()
+        $top = ($low.Split('\')[0])
+        if ($protected -contains $top) {{ continue }}
+        if (-not $newSet.ContainsKey($low)) {{
+            $obs = Join-Path $workDir $rel
+            if (Test-Path -LiteralPath $obs) {{
+                Remove-Item -LiteralPath $obs -Force -ErrorAction SilentlyContinue
+            }}
+        }}
+    }}
+}}
+
+# Copy every staged file into $workDir (PowerShell 2.0 / Win7 safe, zero directory-nesting bugs)
+$srcFiles = Get-ChildItem -LiteralPath $stageRoot -Recurse | Where-Object {{ -not $_.PSIsContainer }}
+foreach ($f in $srcFiles) {{
+    if ($f.FullName.Length -le $stageRoot.Length) {{ continue }}
+    $rel = $f.FullName.Substring($stageRoot.Length).TrimStart('\')
+    $top = ($rel.Split('\')[0]).ToLower()
+    if ($protected -contains $top) {{ continue }}
+    $dst = Join-Path $workDir $rel
+    $dstDir = Split-Path -Parent $dst
+    if ($dstDir -and (-not (Test-Path -LiteralPath $dstDir))) {{
+        New-Item -ItemType Directory -Path $dstDir -Force -ErrorAction SilentlyContinue | Out-Null
+    }}
+    for ($j = 0; $j -lt 20; $j++) {{
+        try {{
+            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force -ErrorAction Stop
+            break
+        }} catch {{
+            Start-Sleep -Milliseconds 300
+        }}
+    }}
+}}
+
+Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $verFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $attFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $stageContainer -Recurse -Force -ErrorAction SilentlyContinue
+
+{relaunch_block}
+
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"""
+    return _spawn_hidden_powershell(ps_script, work_dir)
+
+
+def _launch_ps_swap(new_pkg_path: str, relaunch: bool = True) -> Tuple[bool, str]:
+    new_path = Path(new_pkg_path)
+    if not new_path.exists():
+        return False, "Файл обновления не найден."
+
+    if not is_frozen() or os.name != "nt":
+        return False, f"Обновление скачано в:\n{new_path}\n(Автозамена работает в собранном .exe на Windows.)"
+
+    if _is_zip_update_path(new_path):
+        return _launch_ps_zip_swap(new_path, relaunch=relaunch)
+    return _launch_ps_exe_swap(new_path, relaunch=relaunch)
+
+
 def apply_update_and_restart(new_exe_path: str) -> Tuple[bool, str]:
     return _launch_ps_swap(new_exe_path, relaunch=True)
 
 
 def apply_update_silently_on_exit(new_exe_path: str) -> Tuple[bool, str]:
-    """Silently swaps X-Service.exe.new -> X-Service.exe when user closes the app normally."""
+    """Silently applies downloaded .zip.new or .exe.new when user closes the app normally."""
     return _launch_ps_swap(new_exe_path, relaunch=False)
 
 
-def _pending_version_file(new_exe_path: Path) -> Path:
-    return new_exe_path.with_name(new_exe_path.name + ".ver")
+def _pending_version_file(new_pkg_path: Path) -> Path:
+    return new_pkg_path.with_name(new_pkg_path.name + ".ver")
 
 
-def _pending_attempt_file(new_exe_path: Path) -> Path:
-    return new_exe_path.with_name(new_exe_path.name + ".attempt")
+def _pending_attempt_file(new_pkg_path: Path) -> Path:
+    return new_pkg_path.with_name(new_pkg_path.name + ".attempt")
 
 
-def _write_pending_update_version(new_exe_path: Path, ver_str: str) -> None:
+def _write_pending_update_version(new_pkg_path: Path, ver_str: str) -> None:
     try:
-        _pending_version_file(new_exe_path).write_text(str(ver_str or "").strip(), encoding="utf-8")
-        _safe_unlink(_pending_attempt_file(new_exe_path), retries=2, delay=0.1)
+        _pending_version_file(new_pkg_path).write_text(str(ver_str or "").strip(), encoding="utf-8")
+        _safe_unlink(_pending_attempt_file(new_pkg_path), retries=2, delay=0.1)
     except Exception:
         pass
 
 
-def apply_pending_update_on_startup() -> bool:
-    """
-    If a newer X-Service.exe.new was already downloaded during a previous session (but the user
-    never clicked Restart), forces the swap immediately on next startup and relaunches into the new version.
-    Includes a 25-second anti-loop guard in case antivirus blocks file replacement.
-    Returns True if swap was triggered and current process should exit immediately.
-    """
-    if not is_frozen() or os.name != "nt":
-        return False
-    app_dir = get_app_dir()
-    target_new = app_dir / f"{EXE_ASSET_NAME}.new"
+def _try_apply_single_pending(target_new: Path) -> bool:
     ver_file = _pending_version_file(target_new)
     att_file = _pending_attempt_file(target_new)
 
@@ -538,7 +835,6 @@ def apply_pending_update_on_startup() -> bool:
     except OSError:
         return False
 
-    # Verify version marker if present (clean stale .new if current EXE is already >= downloaded version)
     if ver_file.exists():
         try:
             dl_ver = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
@@ -560,6 +856,11 @@ def apply_pending_update_on_startup() -> bool:
         except Exception:
             pass
 
+    if _is_zip_update_path(target_new) and not _verify_zip_integrity(target_new):
+        _safe_unlink(target_new, retries=2, delay=0.1)
+        _safe_unlink(ver_file, retries=2, delay=0.1)
+        return False
+
     try:
         att_file.write_text(f"{now_ts:.2f}", encoding="utf-8")
     except Exception:
@@ -567,3 +868,17 @@ def apply_pending_update_on_startup() -> bool:
 
     ok, _msg = _launch_ps_swap(str(target_new), relaunch=True)
     return bool(ok)
+
+
+def apply_pending_update_on_startup() -> bool:
+    """
+    If a newer X-Service.zip.new (--onedir) or X-Service.exe.new (--onefile) was already downloaded
+    during a previous session, forces the swap immediately on next startup and relaunches into the new version.
+    """
+    if not is_frozen() or os.name != "nt":
+        return False
+    app_dir = get_app_dir()
+    for cand in (_local_new_zip_path(app_dir), _local_new_exe_path(app_dir)):
+        if _try_apply_single_pending(cand):
+            return True
+    return False
