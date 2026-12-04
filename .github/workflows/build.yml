@@ -46,9 +46,7 @@ jobs:
       - name: Build X-Service.exe
         shell: pwsh
         run: |
-          $splashArgs = @()
-          if (Test-Path "assets/splash.png") { $splashArgs = @("--splash", "assets/splash.png") }
-          pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" @splashArgs --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+          pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
 
       - name: Generate SHA-256 checksum
         shell: pwsh
@@ -89,9 +87,7 @@ jobs:
       - name: Build X-Service-Win7.exe
         shell: pwsh
         run: |
-          $splashArgs = @()
-          if (Test-Path "assets/splash.png") { $splashArgs = @("--splash", "assets/splash.png") }
-          pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service-Win7" --icon "assets/icon.ico" --add-data "assets;assets" @splashArgs --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
+          pyinstaller --noconfirm --clean --noupx --onefile --windowed --name "X-Service-Win7" --icon "assets/icon.ico" --add-data "assets;assets" --hidden-import "gspread" --hidden-import "google.oauth2.service_account" --hidden-import "google.auth.transport.requests" main.py
 
       - name: Generate SHA-256 checksum (Win7)
         shell: pwsh
