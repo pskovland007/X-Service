@@ -541,6 +541,30 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
 """
 
 
+class _ProfilesFetchWorker(QThread):
+    """Fetches remote _Профили from Google Sheets asynchronously so ProfileDialog locks offline colleagues' avatars."""
+
+    profiles_loaded = Signal(list)
+
+    def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
+        super().__init__(parent)
+        self._config = config
+        self._cache_db = cache_db
+        self._sheets = sheets_client
+
+    def run(self) -> None:
+        try:
+            main_tbl = self._config.get_main_table()
+            if not main_tbl or not self._config.resolve_credentials_path().exists():
+                return
+            self._sheets.sync_profiles_sheet(main_tbl, self._cache_db)
+            my_uid = str(self._config.get_user_id() or "")
+            rows = self._cache_db.get_other_profiles(exclude_user_id=my_uid)
+            self.profiles_loaded.emit(rows)
+        except Exception:
+            pass
+
+
 class _CleanTabBar(QTabBar):
     """Uniform-width, compact tab bar scaled cleanly with ui_scale_pct (Option 2)."""
 
@@ -880,6 +904,7 @@ class MainWindow(QMainWindow):
         )
         self._lan_presence.peers_changed.connect(self._on_lan_peers_changed)
         self._refresh_online_avatars()
+        self._refresh_typo_unread_state()
         self._lan_presence.start()
 
         if prof["configured"]:
@@ -2003,6 +2028,20 @@ class MainWindow(QMainWindow):
             self._start_sync(only_flush_queue=True, silent=True)
         self._refresh_online_avatars()
 
+    def _attach_live_profiles_fetch(self, dlg: ProfileDialog) -> None:
+        if not self._has_google_connection_configured():
+            return
+        worker = _ProfilesFetchWorker(self.config, self.cache_db, self.sheets, parent=self)
+        def _on_loaded(rows: List[Dict[str, Any]], d: ProfileDialog = dlg) -> None:
+            try:
+                if d.isVisible():
+                    d.merge_taken_profiles(rows)
+            except RuntimeError:
+                pass
+        worker.profiles_loaded.connect(_on_loaded)
+        self._track_worker(worker)
+        worker.start()
+
     def _prompt_first_run_profile(self) -> None:
         if self.config.get("profile_configured", False):
             return
@@ -2012,6 +2051,7 @@ class MainWindow(QMainWindow):
             taken_profiles=self._collect_taken_profiles(),
             parent=self,
         )
+        self._attach_live_profiles_fetch(dlg)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._after_profile_saved(master_added=bool(getattr(dlg, 'master_added', False)))
 
@@ -2022,6 +2062,7 @@ class MainWindow(QMainWindow):
             taken_profiles=self._collect_taken_profiles(),
             parent=self,
         )
+        self._attach_live_profiles_fetch(dlg)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._after_profile_saved(master_added=bool(getattr(dlg, 'master_added', False)))
 
@@ -2474,7 +2515,13 @@ class MainWindow(QMainWindow):
             if not self._typo_base_tab_icon.isNull():
                 self.right_tab_bar.setTabIcon(t_idx, self._typo_base_tab_icon)
 
+    def _typo_notify_mode(self) -> str:
+        mode = str(self.config.get("typo_notify_mode", "printer") or "printer").strip().lower()
+        return mode if mode in ("printer", "receiver", "off") else "printer"
+
     def _notify_new_typo_order(self, order: Dict[str, Any], sender: str = "Коллега") -> None:
+        if self._typo_notify_mode() != "printer":
+            return
         num = int(order.get("order_num") or 0)
         client = str(order.get("client") or "").strip()
         is_urgent = bool(order.get("urgent"))
@@ -2501,6 +2548,13 @@ class MainWindow(QMainWindow):
             )
 
     def _refresh_typo_unread_state(self) -> None:
+        if self._typo_notify_mode() != "printer":
+            self._typo_unread_count = 0
+            self._typo_unread_last_num = 0
+            self._typo_unread_last_client = ""
+            self._typo_unread_urgent = False
+            self._update_all_alert_indicators()
+            return
         my_uid = str(self.config.get_user_id() or "")
         unconfirmed = self.cache_db.get_unconfirmed_typo_orders(exclude_creator_uid=my_uid)
         self._typo_unread_count = len(unconfirmed)
@@ -2726,6 +2780,7 @@ class MainWindow(QMainWindow):
             self._rebuild_tabs()
             self._dirty_tabs.update({"search_cartridges", "search_printers", "reports"})
             self._refresh_widget_from_cache(self.pages_stack.currentWidget())
+            self._refresh_typo_unread_state()
             self._update_status_indicators()
             if dlg.catalog_was_modified and self._has_google_connection_configured():
                 self._start_sync(only_flush_queue=True, silent=True)
@@ -3313,10 +3368,17 @@ class MainWindow(QMainWindow):
             self._refresh_typo_unread_state()
             note = action_txt or f"Статус «{st_lbl}»"
             self.statusBar().showMessage(f"Типография: Заказ №{num} ({client}) — {note} ({sender})", 7500)
-            if ("срок" in note.lower() or "время готовности" in note.lower()) and str(saved.get("created_by_uid") or "") == my_uid:
+            notify_mode = self._typo_notify_mode()
+            is_my_order = str(saved.get("created_by_uid") or "") == my_uid
+            is_reply_event = (
+                "срок" in note.lower()
+                or "время готовности" in note.lower()
+                or str(saved.get("status") or "") == "done"
+            )
+            if notify_mode != "off" and is_my_order and is_reply_event:
                 self._play_typo_new_order_sound(urgent=False)
                 self._show_tray_notification(
-                    title=f"Типография: заказ №{num}",
+                    title=f"Типография: заказ №{num} ({client or 'Клиент'})",
                     message=f"{note} ({sender})",
                     kind="typo",
                 )

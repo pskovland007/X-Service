@@ -5,6 +5,7 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -126,6 +127,22 @@ class ProfileDialog(QDialog):
         self.chk_is_master.setChecked(bool(init_name and init_name.lower() in existing_masters_low))
         name_col.addWidget(self.chk_is_master)
 
+        tn_row = QHBoxLayout()
+        tn_row.setSpacing(6)
+        lbl_tn = QLabel("Типография:")
+        lbl_tn.setStyleSheet("font-weight: 600; color: #34495E; font-size: 8.8pt; background: transparent;")
+        self.typo_notify_combo = QComboBox()
+        self.typo_notify_combo.setFixedHeight(26)
+        self.typo_notify_combo.addItem("Печатник (все новые заказы)", "printer")
+        self.typo_notify_combo.addItem("Приёмщик (ответы по своим заказам)", "receiver")
+        self.typo_notify_combo.addItem("Уведомления выключены", "off")
+        cur_tn = str(config.get("typo_notify_mode", "printer") or "printer").strip().lower()
+        tn_idx = self.typo_notify_combo.findData(cur_tn)
+        self.typo_notify_combo.setCurrentIndex(tn_idx if tn_idx >= 0 else 0)
+        tn_row.addWidget(lbl_tn)
+        tn_row.addWidget(self.typo_notify_combo, 1)
+        name_col.addLayout(tn_row)
+
         self.avatar_caption = QLabel("")
         self.avatar_caption.setStyleSheet("color: #5D7366; font-size: 8.8pt; font-weight: 600; background: transparent;")
         name_col.addWidget(self.avatar_caption)
@@ -168,10 +185,10 @@ class ProfileDialog(QDialog):
             self.cat_group.addButton(btn)
             cat_row.addWidget(btn)
         cat_row.addStretch()
-        if self._taken_avatars:
-            taken_hint = QLabel(f"Занято коллегами: {len(self._taken_avatars)}")
-            taken_hint.setStyleSheet("color: #7F8C8D; font-size: 8.6pt; background: transparent;")
-            cat_row.addWidget(taken_hint)
+        self.taken_hint_lbl = QLabel("")
+        self.taken_hint_lbl.setStyleSheet("color: #7F8C8D; font-size: 8.6pt; background: transparent;")
+        cat_row.addWidget(self.taken_hint_lbl)
+        self._update_taken_hint()
         root.addLayout(cat_row)
 
         # ---- 6x5 Avatar Picker Grid ----
@@ -207,6 +224,44 @@ class ProfileDialog(QDialog):
         self._rebuild_grid()
         self._update_preview()
         self.adjustSize()
+
+    def _update_taken_hint(self) -> None:
+        cnt = len(self._taken_avatars)
+        if cnt > 0:
+            self.taken_hint_lbl.setText(f"Занято коллегами: {cnt}")
+            self.taken_hint_lbl.setVisible(True)
+        else:
+            self.taken_hint_lbl.setVisible(False)
+
+    def merge_taken_profiles(self, profiles: List[Dict[str, Any]]) -> None:
+        """Merges freshly synced offline colleagues from Google _Профили live while the dialog is open."""
+        my_uid = str(self.config.get_user_profile().get("user_id") or "").strip()
+        changed = False
+        for tp in (profiles or []):
+            t_uid = str(tp.get("user_id") or tp.get("uid") or "").strip()
+            if t_uid and t_uid == my_uid:
+                continue
+            t_name = str(tp.get("user_name") or tp.get("name") or "").strip()
+            t_av = str(tp.get("user_avatar") or tp.get("avatar") or "").strip()
+            if t_name and t_name.lower() not in self._taken_names:
+                self._taken_names[t_name.lower()] = t_name
+                changed = True
+            if t_av and t_av in AVATAR_BY_ID and t_av not in self._taken_avatars:
+                self._taken_avatars[t_av] = t_name or "Коллега"
+                changed = True
+
+        if not changed:
+            return
+
+        # If currently selected avatar was just discovered as taken by an offline colleague, jump to first free one
+        if self._selected_avatar in self._taken_avatars:
+            for item in AVATAR_CATALOG:
+                if item["id"] not in self._taken_avatars:
+                    self._selected_avatar = item["id"]
+                    break
+        self._update_taken_hint()
+        self._rebuild_grid()
+        self._update_preview()
 
     def _select_category(self, category: str) -> None:
         self._active_category = category
@@ -315,6 +370,7 @@ class ProfileDialog(QDialog):
                 f"Эта иконка уже выбрана сотрудником «{owner_of_av}».\nПожалуйста, выберите свободную иконку.",
             )
             return
+        self.config.set("typo_notify_mode", str(self.typo_notify_combo.currentData() or "printer"), autosave=False)
         self.config.set_user_profile(name, self._selected_avatar)
         if self.chk_is_master.isChecked():
             existing_low = {str(m or "").strip().lower() for m in (self.config.get("masters") or []) if str(m or "").strip()}

@@ -319,82 +319,20 @@ class ReportsTab(QWidget):
         super().__init__(parent)
         self.config = config
         self.cache_db = cache_db
-        self._unlocked: bool = False
-        self._section: str = "cartridges"  # "cartridges" | "printers"
+        self._unlocked: bool = True
+        self._loaded_once: bool = False
+        self._section: str = "cartridges"  # "cartridges" | "printers" | "client"
         self._mode: str = "month"          # "month" | "year"
         self._last_report: Dict[str, Any] = {}
 
         self._build_ui()
         self._apply_styles()
 
-    def _expected_password(self) -> str:
-        rep_pwd = str(self.config.get("reports_password") or "").strip()
-        if rep_pwd:
-            return rep_pwd
-        return str(self.config.get("price_password", "1234") or "1234")
-
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_lock_page())
-        self.stack.addWidget(self._build_report_page())
-        root.addWidget(self.stack, 1)
-
-    def _build_lock_page(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.addStretch(1)
-
-        card = QFrame()
-        card.setObjectName("ReportLockCard")
-        card.setFixedWidth(390)
-        c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(24, 22, 24, 22)
-        c_lay.setSpacing(12)
-
-        ico_lbl = QLabel("🔒")
-        ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ico_lbl.setStyleSheet("font-size: 28pt; background: transparent;")
-
-        title_lbl = QLabel("Отчёты — вход по паролю")
-        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_lbl.setStyleSheet("font-size: 12.5pt; font-weight: 800; color: #145A32; background: transparent;")
-
-        hint_lbl = QLabel("Месячные и годовые итоги по картриджам и технике.\nВведите пароль для открытия статистики.")
-        hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint_lbl.setWordWrap(True)
-        hint_lbl.setStyleSheet("font-size: 9.2pt; color: #566573; background: transparent;")
-
-        self.pwd_edit = QLineEdit()
-        self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pwd_edit.setFixedHeight(32)
-        self.pwd_edit.setPlaceholderText("Введите пароль...")
-        self.pwd_edit.returnPressed.connect(self._try_unlock)
-
-        self.pwd_err_lbl = QLabel("")
-        self.pwd_err_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.pwd_err_lbl.setStyleSheet("color: #C0392B; font-size: 8.8pt; font-weight: 600; background: transparent;")
-        self.pwd_err_lbl.setVisible(False)
-
-        btn_open = QPushButton("Открыть отчёты")
-        btn_open.setObjectName("PrimaryBtn")
-        btn_open.setFixedHeight(32)
-        btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open.clicked.connect(self._try_unlock)
-
-        c_lay.addWidget(ico_lbl)
-        c_lay.addWidget(title_lbl)
-        c_lay.addWidget(hint_lbl)
-        c_lay.addWidget(self.pwd_edit)
-        c_lay.addWidget(self.pwd_err_lbl)
-        c_lay.addWidget(btn_open)
-
-        lay.addWidget(card, 0, Qt.AlignmentFlag.AlignCenter)
-        lay.addStretch(1)
-        return page
+        root.addWidget(self._build_report_page(), 1)
 
     def _build_report_page(self) -> QWidget:
         page = QWidget()
@@ -494,18 +432,6 @@ class ReportsTab(QWidget):
         btn_print.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_print.clicked.connect(self._open_print_preview)
 
-        btn_chg_pwd = QPushButton("🔑 Пароль")
-        btn_chg_pwd.setFixedHeight(28)
-        btn_chg_pwd.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_chg_pwd.setToolTip("Сменить пароль для входа в раздел «Отчёты»")
-        btn_chg_pwd.clicked.connect(self._change_password)
-
-        btn_lock = QPushButton("🔒 Закрыть")
-        btn_lock.setFixedHeight(28)
-        btn_lock.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_lock.setToolTip("Скрыть отчёты под пароль")
-        btn_lock.clicked.connect(self.lock_reports)
-
         tb.addWidget(sec_frame)
         tb.addWidget(mode_frame)
         tb.addWidget(self.month_combo)
@@ -513,8 +439,6 @@ class ReportsTab(QWidget):
         tb.addWidget(self.file_combo)
         tb.addStretch(1)
         tb.addWidget(btn_print)
-        tb.addWidget(btn_chg_pwd)
-        tb.addWidget(btn_lock)
         root.addWidget(top_card)
 
         # ---- Scrollable Analytics Body ----
@@ -524,7 +448,8 @@ class ReportsTab(QWidget):
         scroll.setStyleSheet("QScrollArea { background: transparent; }")
 
         body = QWidget()
-        body.setStyleSheet("background: transparent;")
+        body.setObjectName("ReportsScrollBody")
+        body.setStyleSheet("QWidget#ReportsScrollBody { background: transparent; }")
         b_lay = QVBoxLayout(body)
         b_lay.setContentsMargins(0, 0, 2, 10)
         b_lay.setSpacing(10)
@@ -720,58 +645,13 @@ class ReportsTab(QWidget):
             """
         )
 
-    # ==================== PASSWORD GATE ====================
-    def _try_unlock(self) -> None:
-        entered = self.pwd_edit.text()
-        if entered != self._expected_password():
-            self.pwd_err_lbl.setText("Неверный пароль")
-            self.pwd_err_lbl.setVisible(True)
-            self.pwd_edit.selectAll()
-            self.pwd_edit.setFocus()
-            return
-        self.pwd_edit.clear()
-        self.pwd_err_lbl.setVisible(False)
-        self._unlocked = True
-        self.stack.setCurrentIndex(1)
-        self.refresh_controls_and_recalculate()
-
-    def lock_reports(self) -> None:
-        self._unlocked = False
-        self.pwd_edit.clear()
-        self.pwd_err_lbl.setVisible(False)
-        self.stack.setCurrentIndex(0)
-
-    def _change_password(self) -> None:
-        cur_pwd, ok = QInputDialog.getText(
-            self,
-            "Смена пароля отчётов",
-            "Введите текущий пароль:",
-            QLineEdit.EchoMode.Password,
-        )
-        if not ok:
-            return
-        if cur_pwd != self._expected_password():
-            QMessageBox.warning(self, "Ошибка", "Текущий пароль введён неверно.")
-            return
-        new_pwd, ok2 = QInputDialog.getText(
-            self,
-            "Смена пароля отчётов",
-            "Введите новый пароль для раздела «Отчёты»:",
-            QLineEdit.EchoMode.Password,
-        )
-        if not ok2 or not new_pwd.strip():
-            return
-        self.config.set("reports_password", new_pwd.strip())
-        QMessageBox.information(self, "Пароль обновлён", "Новый пароль для отчётов сохранён.")
-
     def focus_password_if_locked(self) -> None:
-        if not self._unlocked:
-            self.pwd_edit.setFocus()
+        pass
 
     # ==================== DATA REFRESH & RENDER ====================
     def refresh_if_unlocked(self) -> None:
-        if self._unlocked:
-            self.refresh_controls_and_recalculate()
+        self._loaded_once = True
+        self.refresh_controls_and_recalculate()
 
     def _set_section(self, section: str) -> None:
         if section in ("printers", "client"):

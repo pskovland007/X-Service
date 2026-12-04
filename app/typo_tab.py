@@ -1165,8 +1165,9 @@ class _TypoFeedRow(_DropFilesFrame):
 
         # ==================== COL 1: ДАТА ВРЕМЯ (162px) ====================
         col1 = QWidget()
+        col1.setObjectName("TypoCol1")
         col1.setFixedWidth(162)
-        col1.setStyleSheet("background: transparent;")
+        col1.setStyleSheet("QWidget#TypoCol1 { background: transparent; }")
         c1_lay = QVBoxLayout(col1)
         c1_lay.setContentsMargins(0, 0, 0, 0)
         c1_lay.setSpacing(6)
@@ -1340,7 +1341,8 @@ class _TypoFeedRow(_DropFilesFrame):
         files = parse_json_list(order.get("files_json"))
         if files:
             f_host = QWidget()
-            f_host.setStyleSheet("background: transparent;")
+            f_host.setObjectName("TypoFileChipsHost")
+            f_host.setStyleSheet("QWidget#TypoFileChipsHost { background: transparent; }")
             f_flow = FlowLayout(f_host, margin=0, h_spacing=5, v_spacing=4)
             for f in files:
                 fuid = str(f.get("file_uid") or "")
@@ -1382,8 +1384,9 @@ class _TypoFeedRow(_DropFilesFrame):
 
         # ==================== COL 3: СТАТУС (164px) ====================
         col3 = QWidget()
+        col3.setObjectName("TypoCol3")
         col3.setFixedWidth(164)
-        col3.setStyleSheet("background: transparent;")
+        col3.setStyleSheet("QWidget#TypoCol3 { background: transparent; }")
         c3_lay = QVBoxLayout(col3)
         c3_lay.setContentsMargins(0, 0, 0, 0)
         c3_lay.setSpacing(6)
@@ -1416,7 +1419,7 @@ class _TypoFeedRow(_DropFilesFrame):
         else:
             btn_st.setText(" ГОТОВ")
             btn_st.setIcon(_make_check_icon("#FFFFFF", size=18))
-            btn_st.setToolTip("Заказ выполнен (для отката нажмите «Вернуть статус» ниже)")
+            btn_st.setToolTip("Заказ выполнен. Нажмите ещё раз, чтобы убрать заказ из правой ленты.")
             btn_st.setStyleSheet(
                 "QPushButton { background-color: #198744; color: #FFFFFF; border: 1px solid #145A32; "
                 "border-radius: 8px; font-size: 10.5pt; font-weight: 800; padding: 0px 10px; }"
@@ -1510,6 +1513,7 @@ class TypographyTab(QWidget):
         self._online_peers: List[Dict[str, Any]] = []
         self._downloading_files: Set[Tuple[str, str]] = set()
         self._open_after_download: Set[Tuple[str, str]] = set()
+        self._dismissed_done_uids: Set[str] = self._load_dismissed_done_uids()
 
         tc = config.get_tab_theme("typo", default_theme="peach")
         self._palette_cfg: Dict[str, str] = get_theme_palette(tc["theme"], tc["custom_color"])
@@ -1523,6 +1527,24 @@ class TypographyTab(QWidget):
         self._build_ui()
         self._apply_styles()
         self.refresh_all()
+
+    def _load_dismissed_done_uids(self) -> Set[str]:
+        try:
+            raw = self.cache_db.get_meta("typo_dismissed_done_uids", "")
+            if raw:
+                arr = json.loads(raw)
+                if isinstance(arr, list):
+                    return {str(x).strip() for x in arr if str(x).strip()}
+        except Exception:
+            pass
+        return set()
+
+    def _save_dismissed_done_uids(self) -> None:
+        try:
+            trimmed = sorted(self._dismissed_done_uids)[-250:]
+            self.cache_db.set_meta("typo_dismissed_done_uids", json.dumps(trimmed, ensure_ascii=False))
+        except Exception:
+            pass
 
     def apply_palette(self, palette_cfg: Dict[str, str]) -> None:
         self._palette_cfg = dict(palette_cfg or {})
@@ -2024,7 +2046,15 @@ class TypographyTab(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-        orders = self._query_filtered_orders()
+        all_filtered = self._query_filtered_orders()
+        orders = [
+            o for o in all_filtered
+            if not (
+                normalize_typo_status(o.get("status")) == "done"
+                and str(o.get("order_uid") or "") in self._dismissed_done_uids
+                and str(o.get("order_uid") or "") != self._selected_order_uid
+            )
+        ]
         if not orders:
             self.right_stack.setCurrentIndex(0)
             return
@@ -2089,6 +2119,9 @@ class TypographyTab(QWidget):
         self._rebuild_right_feed()
 
     def _select_order(self, order_uid: str) -> None:
+        if order_uid in self._dismissed_done_uids:
+            self._dismissed_done_uids.discard(order_uid)
+            self._save_dismissed_done_uids()
         self._selected_order_uid = order_uid
         self._rebuild_queue()
         self._rebuild_right_feed()
@@ -2166,9 +2199,11 @@ class TypographyTab(QWidget):
             return
         cur = normalize_typo_status(order.get("status"))
         if cur == "new":
+            self._dismissed_done_uids.discard(order_uid)
             order["status"] = "in_progress"
             self._commit_order_update(order, "Взят в работу")
         elif cur == "in_progress":
+            self._dismissed_done_uids.discard(order_uid)
             order["status"] = "done"
             its = parse_json_list(order.get("items_json"))
             for x in its:
@@ -2180,6 +2215,13 @@ class TypographyTab(QWidget):
                 order["deadline_agreed"] = str(order.get("deadline_requested") or "Выполнено")
                 order["deadline_by"] = prof["user_name"]
             self._commit_order_update(order, "Заказ готов")
+        elif cur == "done":
+            self._dismissed_done_uids.add(order_uid)
+            self._save_dismissed_done_uids()
+            if self._selected_order_uid == order_uid:
+                self._selected_order_uid = ""
+            self._rebuild_both_panes()
+            self.status_message.emit("Готовый заказ убран из правой ленты (доступен слева в разделе «Готовы»).")
 
     def _rollback_order_status(self, order_uid: str) -> None:
         order = self.cache_db.get_typo_order(order_uid)
@@ -2187,6 +2229,8 @@ class TypographyTab(QWidget):
             return
         cur = normalize_typo_status(order.get("status"))
         if cur == "done":
+            self._dismissed_done_uids.discard(order_uid)
+            self._save_dismissed_done_uids()
             order["status"] = "in_progress"
             self._commit_order_update(order, "Откат статуса: Готов → В работе")
         elif cur == "in_progress":

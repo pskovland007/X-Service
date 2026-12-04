@@ -452,6 +452,15 @@ class SettingsDialog(QDialog):
         self.chk_min_to_tray.setChecked(bool(config.get("minimize_to_tray", True)))
         form.addRow("Системный трей:", self.chk_min_to_tray)
 
+        self.typo_notify_combo = QComboBox()
+        self.typo_notify_combo.addItem("Печатник (все новые заказы и счётчик)", "printer")
+        self.typo_notify_combo.addItem("Приёмщик (только ответы и готовность по своим заказам)", "receiver")
+        self.typo_notify_combo.addItem("Выключены (не беспокоить)", "off")
+        cur_tn = str(config.get("typo_notify_mode", "printer") or "printer").strip().lower()
+        tn_idx = self.typo_notify_combo.findData(cur_tn)
+        self.typo_notify_combo.setCurrentIndex(tn_idx if tn_idx >= 0 else 0)
+        form.addRow("Уведомления Типографии:", self.typo_notify_combo)
+
         tw_lay.addWidget(work_box)
 
         # Updates Box on Page 0
@@ -1588,6 +1597,7 @@ class SettingsDialog(QDialog):
         want_autostart = bool(self.chk_autostart.isChecked())
         self.config.set("autostart_windows", want_autostart, autosave=False)
         self.config.set("minimize_to_tray", bool(self.chk_min_to_tray.isChecked()), autosave=False)
+        self.config.set("typo_notify_mode", str(self.typo_notify_combo.currentData() or "printer"), autosave=False)
         if save:
             self.config.save()
             if os.name == "nt":

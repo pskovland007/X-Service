@@ -1,4 +1,5 @@
 import json
+from difflib import SequenceMatcher
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -144,19 +145,141 @@ class _NoFocusDelegate(QStyledItemDelegate):
         super().paint(painter, opt, index)
 
 
+_HOMOGLYPH_MAP = str.maketrans(
+    {
+        "а": "a", "в": "b", "с": "c", "е": "e", "н": "h", "к": "k",
+        "м": "m", "о": "o", "р": "p", "т": "t", "х": "x", "у": "y",
+    }
+)
+_ORG_STOP_WORDS = {
+    "ооо", "ип", "ао", "зао", "пао", "оао", "гбуз", "мбоу", "фгбу", "муп",
+    "гуп", "нко", "тсж", "гку", "фку", "мбу", "гау", "мау", "фгуп", "тд", "тк",
+}
+
+
+def _normalize_homoglyphs(text: str) -> str:
+    return str(text or "").strip().lower().translate(_HOMOGLYPH_MAP)
+
+
+def _extract_model_numbers(text: str) -> List[str]:
+    norm = _normalize_homoglyphs(text)
+    return re.findall(r"\d+", norm)
+
+
+def _strip_org_noise(text: str) -> str:
+    low = str(text or "").strip().lower()
+    low = re.sub(r'[«»"\'().,;:/\\-]+', " ", low)
+    toks = [t for t in low.split() if t and t not in _ORG_STOP_WORDS]
+    return " ".join(toks).translate(_HOMOGLYPH_MAP)
+
+
+def analyze_merge_similarity(section: str, names: List[str]) -> Tuple[bool, str]:
+    """
+    Checks whether selected catalog entries look like genuine duplicates or dangerously different items.
+    Returns (has_warning, human_readable_warning_message).
+      - Models: '85а' & '85a' & '85A ст' -> safe; '85а' & '78а' -> WARNING!
+      - Clients: 'ООО АДС' & 'адс' -> safe; 'АДС' & 'Мегахолод' -> WARNING!
+    """
+    clean = [str(n or "").strip() for n in (names or []) if str(n or "").strip()]
+    if len(clean) < 2:
+        return False, ""
+
+    if section == "models":
+        # Compare numeric signatures first (the strongest signal for cartridge models!)
+        distinct_num_sets: List[Tuple[str, str]] = []
+        primary_nums: List[str] = []
+        for nm in clean:
+            nums = _extract_model_numbers(nm)
+            p_num = max(nums, key=len) if nums else ""
+            primary_nums.append(p_num)
+            distinct_num_sets.append((nm, p_num))
+
+        non_empty_nums = sorted({p for p in primary_nums if p})
+        if len(non_empty_nums) >= 2:
+            # Allow suffix match like "85" vs "285" (CE285A vs 85A), flag truly different numbers like 85 vs 78!
+            mismatched_pairs: List[Tuple[str, str]] = []
+            for i in range(len(distinct_num_sets)):
+                n1, d1 = distinct_num_sets[i]
+                for j in range(i + 1, len(distinct_num_sets)):
+                    n2, d2 = distinct_num_sets[j]
+                    if not d1 or not d2 or d1 == d2:
+                        continue
+                    if d1.endswith(d2) or d2.endswith(d1):
+                        continue
+                    mismatched_pairs.append((n1, n2))
+            if mismatched_pairs:
+                ex1, ex2 = mismatched_pairs[0]
+                return (
+                    True,
+                    f"Внимание! Выбраны сильно отличающиеся модели (разные номера: {', '.join(non_empty_nums[:5])}) — "
+                    f"например, «{ex1}» и «{ex2}».",
+                )
+
+        # Also check overall normalized text similarity when numeric cores don't already confirm a match
+        norms = [re.sub(r"[^a-zа-я0-9]+", "", _normalize_homoglyphs(nm)) for nm in clean]
+        for i in range(len(norms)):
+            for j in range(i + 1, len(norms)):
+                d1, d2 = primary_nums[i], primary_nums[j]
+                if d1 and d2 and (d1 == d2 or d1.endswith(d2) or d2.endswith(d1)):
+                    continue
+                a, b = norms[i], norms[j]
+                if not a or not b or a == b or (len(a) >= 2 and a in b) or (len(b) >= 2 and b in a):
+                    continue
+                if SequenceMatcher(None, a, b).ratio() < 0.62:
+                    return (
+                        True,
+                        f"Внимание! Модели выглядят как разные позиции: «{clean[i]}» и «{clean[j]}».",
+                    )
+        return False, ""
+
+    # Clients / orgs check
+    stripped = [_strip_org_noise(nm) for nm in clean]
+    for i in range(len(stripped)):
+        for j in range(i + 1, len(stripped)):
+            a, b = stripped[i], stripped[j]
+            if not a or not b or a == b:
+                continue
+            if (len(a) >= 3 and a in b) or (len(b) >= 3 and b in a):
+                continue
+            ta, tb = set(a.split()), set(b.split())
+            if ta and tb and (ta & tb):
+                continue
+            if SequenceMatcher(None, a, b).ratio() < 0.65:
+                return (
+                    True,
+                    f"Внимание! Выбраны непохожие клиенты: «{clean[i]}» и «{clean[j]}».",
+                )
+    return False, ""
+
+
 class _MergeDuplicatesDialog(QDialog):
     """Clean themed duplicate-merge dialog (fixes Windows 7 double-border visual glitch in QInputDialog)."""
 
-    def __init__(self, title: str, prompt: str, names: List[str], parent=None):
+    def __init__(self, title: str, prompt: str, names: List[str], warning_text: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(440)
         self._result_name: str = ""
+        self._warning_text: str = str(warning_text or "").strip()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
+
+        if self._warning_text:
+            warn_card = QFrame()
+            warn_card.setObjectName("MergeWarnCard")
+            warn_card.setStyleSheet(
+                "QFrame#MergeWarnCard { background-color: #FDEDEC; border: 1.5px solid #E74C3C; border-radius: 7px; }"
+            )
+            wl = QVBoxLayout(warn_card)
+            wl.setContentsMargins(10, 8, 10, 8)
+            wlbl = QLabel(f"<b>{self._warning_text}</b><br>Проверьте выбор перед объединением!")
+            wlbl.setWordWrap(True)
+            wlbl.setStyleSheet("font-size: 9pt; color: #922B21; background: transparent; border: none;")
+            wl.addWidget(wlbl)
+            root.addWidget(warn_card)
 
         lbl = QLabel(prompt)
         lbl.setWordWrap(True)
@@ -228,6 +351,16 @@ class _MergeDuplicatesDialog(QDialog):
         if not val:
             QMessageBox.warning(self, "Проверка", "Укажите основное название.")
             return
+        if self._warning_text:
+            ans = QMessageBox.warning(
+                self,
+                "Подтверждение объединения разных позиций",
+                f"{self._warning_text}\n\nВы действительно хотите объединить все выбранные позиции в «{val}»?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self._result_name = val
         self.accept()
 
@@ -1650,11 +1783,13 @@ class CatalogTab(QWidget):
         sec = self._active_section
         names = [r["name"] for r in sel]
         if sec == "orgs":
+            _has_w, warn_txt = analyze_merge_similarity("orgs", names)
             dlg = _MergeDuplicatesDialog(
                 "Объединить дубли клиентов",
                 f"Выбрано {len(names)} клиентов. Какое название оставить основным?\n"
                 f"Счётчик записей просуммируется, а статистика сохранится.",
                 names,
+                warning_text=warn_txt,
                 parent=self,
             )
             ok = dlg.exec() == QDialog.DialogCode.Accepted
@@ -1665,11 +1800,13 @@ class CatalogTab(QWidget):
                 self._populate_table()
                 self.catalog_changed.emit()
         elif sec == "models":
+            _has_w, warn_txt = analyze_merge_similarity("models", names)
             dlg = _MergeDuplicatesDialog(
                 "Объединить дубли картриджей",
                 f"Выбрано {len(names)} моделей. Какое название оставить основным?\n"
                 f"Количество записей просуммируется, статистика и отчёты обновятся.",
                 names,
+                warning_text=warn_txt,
                 parent=self,
             )
             ok = dlg.exec() == QDialog.DialogCode.Accepted
