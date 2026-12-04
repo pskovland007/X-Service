@@ -6,8 +6,8 @@ from datetime import datetime
 import sys
 from typing import Any, Dict, List, Optional, Tuple, Set
 
-from PySide6.QtCore import QEvent, QPoint, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -397,6 +397,10 @@ class SyncWorker(QThread):
                 except Exception:
                     pass
                 try:
+                    self.sheets.sync_arcade_sheet(main_tbl, self.cache_db)
+                except Exception:
+                    pass
+                try:
                     self.sheets.sync_typo_services_sheet(main_tbl, self.cache_db)
                     self.sheets.sync_typo_orders_sheet(main_tbl, self.cache_db)
                     typo_synced = True
@@ -628,6 +632,10 @@ class _HeaderAvatarTile(QFrame):
                 f"QFrame#HeaderAvatarTile:hover {{ background: {hover_bg}; border-color: #C8DDD0; }}"
             )
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        _apply_rounded_window_mask(self, radius=8.0)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
@@ -687,6 +695,48 @@ class _TabStripWidget(QWidget):
                     p.setPen(QPen(QColor(self._active_bg), 1))
                     p.drawLine(x1, y, x2, y)
         p.end()
+
+
+def _apply_rounded_window_mask(widget: QWidget, radius: float = 9.0) -> None:
+    """
+    Physically clips top-level frameless popup windows to a rounded rectangle using QWidget.setMask().
+    Eliminates white/black square corner artifacts on Windows 7 (Aero & Basic themes) and Windows 10/11!
+    """
+    try:
+        r = widget.rect()
+        if r.width() <= 2 or r.height() <= 2:
+            return
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(r), float(radius), float(radius))
+        widget.setMask(QRegion(path.toFillPolygon().toPolygon()))
+    except Exception:
+        pass
+
+
+def _make_header_gamepad_icon(size: int = 18) -> QIcon:
+    """Crisp vector gamepad icon for the X-Arcade button in the top header (zero startup module import!)."""
+    S = max(32, int(size) * 2)
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(S / 100.0, S / 100.0)
+    col = QColor("#145A32")
+    p.setPen(QPen(col, 6.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(QColor("#EAF8EF"))
+    p.drawRoundedRect(QRectF(10, 26, 80, 48), 22, 22)
+    p.setPen(QPen(col, 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawLine(QPointF(30, 40), QPointF(30, 60))
+    p.drawLine(QPointF(20, 50), QPointF(40, 50))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#E74C3C"))
+    p.drawEllipse(QPointF(68, 43), 5.2, 5.2)
+    p.setBrush(QColor("#2ECC71"))
+    p.drawEllipse(QPointF(76, 53), 5.2, 5.2)
+    p.setBrush(QColor("#F39C12"))
+    p.drawEllipse(QPointF(60, 53), 5.2, 5.2)
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
 class _SilentTrayToast(QFrame):
@@ -819,6 +869,7 @@ class _SilentTrayToast(QFrame):
         tw = max(332, self.width())
         th = max(68, self.sizeHint().height())
         self.resize(tw, th)
+        _apply_rounded_window_mask(self, radius=8.0)
 
         screen = QApplication.primaryScreen()
         if screen is not None:
@@ -964,6 +1015,7 @@ class _MotivationCard(QFrame):
         tw = 366
         th = max(108, self.sizeHint().height() + 8, rect_h + 86)
         self.setFixedSize(tw, th)
+        _apply_rounded_window_mask(self, radius=10.0)
 
         screen = QApplication.primaryScreen()
         if screen is not None:
@@ -974,6 +1026,10 @@ class _MotivationCard(QFrame):
 
         self.show()
         self.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        _apply_rounded_window_mask(self, radius=10.0)
 
 
 class _PersistentStatusBar(QStatusBar):
@@ -1040,6 +1096,7 @@ class MainWindow(QMainWindow):
         self._catalogs_dirty_tabs = set()
         self._last_tab_bar_visual_sig: Tuple[str, str, str, int] = ('', '', '', 0)
         self._motivation_card: Optional[_MotivationCard] = None
+        self._arcade_window: Optional[Any] = None
         self._last_file_sync_ts: Dict[str, float] = {}
         self._pending_sync_target: str = ""
         self._pending_sync_targets: List[str] = []
@@ -1149,6 +1206,7 @@ class MainWindow(QMainWindow):
         self._lan_chat.message_received.connect(self._on_chat_message_received)
         self._lan_chat.message_edited.connect(self._on_chat_message_edited)
         self._lan_chat.admin_profile_command.connect(self._on_admin_profile_command)
+        self._lan_chat.arcade_score_received.connect(self._on_remote_arcade_score)
         self._lan_chat.send_finished.connect(self._on_chat_send_finished)
         self._lan_chat.set_typo_file_resolver(self.typo_tab.resolve_local_file_for_peer)
         self._lan_chat.typo_event_received.connect(self._on_typo_remote_event)
@@ -1278,6 +1336,19 @@ class MainWindow(QMainWindow):
         hdr_lay.addWidget(self.online_avatars_host)
 
         hdr_lay.addStretch()
+
+        self.btn_arcade = QToolButton()
+        self.btn_arcade.setIcon(_make_header_gamepad_icon(18))
+        self.btn_arcade.setIconSize(QSize(18, 18))
+        self.btn_arcade.setFixedSize(32, 28)
+        self.btn_arcade.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_arcade.setToolTip("X-Arcade — Тетрис, Змейка, Арканоид и таблица рекордов офиса")
+        self.btn_arcade.setStyleSheet(
+            "QToolButton { background: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; }"
+            "QToolButton:hover { background: #EAFAF1; border-color: #198744; }"
+        )
+        self.btn_arcade.clicked.connect(self._open_arcade_dialog)
+        hdr_lay.addWidget(self.btn_arcade)
 
         self.btn_settings = QPushButton("Настройки и справочники")
         self.btn_settings.setFixedHeight(28)
@@ -3260,6 +3331,85 @@ class MainWindow(QMainWindow):
 
         self._update_unread_indicators(unread_map)
 
+    def _open_arcade_dialog(self) -> None:
+        if self._arcade_window is None:
+            from app.arcade_dialog import ArcadeDialog
+            win = ArcadeDialog(self.config, self.cache_db, parent=None)
+            if not self._base_app_icon.isNull():
+                win.setWindowIcon(self._base_app_icon)
+            win.score_achieved.connect(self._on_local_arcade_score)
+            self._arcade_window = win
+        else:
+            self._arcade_window.refresh_leaderboard()
+
+        if self._arcade_window.isMinimized():
+            self._arcade_window.setWindowState(
+                self._arcade_window.windowState() & ~Qt.WindowState.WindowMinimized
+            )
+        self._arcade_window.show()
+        self._arcade_window.raise_()
+        self._arcade_window.activateWindow()
+
+    def _on_local_arcade_score(self, game_id: str, score: int) -> None:
+        prof = self.config.get_user_profile()
+        dt_str = datetime.now().strftime("%d.%m.%Y")
+        is_new_best = self.cache_db.upsert_arcade_score(
+            game_id=game_id,
+            user_id=prof["user_id"],
+            user_name=prof["user_name"],
+            user_avatar=prof["user_avatar"],
+            score=int(score),
+            achieved_at=dt_str,
+        )
+        if is_new_best:
+            main_tbl = self.config.get_main_table()
+            if main_tbl:
+                self.cache_db.enqueue_op(
+                    op_type="upsert_arcade_score",
+                    file_id=main_tbl["spreadsheet_id"],
+                    file_name=main_tbl["name"],
+                    sheet_name="_Рекорды",
+                    local_record_id=0,
+                    payload={
+                        "game_id": game_id,
+                        "user_id": prof["user_id"],
+                        "user_name": prof["user_name"],
+                        "user_avatar": prof["user_avatar"],
+                        "best_score": int(score),
+                        "achieved_at": dt_str,
+                    },
+                )
+                self._start_sync(only_flush_queue=True, silent=True)
+            if self._online_peers:
+                self._lan_chat.broadcast_arcade_score_async(
+                    self._online_peers,
+                    game_id=game_id,
+                    best_score=int(score),
+                    achieved_at=dt_str,
+                )
+            self.statusBar().showMessage(f"X-Arcade: новый личный рекорд — {int(score):,}".replace(",", " "), 6000)
+        if self._arcade_window is not None and self._arcade_window.isVisible():
+            self._arcade_window.refresh_leaderboard()
+
+    def _on_remote_arcade_score(self, data: Dict[str, Any]) -> None:
+        gid = str(data.get("game_id") or "").strip().lower()
+        uid = str(data.get("user_id") or "").strip()
+        sc = int(data.get("best_score") or 0)
+        if not gid or not uid or sc <= 0 or uid == str(self.config.get_user_id() or ""):
+            return
+        uname = str(data.get("user_name") or "Сотрудник")
+        uav = str(data.get("user_avatar") or "cap_master")
+        dt_str = str(data.get("achieved_at") or datetime.now().strftime("%d.%m.%Y"))
+        updated = self.cache_db.upsert_arcade_score(gid, uid, uname, uav, sc, achieved_at=dt_str)
+        if updated:
+            g_lbl = {"tetris": "Тетрис", "snake": "Змейка", "arkanoid": "Арканоид"}.get(gid, gid)
+            self.statusBar().showMessage(
+                f"X-Arcade: {uname} поставил новый рекорд в «{g_lbl}» — {sc:,}!".replace(",", " "),
+                7000,
+            )
+            if self._arcade_window is not None and self._arcade_window.isVisible():
+                self._arcade_window.refresh_leaderboard()
+
     def _open_settings(self) -> None:
         from app.settings_dialog import SettingsDialog
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
@@ -4231,6 +4381,11 @@ class MainWindow(QMainWindow):
             try:
                 self._motivation_card.hide()
                 self._motivation_card.close()
+            except Exception:
+                pass
+        if self._arcade_window is not None:
+            try:
+                self._arcade_window.close()
             except Exception:
                 pass
         if self._tray_icon is not None:

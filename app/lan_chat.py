@@ -69,6 +69,7 @@ class LanChatService(QObject):
     message_received = Signal(dict)
     message_edited = Signal(dict)
     admin_profile_command = Signal(dict)
+    arcade_score_received = Signal(dict)
     send_finished = Signal(str, bool, str)  # msg_uid, ok, error_msg
     typo_event_received = Signal(dict)
     typo_file_downloaded = Signal(str, str, str, bool, str)  # order_uid, file_uid, local_path, ok, error
@@ -177,6 +178,15 @@ class LanChatService(QObject):
             if not isinstance(hdr, dict):
                 return
             app_tag = hdr.get("app")
+
+            # ---- X-Arcade live office high-score broadcast ----
+            if app_tag == "xservice_arcade_score":
+                try:
+                    conn.sendall(b'{"ok":true}')
+                except Exception:
+                    pass
+                self.arcade_score_received.emit(dict(hdr))
+                return
 
             # ---- Master-Admin live profile edit / delete broadcast ----
             if app_tag == "xservice_admin_profile":
@@ -502,6 +512,56 @@ class LanChatService(QObject):
                     conn.sendall(chunk)
         except Exception:
             pass
+
+    def broadcast_arcade_score_async(
+        self,
+        peers: List[Dict[str, Any]],
+        game_id: str,
+        best_score: int,
+        achieved_at: str = "",
+    ) -> None:
+        if not peers or not game_id or int(best_score or 0) <= 0:
+            return
+        targets = []
+        for p in peers:
+            ip = str(p.get("ip") or "").strip()
+            port = int(p.get("chat_port") or DEFAULT_CHAT_PORT)
+            if ip and port > 0:
+                targets.append((ip, port))
+        if not targets:
+            return
+        packet = {
+            "app": "xservice_arcade_score",
+            "game_id": str(game_id).strip().lower(),
+            "user_id": self._uid,
+            "user_name": self._name,
+            "user_avatar": self._avatar,
+            "best_score": int(best_score),
+            "achieved_at": str(achieved_at or datetime.now().strftime("%d.%m.%Y")),
+        }
+        hdr_bytes = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+
+        def _send_one(ip: str, port: int) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(2.0)
+                sock.connect((ip, port))
+                sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                sock.sendall(hdr_bytes)
+                try:
+                    sock.recv(64)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        for ip, port in targets:
+            threading.Thread(target=_send_one, args=(ip, port), name="LanArcadeScore", daemon=True).start()
 
     def broadcast_admin_profile_cmd_async(
         self,

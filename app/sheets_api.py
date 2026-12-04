@@ -101,7 +101,7 @@ PRICE_HEADERS = [
 SERVICE_SHEETS = {
     "Настройки", "Справочники", "Прайс", "Отчёты",
     DETAILS_SHEET_NAME, COUNTER_SHEET_NAME,
-    "_История", "_Профили", "Типография", "Типография_Услуги",
+    "_История", "_Профили", "_Рекорды", "Типография", "Типография_Услуги",
 }
 
 WEAR_TEXT_MAP = {
@@ -1516,6 +1516,99 @@ class SheetsClient:
             _retry_on_quota(lambda ri=row_idx: ws.delete_rows(ri))
         return bool(to_delete)
 
+    ARCADE_SHEET_NAME = "_Рекорды"
+    ARCADE_HEADERS = ["game_id", "user_id", "user_name", "user_avatar", "best_score", "achieved_at"]
+
+    def ensure_arcade_sheet(self, sh: Any) -> Any:
+        try:
+            return _retry_on_quota(lambda: sh.worksheet(self.ARCADE_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.ARCADE_SHEET_NAME, rows=200, cols=len(self.ARCADE_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:F1",
+                    values=[self.ARCADE_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    def upsert_remote_arcade_score(self, main_table: Dict[str, Any], payload: Dict[str, Any]) -> None:
+        if not main_table or not payload:
+            return
+        gid = str(payload.get("game_id") or "").strip().lower()
+        uid = str(payload.get("user_id") or "").strip()
+        sc = max(0, int(payload.get("best_score") or 0))
+        if not gid or not uid or sc <= 0:
+            return
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self.ensure_arcade_sheet(sh)
+        values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
+        row_vals = [
+            gid,
+            uid,
+            str(payload.get("user_name") or "").strip(),
+            str(payload.get("user_avatar") or "cap_master").strip() or "cap_master",
+            str(sc),
+            str(payload.get("achieved_at") or datetime.now().strftime("%d.%m.%Y")),
+        ]
+        target_row = 0
+        existing_score = 0
+        for idx, row in enumerate(values, start=2):
+            if len(row) >= 2 and str(row[0]).strip().lower() == gid and str(row[1]).strip() == uid:
+                target_row = idx
+                try:
+                    existing_score = int(re.sub(r"[^0-9]", "", str(row[4] if len(row) > 4 else "0")) or "0")
+                except Exception:
+                    existing_score = 0
+                break
+        if target_row >= 2:
+            if sc < existing_score:
+                return
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name=f"A{target_row}:F{target_row}",
+                    values=[row_vals],
+                    value_input_option="RAW",
+                )
+            )
+        else:
+            _retry_on_quota(
+                lambda: ws.append_rows([row_vals], value_input_option="RAW", insert_data_option="INSERT_ROWS")
+            )
+
+    def sync_arcade_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        if not main_table:
+            return 0
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.ARCADE_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            return 0
+        values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
+        parsed: List[Dict[str, Any]] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 6 - len(row))
+            gid = padded[0].strip().lower()
+            uid = padded[1].strip()
+            sc_digits = re.sub(r"[^0-9]", "", padded[4])
+            sc = int(sc_digits) if sc_digits else 0
+            if not gid or not uid or sc <= 0:
+                continue
+            parsed.append(
+                {
+                    "game_id": gid,
+                    "user_id": uid,
+                    "user_name": padded[2].strip() or "Сотрудник",
+                    "user_avatar": padded[3].strip() or "cap_master",
+                    "best_score": sc,
+                    "achieved_at": padded[5].strip(),
+                }
+            )
+        return cache_db.merge_remote_arcade_scores(parsed)
+
     AUDIT_SHEET_NAME = "_История"
     AUDIT_HEADERS = [
         "event_uid",
@@ -2388,6 +2481,9 @@ class SheetsClient:
                 elif op_type == "delete_profile":
                     main_tbl = self.config.get_main_table() or tbl
                     self.delete_remote_profile(main_tbl, str(payload.get("user_id") or ""))
+                elif op_type == "upsert_arcade_score":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.upsert_remote_arcade_score(main_tbl, payload)
                 elif op_type == "sync_typo_orders":
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_typo_orders_sheet(main_tbl, cache_db)

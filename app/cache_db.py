@@ -193,6 +193,17 @@ class CacheDB:
                 CREATE INDEX IF NOT EXISTS idx_chat_peer ON chat_messages(peer_uid, id);
                 CREATE INDEX IF NOT EXISTS idx_chat_unread ON chat_messages(peer_uid, is_read);
 
+                CREATE TABLE IF NOT EXISTS arcade_scores (
+                    game_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    user_avatar TEXT NOT NULL DEFAULT 'cap_master',
+                    best_score INTEGER NOT NULL DEFAULT 0,
+                    achieved_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (game_id, user_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_arcade_game_score ON arcade_scores(game_id, best_score DESC);
+
                 CREATE TABLE IF NOT EXISTS typo_services (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     category TEXT NOT NULL DEFAULT 'Печать документов',
@@ -1879,6 +1890,123 @@ class CacheDB:
             else:
                 rows = conn.execute("SELECT * FROM user_profiles ORDER BY user_name ASC").fetchall()
         return [dict(r) for r in rows]
+
+    # ==================== X-ARCADE OFFICE LEADERBOARD ====================
+    def upsert_arcade_score(
+        self,
+        game_id: str,
+        user_id: str,
+        user_name: str,
+        user_avatar: str,
+        score: int,
+        achieved_at: str = "",
+    ) -> bool:
+        """
+        Stores a player's score if it beats their existing best for `game_id`.
+        Returns True if this is a brand-new personal record (best_score strictly increased).
+        """
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id or "").strip()
+        sc = max(0, int(score or 0))
+        if not gid or not uid or sc <= 0:
+            return False
+        uname = str(user_name or "Сотрудник").strip()[:40]
+        uav = str(user_avatar or "cap_master").strip()[:40] or "cap_master"
+        dt_s = str(achieved_at or "").strip() or datetime.now().strftime("%d.%m.%Y")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT best_score FROM arcade_scores WHERE game_id = ? AND user_id = ?",
+                (gid, uid),
+            ).fetchone()
+            prev = int(row["best_score"]) if row is not None else 0
+            if sc > prev:
+                conn.execute(
+                    """
+                    INSERT INTO arcade_scores (game_id, user_id, user_name, user_avatar, best_score, achieved_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(game_id, user_id) DO UPDATE SET
+                        user_name = excluded.user_name,
+                        user_avatar = excluded.user_avatar,
+                        best_score = excluded.best_score,
+                        achieved_at = excluded.achieved_at
+                    """,
+                    (gid, uid, uname, uav, sc, dt_s),
+                )
+                return True
+            if row is not None and uname:
+                conn.execute(
+                    "UPDATE arcade_scores SET user_name = ?, user_avatar = ? WHERE game_id = ? AND user_id = ?",
+                    (uname, uav, gid, uid),
+                )
+            return False
+
+    def merge_remote_arcade_scores(self, rows: List[Dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        applied = 0
+        with self._connect() as conn:
+            for r in rows:
+                gid = str(r.get("game_id") or "").strip().lower()
+                uid = str(r.get("user_id") or "").strip()
+                sc = max(0, int(r.get("best_score") or 0))
+                if not gid or not uid or sc <= 0:
+                    continue
+                uname = str(r.get("user_name") or "Сотрудник").strip()[:40]
+                uav = str(r.get("user_avatar") or "cap_master").strip()[:40] or "cap_master"
+                dt_s = str(r.get("achieved_at") or "").strip()
+                cur = conn.execute(
+                    "SELECT best_score FROM arcade_scores WHERE game_id = ? AND user_id = ?",
+                    (gid, uid),
+                ).fetchone()
+                prev = int(cur["best_score"]) if cur is not None else 0
+                if sc > prev:
+                    conn.execute(
+                        """
+                        INSERT INTO arcade_scores (game_id, user_id, user_name, user_avatar, best_score, achieved_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(game_id, user_id) DO UPDATE SET
+                            user_name = excluded.user_name,
+                            user_avatar = excluded.user_avatar,
+                            best_score = excluded.best_score,
+                            achieved_at = excluded.achieved_at
+                        """,
+                        (gid, uid, uname, uav, sc, dt_s),
+                    )
+                    applied += 1
+        return applied
+
+    def get_arcade_leaderboard(self, game_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        gid = str(game_id or "").strip().lower()
+        if not gid:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.game_id, a.user_id,
+                       COALESCE(NULLIF(p.user_name, ''), a.user_name) AS user_name,
+                       COALESCE(NULLIF(p.user_avatar, ''), a.user_avatar) AS user_avatar,
+                       a.best_score, a.achieved_at
+                FROM arcade_scores a
+                LEFT JOIN user_profiles p ON p.user_id = a.user_id
+                WHERE a.game_id = ? AND a.best_score > 0
+                ORDER BY a.best_score DESC, a.achieved_at ASC, user_name ASC
+                LIMIT ?
+                """,
+                (gid, int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_arcade_best_score(self, game_id: str, user_id: str) -> int:
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id or "").strip()
+        if not gid or not uid:
+            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT best_score FROM arcade_scores WHERE game_id = ? AND user_id = ?",
+                (gid, uid),
+            ).fetchone()
+        return int(row["best_score"]) if row is not None else 0
 
     # ==================== OFFICE LAN CHAT HISTORY ====================
     def add_chat_message(
