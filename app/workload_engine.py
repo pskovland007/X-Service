@@ -652,6 +652,31 @@ def advance_effective_minutes(
     return segs[-1][1]
 
 
+def retreat_effective_minutes(
+    d: date,
+    end_min: float,
+    eff_dur: float,
+    cal: ProductionCalendarCache,
+    settings: Dict[str, Any],
+) -> float:
+    """Walks BACKWARD from `end_min` consuming `eff_dur` effective minutes (respecting -25% lunch windows)."""
+    segs = build_effective_segments(d, cal, settings)
+    if not segs:
+        return float(end_min)
+    cur = min(segs[-1][1], float(end_min))
+    rem = max(0.0, float(eff_dur))
+    for a, b, spd in reversed(segs):
+        if a >= cur - 1e-6:
+            continue
+        seg_b = min(b, cur)
+        avail = (seg_b - a) * spd
+        if rem <= avail + 1e-6:
+            return seg_b - (rem / spd)
+        rem -= avail
+        cur = a
+    return segs[0][0]
+
+
 def eff_minutes_per_green_cartridge(settings: Dict[str, Any]) -> float:
     e_full = full_standard_day_eff_minutes(settings)
     g_lim = float(max(1, int(settings.get("green_day_limit", 60))))
@@ -722,11 +747,13 @@ def _layout_single_day(
     settings: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     """
-    Places all entries belonging to day `d` into clean, non-overlapping full-width blocks:
-      - Processed in chronological `created_at` order so already-agreed orders are NEVER shifted past their deadline!
-      - Never overflows to another day.
-      - Eliminates micro-gaps smaller than 1 green cartridge (< 8.5 eff. min).
-      - Colors blocks according to 60 (green) / 80 (orange) / 100..120 (red).
+    Places all entries belonging to day `d` into clean, non-overlapping full-width blocks
+    ANCHORED DIRECTLY BEFORE THEIR DEADLINE (`retreat_effective_minutes` from `due_min`):
+      - Example: 5 carts due at 14:00 -> placed right under 14:00 at [13:18, 14:00], NOT down at 09:00!
+      - Processed in chronological `created_at` order so already-agreed orders NEVER move past their deadline.
+      - Same-deadline additions stack neatly directly underneath the earlier order (or share the window on overload).
+      - Micro-gaps smaller than 1 green cartridge (< 8.5 eff. min) are eliminated downward without shifting deadlines.
+      - Colors reflect both window density and chronological day total: 60 green / 80 orange / 100..120 red.
     """
     segs = build_effective_segments(d, cal, settings)
     if not segs or not day_entries:
@@ -736,8 +763,7 @@ def _layout_single_day(
     we = segs[-1][1]
     e_full = full_standard_day_eff_minutes(settings)
     per_cart = eff_minutes_per_green_cartridge(settings)
-    g_lim = float(settings.get("green_day_limit", 60))
-    r_lim = float(settings.get("red_day_limit", 100))
+    h_lim = float(settings.get("hard_day_limit", 120))
 
     # Chronological order of agreement! Older agreed orders claim their space first.
     ordered = sorted(
@@ -745,10 +771,17 @@ def _layout_single_day(
         key=lambda e: (str(e.get("created_at") or ""), str(e.get("entry_uid") or "")),
     )
 
-    # Each group in `groups` owns a fixed non-overlapping interval [g_start, g_end] with g_end <= due_min
+    # Pre-compute each entry's chronological cumulative day total (so 1..60 stay green, 61..99 orange, 100+ red)
+    chrono_cum_by_uid: Dict[str, int] = {}
+    running_q = 0
+    for e in ordered:
+        q_e = max(1, int(e.get("qty") or 1))
+        running_q += q_e
+        chrono_cum_by_uid[str(e.get("entry_uid") or "")] = running_q
+
     groups: List[Dict[str, Any]] = []
 
-    for entry in ordered:
+    for order_idx, entry in enumerate(ordered):
         uid = str(entry.get("entry_uid") or "")
         qty = max(1, int(entry.get("qty") or 1))
         raw_m = float(entry.get("start_min") or we)
@@ -766,211 +799,177 @@ def _layout_single_day(
             if effective_minutes_between(d, cr_min, due_min, cal, settings) >= per_cart:
                 floor_min = cr_min
 
+        item_obj = {
+            "entry_uid": uid,
+            "client": str(entry.get("client") or "Физ. лицо"),
+            "qty": qty,
+            "comment": str(entry.get("comment") or ""),
+            "due_min": due_min,
+            "order_idx": order_idx,
+            "day_cum_qty": chrono_cum_by_uid.get(uid, qty),
+        }
+
         groups.sort(key=lambda g: g["g_start"])
 
-        # Find latest group finishing at or before due_min
-        prev_grp: Optional[Dict[str, Any]] = None
-        next_grp: Optional[Dict[str, Any]] = None
+        # Legacy safety: if an old record's due_min cuts strictly inside an existing group, attach cleanly
         covering_grp: Optional[Dict[str, Any]] = None
         for g in groups:
             if g["g_start"] + 0.5 < due_min < g["g_end"] - 0.5:
                 covering_grp = g
                 break
-            if g["g_end"] <= due_min + 0.5:
-                prev_grp = g
-            elif next_grp is None and g["g_start"] >= due_min - 0.5:
-                next_grp = g
-
-        # Legacy safety: if an old record somehow overlaps an existing interval, attach cleanly to it
         if covering_grp is not None:
-            covering_grp["entries"].append(
-                {
-                    "entry_uid": uid,
-                    "client": str(entry.get("client") or "Физ. лицо"),
-                    "qty": qty,
-                    "comment": str(entry.get("comment") or ""),
-                    "due_min": due_min,
-                }
-            )
+            covering_grp["entries"].append(item_obj)
             continue
 
-        gap_start = max(floor_min, prev_grp["g_end"] if prev_grp is not None else ws)
-        eff_free = effective_minutes_between(d, gap_start, due_min, cal, settings)
+        # Find contiguous chain of existing groups with the SAME deadline touching due_min from below
+        same_due_chain: List[Dict[str, Any]] = []
+        anchor_top = due_min
+        for g in reversed(groups):
+            if abs(float(g["g_end"]) - anchor_top) <= 0.5 and abs(float(g["due_min"]) - due_min) <= 1.0:
+                same_due_chain.append(g)
+                anchor_top = float(g["g_start"])
+            elif float(g["g_end"]) < anchor_top - 0.5:
+                break
+        same_due_chain.reverse()
+
+        chain_ids = {id(g) for g in same_due_chain}
+        prev_grp: Optional[Dict[str, Any]] = None
+        for g in groups:
+            if id(g) in chain_ids:
+                continue
+            if float(g["g_end"]) <= anchor_top + 0.5:
+                prev_grp = g
+
+        gap_start = max(floor_min, float(prev_grp["g_end"]) if prev_grp is not None else ws)
+        eff_free = effective_minutes_between(d, gap_start, anchor_top, cal, settings)
         need_eff = float(qty) * per_cart
 
-        # Check if we should merge into same-deadline group right below due_min
-        same_due_prev = (
-            prev_grp is not None
-            and abs(float(prev_grp["due_min"]) - due_min) <= 1.0
-        )
+        def _merge_chain_with_new(new_start: float, new_end: float) -> None:
+            merged_entries: List[Dict[str, Any]] = []
+            for cg in same_due_chain:
+                merged_entries.extend(cg["entries"])
+                groups.remove(cg)
+            merged_entries.append(item_obj)
+            groups.append(
+                {
+                    "g_start": new_start,
+                    "g_end": new_end,
+                    "due_min": due_min,
+                    "entries": merged_entries,
+                }
+            )
 
         if eff_free >= per_cart - 1e-6:
             if need_eff <= eff_free + 1e-6:
-                b_start = gap_start
-                b_end = advance_effective_minutes(d, b_start, need_eff, cal, settings)
-                # Eliminate micro-gap < 1 cartridge to due_min or next block or day end
-                if effective_minutes_between(d, b_end, due_min, cal, settings) < per_cart - 1e-6:
-                    b_end = due_min
-                if next_grp is not None and effective_minutes_between(d, b_end, next_grp["g_start"], cal, settings) < per_cart - 1e-6:
-                    b_end = next_grp["g_start"]
-                if next_grp is None and effective_minutes_between(d, b_end, we, cal, settings) < per_cart - 1e-6:
-                    b_end = we
+                # Backward-anchored directly underneath `anchor_top`!
+                b_end = anchor_top
+                b_start = max(gap_start, retreat_effective_minutes(d, b_end, need_eff, cal, settings))
+                if effective_minutes_between(d, gap_start, b_start, cal, settings) < per_cart - 1e-6:
+                    b_start = gap_start
                 groups.append(
                     {
                         "g_start": b_start,
                         "g_end": b_end,
                         "due_min": due_min,
-                        "entries": [
-                            {
-                                "entry_uid": uid,
-                                "client": str(entry.get("client") or "Физ. лицо"),
-                                "qty": qty,
-                                "comment": str(entry.get("comment") or ""),
-                                "due_min": due_min,
-                            }
-                        ],
+                        "entries": [item_obj],
                     }
                 )
             else:
-                # Exceeds green norm of [gap_start, due_min]
+                # Exceeds green norm of [gap_start, anchor_top]
                 win_density = (float(qty) / max(1e-6, eff_free)) * e_full
-                if same_due_prev and win_density > float(settings.get("hard_day_limit", 120)) + 1e-6:
-                    # Share the full same-deadline cluster [prev_grp.g_start .. due_min]
-                    prev_grp["g_end"] = due_min
-                    prev_grp["entries"].append(
-                        {
-                            "entry_uid": uid,
-                            "client": str(entry.get("client") or "Физ. лицо"),
-                            "qty": qty,
-                            "comment": str(entry.get("comment") or ""),
-                            "due_min": due_min,
-                        }
-                    )
+                if same_due_chain and win_density > h_lim + 1e-6:
+                    _merge_chain_with_new(gap_start, due_min)
                 else:
-                    # Fills the entire free gap [gap_start, due_min] cleanly in orange/red without moving prev_grp!
-                    b_end = due_min
-                    if next_grp is not None and effective_minutes_between(d, b_end, next_grp["g_start"], cal, settings) < per_cart - 1e-6:
-                        b_end = next_grp["g_start"]
                     groups.append(
                         {
                             "g_start": gap_start,
-                            "g_end": b_end,
+                            "g_end": anchor_top,
                             "due_min": due_min,
-                            "entries": [
-                                {
-                                    "entry_uid": uid,
-                                    "client": str(entry.get("client") or "Физ. лицо"),
-                                    "qty": qty,
-                                    "comment": str(entry.get("comment") or ""),
-                                    "due_min": due_min,
-                                }
-                            ],
+                            "entries": [item_obj],
                         }
                     )
         else:
-            # No free gap >= 1 cart before due_min: merge with same-deadline prev_grp (e.g. adding 61..120 to 18:00)
-            if same_due_prev:
-                prev_grp["g_end"] = max(prev_grp["g_end"], due_min)
-                prev_grp["entries"].append(
-                    {
-                        "entry_uid": uid,
-                        "client": str(entry.get("client") or "Физ. лицо"),
-                        "qty": qty,
-                        "comment": str(entry.get("comment") or ""),
-                        "due_min": due_min,
-                    }
-                )
+            if same_due_chain:
+                _merge_chain_with_new(min(gap_start, anchor_top), due_min)
             elif prev_grp is not None:
-                prev_grp["entries"].append(
-                    {
-                        "entry_uid": uid,
-                        "client": str(entry.get("client") or "Физ. лицо"),
-                        "qty": qty,
-                        "comment": str(entry.get("comment") or ""),
-                        "due_min": due_min,
-                    }
-                )
+                prev_grp["entries"].append(item_obj)
             else:
                 groups.append(
                     {
                         "g_start": ws,
                         "g_end": max(ws + 15.0, due_min),
                         "due_min": due_min,
-                        "entries": [
-                            {
-                                "entry_uid": uid,
-                                "client": str(entry.get("client") or "Физ. лицо"),
-                                "qty": qty,
-                                "comment": str(entry.get("comment") or ""),
-                                "due_min": due_min,
-                            }
-                        ],
+                        "entries": [item_obj],
                     }
                 )
 
-    # Final micro-gap cleanup between consecutive groups and day end
+    # Final downward-only micro-gap cleanup (NEVER pushes any block's top past its due_min!)
     groups.sort(key=lambda g: g["g_start"])
+    if groups and groups[0]["g_start"] > ws:
+        if effective_minutes_between(d, ws, groups[0]["g_start"], cal, settings) < per_cart - 1e-6:
+            groups[0]["g_start"] = ws
     for idx in range(len(groups) - 1):
         g_cur = groups[idx]
         g_nxt = groups[idx + 1]
         if g_nxt["g_start"] > g_cur["g_end"]:
             if effective_minutes_between(d, g_cur["g_end"], g_nxt["g_start"], cal, settings) < per_cart - 1e-6:
-                g_cur["g_end"] = g_nxt["g_start"]
-    if groups and we > groups[-1]["g_end"]:
-        if effective_minutes_between(d, groups[-1]["g_end"], we, cal, settings) < per_cart - 1e-6:
-            groups[-1]["g_end"] = we
+                g_nxt["g_start"] = g_cur["g_end"]
 
-    # Flatten groups into visual blocks with exact non-overlapping boundaries and 60/80/100/120 colors
+    # Flatten groups into non-overlapping visual blocks (chronological order -> newest stacked below or inside group)
     out_blocks: List[Dict[str, Any]] = []
-    day_cum_qty = 0
-
     for g in groups:
         g_start = float(g["g_start"])
         g_end = float(g["g_end"])
         g_eff = max(1e-6, effective_minutes_between(d, g_start, g_end, cal, settings))
-        g_entries = g["entries"]
-        g_total_qty = sum(int(x["qty"]) for x in g_entries)
+        # Preserve chronological agreement order inside shared groups: earlier agreed entries sit closest to due_min (top)
+        g_entries_chrono = sorted(g["entries"], key=lambda x: int(x.get("order_idx", 0)))
+        g_total_qty = sum(int(x["qty"]) for x in g_entries_chrono)
 
-        cur_t = g_start
+        # Compute per-entry cumulative density inside this group in chronological agreement order
         grp_cum_qty = 0
-        for e_idx, item in enumerate(g_entries):
+        entry_meta: List[Tuple[Dict[str, Any], str]] = []
+        for item in g_entries_chrono:
             q = int(item["qty"])
             grp_cum_qty += q
-            day_cum_qty += q
+            win_cum_density = (float(grp_cum_qty) / g_eff) * e_full
+            eff_load = max(win_cum_density, float(item["day_cum_qty"]))
+            sev = _severity_for_density(eff_load, settings)
+            entry_meta.append((item, sev))
 
-            if e_idx == len(g_entries) - 1:
-                seg_end = g_end
+        # Place slices top-down from g_end so earliest agreed entry sits flush against due_min, newer ones below it
+        cur_top = g_end
+        group_blocks: List[Dict[str, Any]] = []
+        for e_idx, (item, sev) in enumerate(entry_meta):
+            q = int(item["qty"])
+            if e_idx == len(entry_meta) - 1:
+                seg_start = g_start
             else:
                 share_eff = g_eff * (float(q) / float(max(1, g_total_qty)))
-                seg_end = min(g_end, advance_effective_minutes(d, cur_t, share_eff, cal, settings))
-
-            # Color uses the stricter of:
-            #  1) cumulative density inside this window/group (60 green / 61-99 orange / >=100 red)
-            #  2) cumulative total cartridges on this day (60 green / 61-99 orange / >=100 red)
-            win_cum_density = (float(grp_cum_qty) / g_eff) * e_full
-            eff_load = max(win_cum_density, float(day_cum_qty))
-            sev = _severity_for_density(eff_load, settings)
-
-            out_blocks.append(
+                seg_start = max(g_start, retreat_effective_minutes(d, cur_top, share_eff, cal, settings))
+            group_blocks.append(
                 {
                     "entry_uid": item["entry_uid"],
                     "client": item["client"],
                     "qty_total": q,
                     "qty_part": q,
                     "comment": item["comment"],
-                    "start_min": cur_t,
-                    "end_min": max(cur_t + 1.0, seg_end),
+                    "start_min": seg_start,
+                    "end_min": max(seg_start + 1.0, cur_top),
                     "due_min": float(item["due_min"]),
-                    "real_start_min": cur_t,
-                    "real_end_min": max(cur_t + 1.0, seg_end),
+                    "real_start_min": seg_start,
+                    "real_end_min": max(seg_start + 1.0, cur_top),
                     "severity": sev,
-                    "day_cum_qty": day_cum_qty,
+                    "day_cum_qty": int(item["day_cum_qty"]),
                     "is_continued_next": False,
                     "is_continuation": False,
                 }
             )
-            cur_t = seg_end
+            cur_top = seg_start
 
+        group_blocks.sort(key=lambda b: float(b["start_min"]))
+        out_blocks.extend(group_blocks)
+
+    out_blocks.sort(key=lambda b: float(b["start_min"]))
     return out_blocks
 
 
@@ -1104,12 +1103,11 @@ def _evaluate_on_exec_date(
     exclude_uid: str,
     now_cur: datetime,
 ) -> Dict[str, Any]:
-    """Core single-day evaluation matching `_layout_single_day` 1-to-1!"""
+    """Core single-day evaluation matching backward-anchored `_layout_single_day` 1-to-1!"""
     segs = build_effective_segments(exec_date, cal, settings)
     e_full = full_standard_day_eff_minutes(settings)
     per_cart = eff_minutes_per_green_cartridge(settings)
     g_lim = int(settings.get("green_day_limit", 60))
-    r_lim = int(settings.get("red_day_limit", 100))
     h_lim = int(settings.get("hard_day_limit", 120))
 
     if not segs:
@@ -1169,7 +1167,6 @@ def _evaluate_on_exec_date(
             "place_end": int(due_m),
         }
 
-    # Build current day's fixed agreed blocks (excluding the entry being edited)
     day_entries = [
         e for e in entries
         if parse_iso_date(str(e.get("work_date") or "")) == exec_date
@@ -1195,44 +1192,55 @@ def _evaluate_on_exec_date(
     blocks = _layout_single_day(exec_date, day_entries, cal, settings)
     time_floor = max(ws, now_m) if exec_date == now_cur.date() else ws
 
-    # Check if due_m cuts strictly inside an already-agreed order's interval (immovable!)
+    # Immovable agreed order check: due_m cannot cut strictly inside an existing block
     for b in blocks:
         if float(b["start_min"]) + 0.5 < due_m < float(b["end_min"]) - 0.5:
             return {
                 "status": "busy",
-                "reason": f"К {fmt_hhmm(due_m)} уже взят заказ «{b['client']}» (до {fmt_hhmm(b['end_min'])}). Пересмотрите время.",
+                "reason": f"К {fmt_hhmm(due_m)} уже взят заказ «{b['client']}» ({fmt_hhmm(b['start_min'])}–{fmt_hhmm(b['end_min'])}). Пересмотрите время.",
                 "can_submit": False,
                 "needs_agree": False,
                 "cap_green": 0,
                 "cap_hard": 0,
                 "day_total_after": new_day_total,
-                "place_start": int(b["start_min"]),
-                "place_end": int(b["end_min"]),
+                "place_start": int(round(b["start_min"])),
+                "place_end": int(round(b["end_min"])),
             }
 
-    # Find contiguous free gap immediately ending at due_m
-    prev_blk: Optional[Dict[str, Any]] = None
+    # Find contiguous same-deadline chain touching due_m from below
+    same_due_chain: List[Dict[str, Any]] = []
+    anchor_top = due_m
+    for b in reversed(blocks):
+        if abs(float(b["end_min"]) - anchor_top) <= 0.5 and abs(float(b["due_min"]) - due_m) <= 1.0:
+            same_due_chain.append(b)
+            anchor_top = float(b["start_min"])
+        elif float(b["end_min"]) < anchor_top - 0.5:
+            break
+    same_due_chain.reverse()
+    chain_uids = {str(b["entry_uid"]) for b in same_due_chain}
+
+    # Find latest block with a DIFFERENT deadline ending at or below anchor_top
+    prev_other: Optional[Dict[str, Any]] = None
     for b in blocks:
-        if float(b["end_min"]) <= due_m + 0.5:
-            prev_blk = b
+        if str(b["entry_uid"]) in chain_uids:
+            continue
+        if float(b["end_min"]) <= anchor_top + 0.5:
+            prev_other = b
 
-    gap_start = max(time_floor, float(prev_blk["end_min"]) if prev_blk is not None else ws)
-    eff_free = effective_minutes_between(exec_date, gap_start, due_m, cal, settings)
-    cap_green = interval_green_cartridges(exec_date, gap_start, due_m, cal, settings)
-    cap_hard = interval_hard_cartridges(exec_date, gap_start, due_m, cal, settings)
+    gap_start = max(time_floor, float(prev_other["end_min"]) if prev_other is not None else ws)
+    eff_free = effective_minutes_between(exec_date, gap_start, anchor_top, cal, settings)
+    cap_green = interval_green_cartridges(exec_date, gap_start, anchor_top, cal, settings)
+    cap_hard = interval_hard_cartridges(exec_date, gap_start, anchor_top, cal, settings)
 
-    # Check if there's an existing same-deadline cluster right below due_m (e.g. adding more orders to 18:00)
-    same_due_blocks = [b for b in blocks if abs(float(b["due_min"]) - due_m) <= 1.0 and float(b["end_min"]) <= due_m + 0.5]
-    same_due_qty = sum(int(b["qty_total"]) for b in same_due_blocks)
-    same_due_start = min(float(b["start_min"]) for b in same_due_blocks) if same_due_blocks else gap_start
-    if exec_date == now_cur.date():
-        same_due_start = max(same_due_start, time_floor)
+    same_due_qty = sum(int(b["qty_total"]) for b in same_due_chain)
+    same_due_start = max(time_floor, gap_start)
 
-    # Subcase A: Free gap >= 1 cartridge exists before due_m
+    # Subcase A: Free space >= 1 cartridge exists directly below anchor_top
     if eff_free >= per_cart - 1e-6:
+        need_eff = float(qty) * per_cart
         win_density = (float(qty) / eff_free) * e_full
-        # If single-gap density exceeds ceiling, check if merging with same-deadline cluster fits within ceiling
-        if win_density > float(h_lim) + 1e-6 and same_due_blocks:
+
+        if win_density > float(h_lim) + 1e-6 and same_due_chain:
             comb_eff = effective_minutes_between(exec_date, same_due_start, due_m, cal, settings)
             comb_qty = same_due_qty + qty
             comb_cap_green = interval_green_cartridges(exec_date, same_due_start, due_m, cal, settings)
@@ -1268,59 +1276,62 @@ def _evaluate_on_exec_date(
         if win_density > float(h_lim) + 1e-6:
             return {
                 "status": "blocked",
-                "reason": f"Взять невозможно! В окно {fmt_hhmm(gap_start)}–{fmt_hhmm(due_m)} максимум {cap_hard} шт. (норма ~{cap_green} шт., предел {h_lim}/день).",
+                "reason": f"Взять невозможно! В окно {fmt_hhmm(gap_start)}–{fmt_hhmm(anchor_top)} максимум {cap_hard} шт. (норма ~{cap_green} шт., предел {h_lim}/день).",
                 "can_submit": False,
                 "needs_agree": False,
                 "cap_green": cap_green,
                 "cap_hard": cap_hard,
                 "day_total_after": new_day_total,
                 "place_start": int(round(gap_start)),
-                "place_end": int(round(due_m)),
+                "place_end": int(round(anchor_top)),
             }
 
         eff_load = max(win_density, float(new_day_total))
         sev = _severity_for_density(eff_load, settings)
-        need_eff = float(qty) * per_cart
-        p_end = min(due_m, advance_effective_minutes(exec_date, gap_start, need_eff, cal, settings)) if need_eff <= eff_free else due_m
+        if need_eff <= eff_free + 1e-6:
+            p_start = max(gap_start, retreat_effective_minutes(exec_date, anchor_top, need_eff, cal, settings))
+        else:
+            p_start = gap_start
+        p_end = anchor_top
 
         if sev == "red":
             return {
                 "status": "red_agree",
-                "reason": f"НАДО СОГЛАСОВАТЬ! В окно {fmt_hhmm(gap_start)}–{fmt_hhmm(due_m)} норма ~{cap_green} шт., выбрано {qty} шт. (за день {new_day_total} шт.).",
+                "reason": f"НАДО СОГЛАСОВАТЬ! В окно {fmt_hhmm(gap_start)}–{fmt_hhmm(anchor_top)} норма ~{cap_green} шт., выбрано {qty} шт. (за день {new_day_total} шт.).",
                 "can_submit": True,
                 "needs_agree": True,
                 "cap_green": cap_green,
                 "cap_hard": cap_hard,
                 "day_total_after": new_day_total,
-                "place_start": int(round(gap_start)),
+                "place_start": int(round(p_start)),
                 "place_end": int(round(p_end)),
             }
         if sev == "orange":
             return {
                 "status": "orange",
-                "reason": f"Выше нормы (плотная загрузка): в окно {fmt_hhmm(gap_start)}–{fmt_hhmm(due_m)} норма ~{cap_green} шт., за день будет {new_day_total} шт.",
+                "reason": f"Выше нормы (плотная загрузка): участок {fmt_hhmm(p_start)} – {fmt_hhmm(p_end)} (норма окна ~{cap_green} шт., за день {new_day_total} шт.).",
                 "can_submit": True,
                 "needs_agree": False,
                 "cap_green": cap_green,
                 "cap_hard": cap_hard,
                 "day_total_after": new_day_total,
-                "place_start": int(round(gap_start)),
+                "place_start": int(round(p_start)),
                 "place_end": int(round(p_end)),
             }
         return {
             "status": "green",
-            "reason": f"Время свободно (норма): {fmt_hhmm(gap_start)} – {fmt_hhmm(p_end)} (готово к {fmt_hhmm(due_m)}).",
+            "reason": f"Время свободно (норма): {fmt_hhmm(p_start)} – {fmt_hhmm(p_end)} (готово к {fmt_hhmm(due_m)}).",
             "can_submit": True,
             "needs_agree": False,
             "cap_green": cap_green,
             "cap_hard": cap_hard,
             "day_total_after": new_day_total,
-            "place_start": int(round(gap_start)),
+            "place_start": int(round(p_start)),
             "place_end": int(round(p_end)),
         }
 
-    # Subcase B: No free gap before due_m (previous order already ends at due_m)
-    if same_due_blocks:
+    # Subcase B: No free gap below anchor_top
+    if same_due_chain:
         comb_eff = effective_minutes_between(exec_date, same_due_start, due_m, cal, settings)
         comb_qty = same_due_qty + qty
         comb_cap_green = interval_green_cartridges(exec_date, same_due_start, due_m, cal, settings)
@@ -1364,10 +1375,11 @@ def _evaluate_on_exec_date(
             "place_end": int(round(due_m)),
         }
 
-    # Another order with a different deadline already occupies up to due_m
+    # Another agreed order with a different deadline already occupies up to due_m
+    occ_lbl = f" «{prev_other['client']}»" if prev_other is not None else ""
     return {
         "status": "busy",
-        "reason": f"К {fmt_hhmm(due_m)} свободного окна нет — время уже занято согласованным заказом. Пересмотрите время.",
+        "reason": f"К {fmt_hhmm(due_m)} свободного окна нет — время уже занято согласованным заказом{occ_lbl}. Пересмотрите время.",
         "can_submit": False,
         "needs_agree": False,
         "cap_green": 0,

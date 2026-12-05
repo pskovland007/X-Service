@@ -890,6 +890,15 @@ class WorkloadBoardWidget(QWidget):
         ratio = max(0.0, min(1.0, (float(m) - ws) / span))
         return body_bottom - ratio * (body_bottom - body_top)
 
+    def _minute_for_y(self, y: float, body_top: float, body_bottom: float) -> int:
+        ws = float(self._settings.get("work_start_min", 540))
+        we = float(self._settings.get("work_end_min", 1080))
+        h = max(1.0, body_bottom - body_top)
+        ratio = max(0.0, min(1.0, (body_bottom - float(y)) / h))
+        raw_m = ws + ratio * (we - ws)
+        snapped = int(round(raw_m / 15.0) * 15)
+        return max(int(ws) + 15, min(int(we), snapped))
+
     def _layout_geometry(self) -> Tuple[float, float, float, float]:
         col_count = max(1, len(self._days))
         avail_w = max(200.0, float(self.width()) - self.AXIS_W - self.PAD_RIGHT - self.COL_GAP * (col_count - 1))
@@ -1130,8 +1139,12 @@ class WorkloadBoardWidget(QWidget):
         elif kind == "gap" and obj is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             q = int(obj.get("approx_qty") or 0)
+            gap_dur = float(obj["end_min"]) - float(obj["start_min"])
             t1, t2 = fmt_hhmm(obj["start_min"]), fmt_hhmm(obj["end_min"])
-            tip = f"Можно взять ~{q} шт. ({t1} – {t2})\nНажмите, чтобы добавить запись к {t2}"
+            if gap_dur <= 95.0:
+                tip = f"Можно взять ~{q} шт. ({t1} – {t2})\nНажмите, чтобы добавить запись к {t2}"
+            else:
+                tip = f"Можно взять ~{q} шт. ({t1} – {t2})\nНажмите на нужное время, чтобы добавить запись"
             QToolTip.showText(self.mapToGlobal(event.pos()), tip, self)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -1165,10 +1178,22 @@ class WorkloadBoardWidget(QWidget):
                 if kind == "order" and obj is not None:
                     self.entry_clicked.emit(str(obj.get("entry_uid") or ""))
                 elif kind == "gap" and obj is not None and d is not None:
-                    # Pass EXACT gap end time and capacity so dialog ALWAYS matches tooltip 1-to-1!
-                    gap_end_m = int(round(float(obj["end_min"])))
+                    g_start = float(obj["start_min"])
+                    g_end = float(obj["end_min"])
+                    gap_dur = g_end - g_start
                     cap_q = max(1, int(obj.get("approx_qty") or 5))
-                    self.free_slot_clicked.emit(d, gap_end_m, min(5, cap_q))
+                    if gap_dur <= 95.0:
+                        # Small/medium gap between orders: pick exact gap end so tooltip matches dialog 1-to-1
+                        picked_due = int(round(g_end))
+                        preset_q = min(5, cap_q)
+                    else:
+                        # Large open space (e.g. empty day): pick the 15-min slot right where the user clicked!
+                        _cw, _ct, body_top, body_bottom = self._layout_geometry()
+                        clicked_m = self._minute_for_y(event.pos().y(), body_top, body_bottom)
+                        min_usable = int(((int(round(g_start)) + 29) // 15) * 15)
+                        picked_due = max(min_usable, min(int(round(g_end)), clicked_m))
+                        preset_q = min(5, cap_q)
+                    self.free_slot_clicked.emit(d, picked_due, preset_q)
             event.accept()
             return
         super().mouseReleaseEvent(event)
