@@ -401,6 +401,10 @@ class SyncWorker(QThread):
                 except Exception:
                     pass
                 try:
+                    self.sheets.sync_workload_sheet(main_tbl, self.cache_db)
+                except Exception:
+                    pass
+                try:
                     self.sheets.sync_typo_services_sheet(main_tbl, self.cache_db)
                     self.sheets.sync_typo_orders_sheet(main_tbl, self.cache_db)
                     typo_synced = True
@@ -1235,6 +1239,7 @@ class MainWindow(QMainWindow):
         self._lan_chat.message_edited.connect(self._on_chat_message_edited)
         self._lan_chat.admin_profile_command.connect(self._on_admin_profile_command)
         self._lan_chat.arcade_score_received.connect(self._on_remote_arcade_score)
+        self._lan_chat.workload_event_received.connect(self._on_remote_workload_event)
         self._lan_chat.send_finished.connect(self._on_chat_send_finished)
         self._lan_chat.set_typo_file_resolver(self.typo_tab.resolve_local_file_for_peer)
         self._lan_chat.typo_event_received.connect(self._on_typo_remote_event)
@@ -3419,6 +3424,7 @@ class MainWindow(QMainWindow):
             if not self._base_app_icon.isNull():
                 win.setWindowIcon(self._base_app_icon)
             win.workload_changed.connect(self._refresh_workload_indicator)
+            win.entry_mutated.connect(self._on_local_workload_mutated)
             self._workload_window = win
         else:
             self._workload_window.refresh_board()
@@ -3430,6 +3436,39 @@ class MainWindow(QMainWindow):
         self._workload_window.show()
         self._workload_window.raise_()
         self._workload_window.activateWindow()
+
+    def _on_local_workload_mutated(self, entry: Dict[str, Any]) -> None:
+        self._refresh_workload_indicator()
+        if isinstance(entry, dict) and entry.get("entry_uid"):
+            if self._online_peers:
+                self._lan_chat.broadcast_workload_event_async(self._online_peers, entry)
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            try:
+                from app.workload_engine import WorkloadStore
+                WorkloadStore(self.cache_db).replace_pending_workload_sync(
+                    main_tbl["spreadsheet_id"], main_tbl["name"]
+                )
+                self._start_sync(only_flush_queue=True, silent=True)
+            except Exception:
+                pass
+
+    def _on_remote_workload_event(self, data: Dict[str, Any]) -> None:
+        sender_uid = str(data.get("sender_uid") or "").strip()
+        if sender_uid and sender_uid == str(self.config.get_user_id() or ""):
+            return
+        entry = data.get("entry")
+        if not isinstance(entry, dict) or not entry.get("entry_uid"):
+            return
+        try:
+            from app.workload_engine import WorkloadStore
+            changed = WorkloadStore(self.cache_db).upsert_remote_entry(entry)
+            if changed:
+                self._refresh_workload_indicator()
+                if self._workload_window is not None and self._workload_window.isVisible():
+                    self._workload_window.refresh_board()
+        except Exception:
+            pass
 
     def _open_arcade_dialog(self) -> None:
         if self._arcade_window is None:
@@ -3528,6 +3567,9 @@ class MainWindow(QMainWindow):
             )
             if self._arcade_window is not None and self._arcade_window.isVisible():
                 self._arcade_window.refresh_leaderboard()
+            self._refresh_workload_indicator()
+            if self._workload_window is not None and self._workload_window.isVisible():
+                self._workload_window.refresh_board()
 
     def _open_settings(self) -> None:
         from app.settings_dialog import SettingsDialog

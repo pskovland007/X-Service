@@ -70,6 +70,7 @@ class LanChatService(QObject):
     message_edited = Signal(dict)
     admin_profile_command = Signal(dict)
     arcade_score_received = Signal(dict)
+    workload_event_received = Signal(dict)
     send_finished = Signal(str, bool, str)  # msg_uid, ok, error_msg
     typo_event_received = Signal(dict)
     typo_file_downloaded = Signal(str, str, str, bool, str)  # order_uid, file_uid, local_path, ok, error
@@ -178,6 +179,15 @@ class LanChatService(QObject):
             if not isinstance(hdr, dict):
                 return
             app_tag = hdr.get("app")
+
+            # ---- Workshop Workload live office sync broadcast ----
+            if app_tag == "xservice_workload_event":
+                try:
+                    conn.sendall(b'{"ok":true}')
+                except Exception:
+                    pass
+                self.workload_event_received.emit(dict(hdr))
+                return
 
             # ---- X-Arcade live office high-score broadcast ----
             if app_tag == "xservice_arcade_score":
@@ -512,6 +522,51 @@ class LanChatService(QObject):
                     conn.sendall(chunk)
         except Exception:
             pass
+
+    def broadcast_workload_event_async(
+        self,
+        peers: List[Dict[str, Any]],
+        entry: Dict[str, Any],
+    ) -> None:
+        if not peers or not isinstance(entry, dict) or not entry.get("entry_uid"):
+            return
+        targets = []
+        for p in peers:
+            ip = str(p.get("ip") or "").strip()
+            port = int(p.get("chat_port") or DEFAULT_CHAT_PORT)
+            if ip and port > 0:
+                targets.append((ip, port))
+        if not targets:
+            return
+        packet = {
+            "app": "xservice_workload_event",
+            "sender_uid": self._uid,
+            "sender_name": self._name,
+            "entry": dict(entry),
+        }
+        hdr_bytes = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+
+        def _send_one(ip: str, port: int) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(2.0)
+                sock.connect((ip, port))
+                sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                sock.sendall(hdr_bytes)
+                try:
+                    sock.recv(64)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        for ip, port in targets:
+            threading.Thread(target=_send_one, args=(ip, port), name="LanWorkloadSync", daemon=True).start()
 
     def broadcast_arcade_score_async(
         self,

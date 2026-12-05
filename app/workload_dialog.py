@@ -2,13 +2,14 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QDate, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCalendarWidget,
-    QComboBox,
     QDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,7 +33,6 @@ from app.workload_engine import (
     check_slot_availability,
     compute_day_free_gaps,
     compute_schedule,
-    compute_today_load_summary,
     fmt_hhmm,
     format_date_long_ru,
     format_day_column_title,
@@ -157,13 +157,164 @@ class _DateJumpPopup(QDialog):
         self.accept()
 
 
+# ==================== COMPACT 2-CLICK GRID TIME PICKER (NO TALL DROPDOWN!) ====================
+class _CompactTimePopup(QDialog):
+    """Small, tidy hour+minute grid popup (~238x156 px) — replaces tall scrolling dropdowns."""
+
+    time_changed = Signal(int)  # minutes from midnight
+
+    def __init__(
+        self,
+        current_min: int,
+        start_hour: int = 9,
+        end_hour: int = 18,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("CompactTimePopup")
+        self.setStyleSheet(
+            "QDialog#CompactTimePopup { background: #FFFFFF; border: 1.5px solid #9DC0AC; border-radius: 9px; }"
+        )
+        self._start_h = max(6, int(start_hour))
+        self._end_h = max(self._start_h + 1, int(end_hour))
+        self._sel_h = max(self._start_h, min(self._end_h - 1, int(current_min) // 60))
+        raw_m = int(current_min) % 60
+        self._sel_m = min((0, 15, 30, 45), key=lambda x: abs(x - raw_m))
+        self._hour_btns: Dict[int, QPushButton] = {}
+        self._min_btns: Dict[int, QPushButton] = {}
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        lbl_h = QLabel("Часы")
+        lbl_h.setStyleSheet("QLabel { color: #566573; font-size: 8pt; font-weight: 700; background: transparent; border: none; }")
+        lay.addWidget(lbl_h)
+
+        h_grid = QGridLayout()
+        h_grid.setSpacing(4)
+        hours = list(range(self._start_h, self._end_h))
+        cols = 5
+        for idx, hr in enumerate(hours):
+            b = QPushButton(f"{hr:02d}")
+            b.setFixedSize(40, 27)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, h=hr: self._pick_hour(h))
+            self._hour_btns[hr] = b
+            h_grid.addWidget(b, idx // cols, idx % cols)
+        lay.addLayout(h_grid)
+
+        lbl_m = QLabel("Минуты")
+        lbl_m.setStyleSheet("QLabel { color: #566573; font-size: 8pt; font-weight: 700; background: transparent; border: none; }")
+        lay.addWidget(lbl_m)
+
+        m_row = QHBoxLayout()
+        m_row.setSpacing(5)
+        for mv in (0, 15, 30, 45):
+            b = QPushButton(f":{mv:02d}")
+            b.setFixedHeight(27)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, m=mv: self._pick_minute(m))
+            self._min_btns[mv] = b
+            m_row.addWidget(b, 1)
+        lay.addLayout(m_row)
+
+        self._refresh_styles()
+
+    def _refresh_styles(self) -> None:
+        sel_qss = (
+            "QPushButton { background: #198744; color: #FFFFFF; border: 1px solid #145A32; "
+            "border-radius: 5px; font-weight: 700; font-size: 9pt; }"
+        )
+        idle_qss = (
+            "QPushButton { background: #F2F7F4; color: #1C2833; border: 1px solid #C8D9CE; "
+            "border-radius: 5px; font-weight: 600; font-size: 9pt; }"
+            "QPushButton:hover { background: #DDF2E5; border-color: #198744; }"
+        )
+        for h, b in self._hour_btns.items():
+            b.setStyleSheet(sel_qss if h == self._sel_h else idle_qss)
+        for m, b in self._min_btns.items():
+            b.setStyleSheet(sel_qss if m == self._sel_m else idle_qss)
+
+    def _pick_hour(self, hr: int) -> None:
+        self._sel_h = hr
+        self._refresh_styles()
+        self.time_changed.emit(self._sel_h * 60 + self._sel_m)
+
+    def _pick_minute(self, mv: int) -> None:
+        self._sel_m = mv
+        self._refresh_styles()
+        self.time_changed.emit(self._sel_h * 60 + self._sel_m)
+        self.accept()
+
+
+class _CompactTimeButton(QPushButton):
+    """Clean button displaying 'HH:MM ▾' that opens _CompactTimePopup safely within screen geometry."""
+
+    time_changed = Signal(int)
+
+    def __init__(
+        self,
+        initial_min: int,
+        start_hour: int = 9,
+        end_hour: int = 18,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._start_h = start_hour
+        self._end_h = end_hour
+        self._minutes = int(initial_min)
+        self.setFixedHeight(28)
+        self.setFixedWidth(84)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QPushButton { background: #FFFFFF; color: #145A32; border: 1px solid #BDCAC2; "
+            "border-radius: 5px; font-weight: 700; font-size: 9.2pt; padding: 0 8px; }"
+            "QPushButton:hover { background: #F0F8F3; border-color: #198744; }"
+        )
+        self._update_label()
+        self.clicked.connect(self._open_popup)
+
+    def minutes(self) -> int:
+        return int(self._minutes)
+
+    def set_minutes(self, m: int, emit_signal: bool = False) -> None:
+        ws = self._start_h * 60
+        we = self._end_h * 60
+        self._minutes = max(ws, min(we - 5, int(m)))
+        self._update_label()
+        if emit_signal:
+            self.time_changed.emit(self._minutes)
+
+    def _update_label(self) -> None:
+        self.setText(f"{fmt_hhmm(self._minutes)} ▾")
+
+    def _open_popup(self) -> None:
+        pop = _CompactTimePopup(self._minutes, start_hour=self._start_h, end_hour=self._end_h, parent=self)
+        pop.time_changed.connect(lambda m: self.set_minutes(m, emit_signal=True))
+        pop.adjustSize()
+        gpos = self.mapToGlobal(QPoint(0, self.height() + 3))
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            x = min(gpos.x(), avail.right() - pop.width() - 8)
+            y = gpos.y()
+            if y + pop.height() > avail.bottom() - 8:
+                y = self.mapToGlobal(QPoint(0, 0)).y() - pop.height() - 3
+            pop.move(max(avail.left() + 8, x), max(avail.top() + 8, y))
+        else:
+            pop.move(gpos)
+        pop.exec()
+
+
 # ==================== SETTINGS DIALOG (Work hours, lunch -25%, norm min/cartridge) ====================
 class WorkloadSettingsDialog(QDialog):
     def __init__(self, settings: Dict[str, Any], parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._settings = dict(settings)
         self.setWindowTitle("Параметры расчёта загруженности")
-        self.setFixedWidth(390)
+        self.setFixedWidth(395)
         self.setObjectName("WorkloadSettingsDlg")
         self.setStyleSheet(
             "QDialog#WorkloadSettingsDlg { background: #F5F9F6; }"
@@ -220,7 +371,7 @@ class WorkloadSettingsDialog(QDialog):
         form.addRow("Снижение в обед (12–13, 14–15):", self.sp_lunch_drop)
         root.addWidget(card)
 
-        note = QLabel("Обеденные интервалы 12:00–13:00 и 14:00–15:00 учитываются автоматически в расчёте и не загромождают шкалу.")
+        note = QLabel("Один мастер выполняет одну партию клиента (1×), две партии могут идти параллельно. Обед 12–13 и 14–15 учитывается автоматически.")
         note.setWordWrap(True)
         note.setStyleSheet("QLabel { color: #566573; font-size: 8.3pt; background: transparent; border: none; }")
         root.addWidget(note)
@@ -255,13 +406,13 @@ class WorkloadSettingsDialog(QDialog):
         return dict(self._settings)
 
 
-# ==================== ADD / EDIT ENTRY DIALOG (Client + Qty + Time + Smart Free Slot Hint) ====================
+# ==================== ADD / EDIT ENTRY DIALOG (Client + Qty + Compact Time Picker + Smart Hint) ====================
 class WorkloadEntryDialog(QDialog):
     """
     Clean add/edit popup for a cartridge batch:
     - Client (LiveSearchBox from org catalog + Физ. лицо)
     - Quantity (QSpinBox + quick +1/+2/+5/+10)
-    - Date & Time with instant live conflict check + 1-click "Взять HH:MM" suggestion
+    - Date & Compact 2-click Time Picker + live 2-stream availability check & 1-click "Взять HH:MM"
     """
 
     def __init__(
@@ -309,7 +460,6 @@ class WorkloadEntryDialog(QDialog):
         form.setContentsMargins(14, 12, 14, 12)
         form.setSpacing(9)
 
-        # Client with LiveSearchBox
         self.client_box = LiveSearchBox(
             placeholder="Организация или Физ. лицо...",
             pinned_items=[FL_DISPLAY],
@@ -325,7 +475,6 @@ class WorkloadEntryDialog(QDialog):
             self.client_box.setText(FL_DISPLAY if is_individual_client(cl) else cl)
         form.addRow("Клиент:", self.client_box)
 
-        # Quantity + quick buttons
         qty_row = QHBoxLayout()
         qty_row.setSpacing(5)
         self.sp_qty = QSpinBox()
@@ -351,7 +500,6 @@ class WorkloadEntryDialog(QDialog):
         qty_row.addStretch(1)
         form.addRow("Количество:", qty_row)
 
-        # Date + Start time
         dt_row = QHBoxLayout()
         dt_row.setSpacing(6)
         self.btn_date = QPushButton(format_date_long_ru(self._selected_date))
@@ -365,29 +513,16 @@ class WorkloadEntryDialog(QDialog):
         )
         self.btn_date.clicked.connect(self._open_date_popup)
 
-        self.time_combo = QComboBox()
-        self.time_combo.setFixedHeight(28)
-        self.time_combo.setFixedWidth(84)
-        ws = int(self._settings["work_start_min"])
-        we = int(self._settings["work_end_min"])
-        # Populate 15-min steps (and ensure exact initial_min is present if custom)
-        slots = list(range(ws, we, 15))
-        init_clamped = max(ws, min(we - 5, int(initial_min)))
-        if init_clamped not in slots:
-            slots.append(init_clamped)
-            slots.sort()
-        for m in slots:
-            self.time_combo.addItem(fmt_hhmm(m), m)
-        idx = self.time_combo.findData(init_clamped)
-        self.time_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.time_combo.currentIndexChanged.connect(lambda _i: self._recompute_hint())
+        ws_h = int(self._settings["work_start_min"]) // 60
+        we_h = int(self._settings["work_end_min"]) // 60
+        self.time_btn = _CompactTimeButton(initial_min, start_hour=ws_h, end_hour=we_h)
+        self.time_btn.time_changed.connect(lambda _m: self._recompute_hint())
 
         dt_row.addWidget(self.btn_date, 1)
         dt_row.addWidget(QLabel("с:"))
-        dt_row.addWidget(self.time_combo)
+        dt_row.addWidget(self.time_btn)
         form.addRow("Дата и время:", dt_row)
 
-        # Optional short comment
         self.ed_comment = QLineEdit(str(self._edit_entry.get("comment") or "") if self._edit_entry else "")
         self.ed_comment.setFixedHeight(28)
         self.ed_comment.setPlaceholderText("Необязательно (например: цветные, с ремонтом)...")
@@ -395,7 +530,6 @@ class WorkloadEntryDialog(QDialog):
 
         root.addWidget(card)
 
-        # Live availability / conflict hint bar
         self.hint_frame = QFrame()
         self.hint_frame.setObjectName("SlotHintFrame")
         h_lay = QHBoxLayout(self.hint_frame)
@@ -417,7 +551,6 @@ class WorkloadEntryDialog(QDialog):
         h_lay.addWidget(self.btn_take_slot)
         root.addWidget(self.hint_frame)
 
-        # Bottom buttons
         btns = QHBoxLayout()
         btns.setSpacing(8)
         if self._edit_entry:
@@ -456,24 +589,14 @@ class WorkloadEntryDialog(QDialog):
         self.btn_date.setText(format_date_long_ru(d))
         self._recompute_hint()
 
-    def _set_time_minutes(self, m: int) -> None:
-        ws = int(self._settings["work_start_min"])
-        we = int(self._settings["work_end_min"])
-        clamped = max(ws, min(we - 5, int(m)))
-        idx = self.time_combo.findData(clamped)
-        if idx < 0:
-            self.time_combo.addItem(fmt_hhmm(clamped), clamped)
-            idx = self.time_combo.count() - 1
-        self.time_combo.setCurrentIndex(idx)
-
     def _apply_suggested_slot(self) -> None:
         self._selected_date = self._suggested_date
         self.btn_date.setText(format_date_long_ru(self._selected_date))
-        self._set_time_minutes(self._suggested_min)
+        self.time_btn.set_minutes(self._suggested_min, emit_signal=False)
         self._recompute_hint()
 
     def _recompute_hint(self) -> None:
-        cur_min = int(self.time_combo.currentData() or self._settings["work_start_min"])
+        cur_min = self.time_btn.minutes()
         qty = int(self.sp_qty.value())
         info = check_slot_availability(
             req_date=self._selected_date,
@@ -515,7 +638,7 @@ class WorkloadEntryDialog(QDialog):
                 self.hint_lbl.setStyleSheet(
                     "QLabel { color: #922B21; font-size: 8.5pt; font-weight: 600; background: transparent; border: none; }"
                 )
-                self.hint_lbl.setText(f"Время свободно, но партия перейдёт на следующий день ({end_txt}).")
+                self.hint_lbl.setText(f"Мастер свободен, но партия перейдёт на следующий день ({end_txt}).")
             else:
                 self.hint_frame.setStyleSheet(
                     "QFrame#SlotHintFrame { background: #EAFAF1; border: 1px solid #82E0AA; border-radius: 7px; }"
@@ -523,7 +646,7 @@ class WorkloadEntryDialog(QDialog):
                 self.hint_lbl.setStyleSheet(
                     "QLabel { color: #145A32; font-size: 8.5pt; font-weight: 600; background: transparent; border: none; }"
                 )
-                self.hint_lbl.setText(f"Время свободно: займёт {fmt_hhmm(cur_min)} – {fmt_hhmm(end_m)}.")
+                self.hint_lbl.setText(f"Время свободно (1 мастер): займёт {fmt_hhmm(cur_min)} – {fmt_hhmm(end_m)}.")
             self.btn_take_slot.setVisible(False)
 
     def _on_delete(self) -> None:
@@ -545,7 +668,7 @@ class WorkloadEntryDialog(QDialog):
             raw_cl = FL_DISPLAY
         self._final_client = raw_cl
         self._final_qty = int(self.sp_qty.value())
-        self._final_min = int(self.time_combo.currentData() or self._settings["work_start_min"])
+        self._final_min = self.time_btn.minutes()
         self._final_comment = self.ed_comment.text().strip()
         self.accept()
 
@@ -559,16 +682,15 @@ class WorkloadEntryDialog(QDialog):
         }
 
 
-# ==================== 5-DAY VERTICAL WORKLOAD BOARD (QPainter) ====================
+# ==================== 5-DAY VERTICAL "ЦЕЛЬНЫЙ СТАКАН" BOARD (QPainter) ====================
 class WorkloadBoardWidget(QWidget):
     """
-    Minimalist 5-day vertical workload canvas (QPainter):
+    Minimalist 5-day vertical "цельный стакан" workload canvas (QPainter):
     - Left time axis: 09:00 at bottom -> 18:00 at top
-    - 5 clean vertical day cards (Today on left by default, or selected date centered)
-    - Past time rendered as a neat rounded grey card block (matching order blocks) + thin "Сейчас" line
-    - White free gaps have ZERO text; hover shows tooltip "Можно взять ~N шт. (HH:MM–HH:MM)"
-    - Order blocks colored green (normal), orange (tight), red (overload/overflow)
-    - Click white gap -> add at that slot; click order block -> edit/delete; drag horizontally or scroll -> pan days
+    - 5 full-width vertical day cards (no master column split!)
+    - Past time rendered as a matching rounded grey block card + crimson "Сейчас" line
+    - White free space has zero text; hover shows tooltip "Можно взять ~N шт. (HH:MM–HH:MM)"
+    - Order blocks show exact real 1-master execution time on hover, click to edit/delete
     """
 
     free_slot_clicked = Signal(object, int)  # date, start_min
@@ -594,13 +716,11 @@ class WorkloadBoardWidget(QWidget):
         self._cal: Optional[ProductionCalendarCache] = None
         self._settings: Dict[str, Any] = {}
 
-        # Hit-test caches rebuilt on every paint
         self._order_hit_rects: List[Tuple[QRectF, Dict[str, Any], date]] = []
         self._gap_hit_rects: List[Tuple[QRectF, Dict[str, Any], date]] = []
         self._hover_gap_key: Optional[Tuple[date, float]] = None
         self._hover_entry_uid: str = ""
 
-        # Drag-to-pan state
         self._drag_start_x: Optional[int] = None
         self._drag_accum_x: float = 0.0
         self._did_pan_drag: bool = False
@@ -630,7 +750,6 @@ class WorkloadBoardWidget(QWidget):
         we = float(self._settings.get("work_end_min", 1080))
         span = max(60.0, we - ws)
         ratio = max(0.0, min(1.0, (float(m) - ws) / span))
-        # Bottom = 09:00, Top = 18:00
         return body_bottom - ratio * (body_bottom - body_top)
 
     def _minute_for_y(self, y: float, body_top: float, body_bottom: float) -> int:
@@ -670,7 +789,6 @@ class WorkloadBoardWidget(QWidget):
         now_dt = datetime.now()
         now_m = now_dt.hour * 60.0 + now_dt.minute
 
-        # 1. Left vertical time axis (09:00 bottom -> 18:00 top)
         axis_x = float(self.AXIS_W) - 8.0
         p.setPen(QPen(QColor("#8AA396"), 1.2))
         p.drawLine(QPointF(axis_x, body_top), QPointF(axis_x, body_bottom))
@@ -685,13 +803,11 @@ class WorkloadBoardWidget(QWidget):
             p.drawLine(QPointF(axis_x - 5.0, y), QPointF(axis_x, y))
             p.setPen(QColor("#3E564A"))
             p.drawText(QRectF(2, y - 9, axis_x - 9, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{hr:02d}:00")
-            # Half-hour minor tick
             if hr < end_hr:
                 y_half = self._y_for_minute(hr * 60.0 + 30.0, body_top, body_bottom)
                 p.setPen(QPen(QColor("#B6C9BF"), 1.0))
                 p.drawLine(QPointF(axis_x - 3.0, y_half), QPointF(axis_x, y_half))
 
-        # 2. Five vertical day cards
         card_h = (body_bottom + 6.0) - card_top
         f_hdr = QFont("Segoe UI", 9.5)
         f_hdr.setBold(True)
@@ -713,14 +829,12 @@ class WorkloadBoardWidget(QWidget):
             is_today = (d == today)
             is_center_hi = (self._center_highlight_date is not None and d == self._center_highlight_date)
 
-            # Card outer white shell
             border_col = QColor("#198744") if (is_today or is_center_hi) else QColor("#C6D8CE")
             border_w = 1.6 if (is_today or is_center_hi) else 1.2
             p.setPen(QPen(border_col, border_w))
             p.setBrush(QColor("#FFFFFF"))
             p.drawRoundedRect(card_rect, 9, 9)
 
-            # Header strip
             hdr_rect = QRectF(cx + 0.8, card_top + 0.8, col_w - 1.6, self.HEADER_H)
             hdr_bg = QColor("#D5E9DC") if is_today else (QColor("#DFEFE5") if is_center_hi else QColor("#EBF3EE"))
             p.setPen(Qt.PenStyle.NoPen)
@@ -738,7 +852,6 @@ class WorkloadBoardWidget(QWidget):
                 title_txt += " · сокр."
             p.drawText(hdr_rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, title_txt)
 
-            # Subtle horizontal hour guide lines inside card
             p.setPen(QPen(QColor("#F0F5F2"), 1.0))
             for hr in range(start_hr + 1, end_hr):
                 gy = self._y_for_minute(hr * 60.0, body_top, body_bottom)
@@ -747,7 +860,6 @@ class WorkloadBoardWidget(QWidget):
             inner_x = cx + 6.0
             inner_w = max(20.0, col_w - 12.0)
 
-            # Shortened pre-holiday top cap (subtle pale tint above 17:00)
             if self._cal is not None and self._cal.is_short_day(d):
                 p_segs = build_day_power_segments(d, self._cal, self._settings)
                 if p_segs and p_segs[-1][1] < we:
@@ -757,7 +869,6 @@ class WorkloadBoardWidget(QWidget):
                         p.setBrush(QColor("#F4F6F5"))
                         p.drawRoundedRect(QRectF(inner_x, body_top, inner_w, y_cut - body_top - 2), 6, 6)
 
-            # 2a. Free white gaps (invisible normally, soft tint ONLY on hover!)
             for gap in self._gaps_by_date.get(d, []):
                 y_bot = self._y_for_minute(gap["start_min"], body_top, body_bottom)
                 y_top = self._y_for_minute(gap["end_min"], body_top, body_bottom)
@@ -770,7 +881,6 @@ class WorkloadBoardWidget(QWidget):
                         p.setBrush(QColor("#F2FBF5"))
                         p.drawRoundedRect(grect, 6, 6)
 
-            # 2b. Past time block on Today (styled as the EXACT SAME rounded block card as green/orange!)
             if is_today and now_m > ws + 1.0:
                 clamped_now = min(float(we), now_m)
                 y_bot = self._y_for_minute(ws, body_top, body_bottom)
@@ -782,7 +892,6 @@ class WorkloadBoardWidget(QWidget):
                     p.setBrush(QColor("#CFD7D3"))
                     p.drawRoundedRect(past_rect, 7, 7)
 
-            # 2c. Scheduled order blocks
             for seg in self._segments_by_date.get(d, []):
                 y_bot = self._y_for_minute(seg["start_min"], body_top, body_bottom)
                 y_top = self._y_for_minute(seg["end_min"], body_top, body_bottom)
@@ -790,7 +899,8 @@ class WorkloadBoardWidget(QWidget):
                 brect = QRectF(inner_x, y_top + 1.5, inner_w, bh)
                 self._order_hit_rects.append((brect, seg, d))
 
-                is_past_blk = (d < today) or (is_today and float(seg["end_min"]) <= now_m)
+                real_end = float(seg.get("real_end_min", seg["end_min"]))
+                is_past_blk = (d < today) or (is_today and real_end <= now_m)
                 if is_past_blk:
                     bg_hex, bd_hex = "#A5B2AC", "#8E9C96"
                 else:
@@ -802,7 +912,6 @@ class WorkloadBoardWidget(QWidget):
                 p.setBrush(fill_c)
                 p.drawRoundedRect(brect, 7, 7)
 
-                # Crisp label inside block
                 qty_disp = seg["qty_part"] if (seg.get("is_continuation") or seg.get("is_continued_next")) else seg["qty_total"]
                 prefix = "↳ " if seg.get("is_continuation") else ""
                 suffix = " →" if seg.get("is_continued_next") else ""
@@ -823,7 +932,6 @@ class WorkloadBoardWidget(QWidget):
                 elif bh >= 16.0:
                     p.drawText(brect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
-            # 2d. Thin crimson "Сейчас (HH:MM)" line on Today
             if is_today and ws <= now_m <= we:
                 y_now = self._y_for_minute(now_m, body_top, body_bottom)
                 p.setPen(QPen(QColor("#D94A4A"), 2.0))
@@ -836,7 +944,6 @@ class WorkloadBoardWidget(QWidget):
                 p.setFont(f_now)
                 fm_n = QFontMetrics(f_now)
                 tw = fm_n.horizontalAdvance(now_tag) + 10
-                # Place badge cleanly above or below the line so it never clips
                 badge_y = y_now + 3.0 if (y_now + 20.0 <= body_bottom) else (y_now - 18.0)
                 tag_rect = QRectF(inner_x + 2, badge_y, min(inner_w - 4, tw), 16.0)
                 p.setBrush(QColor(255, 255, 255, 225))
@@ -881,9 +988,11 @@ class WorkloadBoardWidget(QWidget):
 
         if kind == "order" and obj is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+            rs = float(obj.get("real_start_min", obj["start_min"]))
+            re_m = float(obj.get("real_end_min", obj["end_min"]))
             lines = [
                 f"{obj['client']} — {obj['qty_total']} шт.",
-                f"Время: {fmt_hhmm(obj['start_min'])} – {fmt_hhmm(obj['end_min'])}",
+                f"Выполнение (1 мастер): {fmt_hhmm(rs)} – {fmt_hhmm(re_m)}",
             ]
             if obj.get("is_continued_next"):
                 lines.append("Часть партии переносится на следующий рабочий день")
@@ -937,7 +1046,6 @@ class WorkloadBoardWidget(QWidget):
                 elif kind == "gap" and obj is not None and d is not None:
                     _cw, _ct, body_top, body_bottom = self._layout_geometry()
                     clicked_m = self._minute_for_y(event.pos().y(), body_top, body_bottom)
-                    # Snap safely inside the clicked free gap
                     lo = int(round(float(obj["start_min"])))
                     hi = max(lo, int(round(float(obj["end_min"]))) - 15)
                     snapped = max(lo, min(hi, clicked_m))
@@ -959,13 +1067,14 @@ class WorkloadBoardWidget(QWidget):
 class WorkloadDialog(QDialog):
     """
     Calm, minimalist workshop load board («Загруженность мастерской»):
-    - 5 vertical workday columns (Today on left by default; picking a calendar date centers it 2+1+2)
+    - 5 vertical workday columns ("цельный стакан"), Today on left by default or picked date centered (2+1+2)
+    - Inside math: 2 independent nameless master streams (1 client = 1 master), -25% lunch speed (12-13 & 14-15)
     - Official RU production calendar (isdayoff.ru cached locally) skips weekends & holidays automatically
-    - Lunch speed reduction (-25% at 12:00-13:00 & 14:00-15:00) applied silently in math
-    - Purely informative: click white area or "+ Добавить" to place orders; click block to edit/delete
+    - Full Stage 2 sync: emits entry_mutated(dict) for instant LAN broadcast & Google Sheet _Загруженность sync
     """
 
     workload_changed = Signal()
+    entry_mutated = Signal(dict)
 
     def __init__(
         self,
@@ -982,7 +1091,6 @@ class WorkloadDialog(QDialog):
         self._entries: List[Dict[str, Any]] = []
         self._cal_worker: Optional[CalendarFetchThread] = None
 
-        # View state: anchor_mode='left' (Today on left) or 'center' (picked date in middle, 2+1+2)
         self._anchor_mode: str = "left"
         self._anchor_date: date = self._cal.next_workday(date.today(), include_self=True)
 
@@ -1011,7 +1119,6 @@ class WorkloadDialog(QDialog):
         self.refresh_board()
         self._fetch_calendar_background(force=False)
 
-        # Keep "Сейчас" line smoothly up-to-date every 60 seconds
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(60_000)
         self._clock_timer.timeout.connect(self._on_clock_tick)
@@ -1022,7 +1129,6 @@ class WorkloadDialog(QDialog):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
 
-        # ---- Top Bar ----
         top = QHBoxLayout()
         top.setSpacing(8)
 
@@ -1033,7 +1139,6 @@ class WorkloadDialog(QDialog):
         top.addWidget(lbl_title)
         top.addStretch(1)
 
-        # Center date + calendar + arrows cluster
         self.btn_date_jump = QPushButton("")
         self.btn_date_jump.setIcon(_make_calendar_icon(16))
         self.btn_date_jump.setIconSize(QSize(16, 16))
@@ -1109,7 +1214,6 @@ class WorkloadDialog(QDialog):
         top.addWidget(self.btn_add)
         root.addLayout(top)
 
-        # ---- Main Board Area with Subtle Side Pan Chevrons ----
         mid = QHBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(2)
@@ -1164,7 +1268,6 @@ class WorkloadDialog(QDialog):
     def refresh_board(self) -> None:
         today = date.today()
         vis_days = self._visible_days()
-        # Load entries from a generous window around visible dates so multi-day overflows are always exact
         min_d = min(vis_days[0], today) - timedelta(days=14)
         max_d = max(vis_days[-1], today) + timedelta(days=21)
         self._entries = self._store.list_entries(min_date=min_d, max_date=max_d)
@@ -1257,7 +1360,7 @@ class WorkloadDialog(QDialog):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             p = dlg.result_payload()
-            self._store.add_entry(
+            saved = self._store.add_entry(
                 work_date=p["work_date"],
                 start_min=p["start_min"],
                 client=p["client"],
@@ -1266,6 +1369,8 @@ class WorkloadDialog(QDialog):
             )
             self.refresh_board()
             self.workload_changed.emit()
+            if saved:
+                self.entry_mutated.emit(saved)
 
     def _on_free_slot_clicked(self, d: date, start_min: int) -> None:
         self._open_add_dialog(preset_date=d, preset_min=start_min)
@@ -1287,11 +1392,12 @@ class WorkloadDialog(QDialog):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            mutated = None
             if dlg.deleted_requested:
-                self._store.delete_entry(entry_uid)
+                mutated = self._store.delete_entry(entry_uid)
             else:
                 p = dlg.result_payload()
-                self._store.update_entry(
+                mutated = self._store.update_entry(
                     entry_uid=entry_uid,
                     work_date=p["work_date"],
                     start_min=p["start_min"],
@@ -1301,6 +1407,8 @@ class WorkloadDialog(QDialog):
                 )
             self.refresh_board()
             self.workload_changed.emit()
+            if mutated:
+                self.entry_mutated.emit(mutated)
 
     def closeEvent(self, event) -> None:
         if self._cal_worker is not None and self._cal_worker.isRunning():

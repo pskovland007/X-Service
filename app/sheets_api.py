@@ -101,7 +101,7 @@ PRICE_HEADERS = [
 SERVICE_SHEETS = {
     "Настройки", "Справочники", "Прайс", "Отчёты",
     DETAILS_SHEET_NAME, COUNTER_SHEET_NAME,
-    "_История", "_Профили", "_Рекорды", "Типография", "Типография_Услуги",
+    "_История", "_Профили", "_Рекорды", "_Загруженность", "Типография", "Типография_Услуги",
 }
 
 WEAR_TEXT_MAP = {
@@ -1609,6 +1609,135 @@ class SheetsClient:
             )
         return cache_db.merge_remote_arcade_scores(parsed)
 
+    WORKLOAD_SHEET_NAME = "_Загруженность"
+    WORKLOAD_HEADERS = [
+        "entry_uid",
+        "work_date",
+        "start_min",
+        "client",
+        "qty",
+        "comment",
+        "created_at",
+        "updated_at",
+        "updated_ts",
+        "deleted",
+    ]
+
+    def ensure_workload_sheet(self, sh: Any) -> Any:
+        try:
+            return _retry_on_quota(lambda: sh.worksheet(self.WORKLOAD_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=self.WORKLOAD_SHEET_NAME, rows=400, cols=len(self.WORKLOAD_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:J1",
+                    values=[self.WORKLOAD_HEADERS],
+                    value_input_option="RAW",
+                )
+            )
+            return ws
+
+    @staticmethod
+    def _parse_workload_rows(values: List[List[str]]) -> List[Dict[str, Any]]:
+        parsed: List[Dict[str, Any]] = []
+        for row in values:
+            padded = list(row) + [""] * max(0, 10 - len(row))
+            uid = padded[0].strip()
+            wdate = padded[1].strip()
+            if not uid or not wdate:
+                continue
+            try:
+                smin = int(re.sub(r"[^0-9]", "", padded[2]) or "540")
+            except ValueError:
+                smin = 540
+            try:
+                qty = max(1, int(re.sub(r"[^0-9]", "", padded[4]) or "1"))
+            except ValueError:
+                qty = 1
+            try:
+                uts = float(padded[8].strip() or "0")
+            except ValueError:
+                uts = 0.0
+            parsed.append(
+                {
+                    "entry_uid": uid,
+                    "work_date": wdate,
+                    "start_min": smin,
+                    "client": padded[3].strip() or "Физ. лицо",
+                    "qty": qty,
+                    "comment": padded[5].strip(),
+                    "created_at": padded[6].strip(),
+                    "updated_at": padded[7].strip(),
+                    "updated_ts": uts,
+                    "deleted": 1 if padded[9].strip().lower() in ("1", "да", "true", "yes") else 0,
+                }
+            )
+        return parsed
+
+    def push_workload_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        from app.workload_engine import WorkloadStore
+
+        if not main_table:
+            return 0
+        with self._lock:
+            store = WorkloadStore(cache_db)
+            sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+            ws = self.ensure_workload_sheet(sh)
+
+            # Pre-merge remote changes so parallel edits across PCs never overwrite each other
+            try:
+                rem_vals = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+                if rem_vals:
+                    rem_parsed = self._parse_workload_rows(rem_vals)
+                    if rem_parsed:
+                        store.merge_remote_entries(rem_parsed)
+            except Exception as merge_exc:
+                _LOG.warning("Не удалось предварительно слить _Загруженность перед выгрузкой: %s", merge_exc)
+
+            entries = store.list_all_for_sync(limit=500)
+            rows_out: List[List[Any]] = [self.WORKLOAD_HEADERS]
+            for e in entries:
+                rows_out.append(
+                    [
+                        str(e.get("entry_uid") or ""),
+                        str(e.get("work_date") or ""),
+                        str(int(e.get("start_min") or 540)),
+                        str(e.get("client") or "Физ. лицо"),
+                        str(max(1, int(e.get("qty") or 1))),
+                        str(e.get("comment") or ""),
+                        str(e.get("created_at") or ""),
+                        str(e.get("updated_at") or ""),
+                        str(float(e.get("updated_ts") or 0.0)),
+                        "1" if e.get("deleted") else "",
+                    ]
+                )
+            needed = max(len(rows_out) + 40, 150)
+            if ws.row_count < needed:
+                _retry_on_quota(lambda: ws.resize(rows=needed, cols=len(self.WORKLOAD_HEADERS)))
+            self._safe_overwrite_sheet_table(ws, "J", rows_out, value_input_option="RAW")
+            return len(entries)
+
+    def sync_workload_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
+        from app.workload_engine import WorkloadStore
+
+        if not main_table:
+            return 0
+        store = WorkloadStore(cache_db)
+        if store.has_pending_workload_sync():
+            return 0
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet(self.WORKLOAD_SHEET_NAME))
+        except _get_gspread().WorksheetNotFound:
+            return 0
+        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            return 0
+        parsed = self._parse_workload_rows(values)
+        return store.merge_remote_entries(parsed)
+
     AUDIT_SHEET_NAME = "_История"
     AUDIT_HEADERS = [
         "event_uid",
@@ -2484,6 +2613,9 @@ class SheetsClient:
                 elif op_type == "upsert_arcade_score":
                     main_tbl = self.config.get_main_table() or tbl
                     self.upsert_remote_arcade_score(main_tbl, payload)
+                elif op_type == "sync_workload":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.push_workload_sheet(main_tbl, cache_db)
                 elif op_type == "sync_typo_orders":
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_typo_orders_sheet(main_tbl, cache_db)
