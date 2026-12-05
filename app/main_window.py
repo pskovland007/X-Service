@@ -739,6 +739,32 @@ def _make_header_gamepad_icon(size: int = 18) -> QIcon:
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
+def _make_header_workload_icon(size: int = 16, status_key: str = "green") -> QIcon:
+    """Compact 3-bar chart icon with a status indicator dot (green/orange/red) for the top header."""
+    S = max(32, int(size) * 2)
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(S / 100.0, S / 100.0)
+
+    dot_map = {"green": "#2ECC71", "orange": "#F39C12", "red": "#E74C3C"}
+    dot_col = QColor(dot_map.get(status_key, "#2ECC71"))
+
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#145A32"))
+    p.drawRoundedRect(QRectF(12, 52, 18, 36), 5, 5)
+    p.drawRoundedRect(QRectF(38, 34, 18, 54), 5, 5)
+    p.drawRoundedRect(QRectF(64, 20, 18, 68), 5, 5)
+
+    p.setBrush(dot_col)
+    p.setPen(QPen(QColor("#FFFFFF"), 4.0))
+    p.drawEllipse(QPointF(80, 22), 14, 14)
+
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
 class _SilentTrayToast(QFrame):
     """
     Completely silent branded notification popup anchored near the taskbar clock.
@@ -1097,6 +1123,7 @@ class MainWindow(QMainWindow):
         self._last_tab_bar_visual_sig: Tuple[str, str, str, int] = ('', '', '', 0)
         self._motivation_card: Optional[_MotivationCard] = None
         self._arcade_window: Optional[Any] = None
+        self._workload_window: Optional[Any] = None
         self._last_file_sync_ts: Dict[str, float] = {}
         self._pending_sync_target: str = ""
         self._pending_sync_targets: List[str] = []
@@ -1180,6 +1207,7 @@ class MainWindow(QMainWindow):
         self._backup_timer.timeout.connect(self._trigger_daily_backup)
         self._backup_timer.start(4 * 60 * 60 * 1000)
         QTimer.singleShot(4500, self._trigger_daily_backup)
+        QTimer.singleShot(1800, self._refresh_workload_indicator)
 
         # Random motivational notifications (2–3 times per workday, silent & non-intrusive)
         self._motivation_plan_date: str = ""
@@ -1336,6 +1364,21 @@ class MainWindow(QMainWindow):
         hdr_lay.addWidget(self.online_avatars_host)
 
         hdr_lay.addStretch()
+
+        self.btn_workload = QPushButton("Загруженность")
+        self.btn_workload.setObjectName("HeaderWorkloadBtn")
+        self.btn_workload.setIcon(_make_header_workload_icon(16, "green"))
+        self.btn_workload.setIconSize(QSize(16, 16))
+        self.btn_workload.setFixedHeight(28)
+        self.btn_workload.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_workload.setToolTip("Загруженность мастерской на 5 рабочих дней")
+        self.btn_workload.setStyleSheet(
+            "QPushButton#HeaderWorkloadBtn { background: #FFFFFF; color: #145A32; border: 1px solid #C8D6CE; "
+            "border-radius: 6px; padding: 0 10px; font-weight: 600; }"
+            "QPushButton#HeaderWorkloadBtn:hover { background: #EAFAF1; border-color: #198744; }"
+        )
+        self.btn_workload.clicked.connect(self._open_workload_dialog)
+        hdr_lay.addWidget(self.btn_workload)
 
         self.btn_arcade = QToolButton()
         self.btn_arcade.setIcon(_make_header_gamepad_icon(18))
@@ -3331,6 +3374,63 @@ class MainWindow(QMainWindow):
 
         self._update_unread_indicators(unread_map)
 
+    def _refresh_workload_indicator(self) -> None:
+        try:
+            from datetime import date as _dt_date, timedelta as _td
+            from app.workload_engine import (
+                ProductionCalendarCache,
+                WorkloadStore,
+                compute_today_load_summary,
+                load_workload_settings,
+            )
+            cal = ProductionCalendarCache(self.cache_db)
+            store = WorkloadStore(self.cache_db)
+            st = load_workload_settings(self.config)
+            today_d = _dt_date.today()
+            entries = store.list_entries(min_date=today_d - _td(days=10), max_date=today_d + _td(days=10))
+            pct, key = compute_today_load_summary(entries, cal, st)
+            self.btn_workload.setIcon(_make_header_workload_icon(16, key))
+            if key == "red":
+                self.btn_workload.setStyleSheet(
+                    "QPushButton#HeaderWorkloadBtn { background: #FDEDEC; color: #922B21; border: 1px solid #F5B7B1; "
+                    "border-radius: 6px; padding: 0 10px; font-weight: 600; }"
+                    "QPushButton#HeaderWorkloadBtn:hover { background: #FADBD8; border-color: #E74C3C; }"
+                )
+            elif key == "orange":
+                self.btn_workload.setStyleSheet(
+                    "QPushButton#HeaderWorkloadBtn { background: #FEF5E7; color: #9A5B06; border: 1px solid #F5B041; "
+                    "border-radius: 6px; padding: 0 10px; font-weight: 600; }"
+                    "QPushButton#HeaderWorkloadBtn:hover { background: #FDEBD0; border-color: #E67E22; }"
+                )
+            else:
+                self.btn_workload.setStyleSheet(
+                    "QPushButton#HeaderWorkloadBtn { background: #FFFFFF; color: #145A32; border: 1px solid #C8D6CE; "
+                    "border-radius: 6px; padding: 0 10px; font-weight: 600; }"
+                    "QPushButton#HeaderWorkloadBtn:hover { background: #EAFAF1; border-color: #198744; }"
+                )
+            self.btn_workload.setToolTip(f"Загруженность мастерской (сегодня: {pct}%)")
+        except Exception:
+            pass
+
+    def _open_workload_dialog(self) -> None:
+        if self._workload_window is None:
+            from app.workload_dialog import WorkloadDialog
+            win = WorkloadDialog(self.config, self.cache_db, parent=None)
+            if not self._base_app_icon.isNull():
+                win.setWindowIcon(self._base_app_icon)
+            win.workload_changed.connect(self._refresh_workload_indicator)
+            self._workload_window = win
+        else:
+            self._workload_window.refresh_board()
+
+        if self._workload_window.isMinimized():
+            self._workload_window.setWindowState(
+                self._workload_window.windowState() & ~Qt.WindowState.WindowMinimized
+            )
+        self._workload_window.show()
+        self._workload_window.raise_()
+        self._workload_window.activateWindow()
+
     def _open_arcade_dialog(self) -> None:
         if self._arcade_window is None:
             from app.arcade_dialog import ArcadeDialog
@@ -4407,6 +4507,11 @@ class MainWindow(QMainWindow):
         if self._arcade_window is not None:
             try:
                 self._arcade_window.close()
+            except Exception:
+                pass
+        if self._workload_window is not None:
+            try:
+                self._workload_window.close()
             except Exception:
                 pass
         if self._tray_icon is not None:
