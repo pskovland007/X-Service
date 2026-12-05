@@ -1390,7 +1390,7 @@ class MainWindow(QMainWindow):
         self.btn_arcade.setIconSize(QSize(18, 18))
         self.btn_arcade.setFixedSize(32, 28)
         self.btn_arcade.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_arcade.setToolTip("X-Arcade — Тетрис, Змейка, Арканоид и таблица рекордов офиса")
+        self.btn_arcade.setToolTip("X-Arcade — Тетрис, Змейка, Арканоид, 2048, Космос, Пакман и рекорды офиса")
         self.btn_arcade.setStyleSheet(
             "QToolButton { background: #FFFFFF; border: 1px solid #C8D6CE; border-radius: 6px; }"
             "QToolButton:hover { background: #EAFAF1; border-color: #198744; }"
@@ -3499,7 +3499,7 @@ class MainWindow(QMainWindow):
         else:
             base = s
             stag = datetime.now().strftime("%Y-%m")
-        lbl = {"tetris": "Тетрис", "snake": "Змейка", "arkanoid": "Арканоид"}.get(base, base)
+        lbl = {"tetris": "Тетрис", "snake": "Змейка", "arkanoid": "Арканоид", "2048": "2048", "invaders": "Космос", "pacman": "Пакман"}.get(base, base)
         return (f"{base}:{stag}" if (base and stag) else s), lbl
 
     def _on_local_arcade_score(self, game_id: str, score: int) -> None:

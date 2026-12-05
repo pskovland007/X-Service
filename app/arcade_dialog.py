@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -20,11 +20,21 @@ from PySide6.QtWidgets import (
 from app.avatars import render_avatar_pixmap
 from app.cache_db import CacheDB
 from app.config import AppConfig
+from app.arcade_extra_games import (
+    INVADERS_BONUSES,
+    Game2048BoardWidget,
+    PacManBoardWidget,
+    SpaceInvadersBoardWidget,
+    draw_invaders_bonus_pill,
+)
 
 GAME_NAMES: Dict[str, str] = {
     "tetris": "Тетрис",
     "snake": "Змейка",
     "arkanoid": "Арканоид",
+    "2048": "2048",
+    "invaders": "Космос",
+    "pacman": "Пакман",
 }
 
 _MONTH_NAMES_RU: Dict[int, str] = {
@@ -165,7 +175,7 @@ def _make_mini_game_icon(kind: str, size: int = 20) -> QIcon:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#E74C3C"))
         p.drawEllipse(QPointF(22, 32), 7.5, 7.5)
-    else:  # arkanoid
+    elif kind == "arkanoid":
         p.setPen(QPen(QColor("#0B2F3A"), 2.5))
         for i, col in enumerate(("#E74C3C", "#F39C12", "#3498DB")):
             p.setBrush(QColor(col))
@@ -174,6 +184,33 @@ def _make_mini_game_icon(kind: str, size: int = 20) -> QIcon:
         p.drawRoundedRect(QRectF(24, 72, 52, 13), 6, 6)
         p.setBrush(QColor("#F7DC6F"))
         p.drawEllipse(QPointF(54, 52), 7.5, 7.5)
+    elif kind == "2048":
+        p.setPen(QPen(QColor("#0B2F3A"), 3.0))
+        tiles = [
+            (14, 14, "#26A69A"),
+            (52, 14, "#F4D03F"),
+            (14, 52, "#E67E22"),
+            (52, 52, "#E74C3C"),
+        ]
+        for tx, ty, col in tiles:
+            p.setBrush(QColor(col))
+            p.drawRoundedRect(QRectF(tx, ty, 34, 34), 7, 7)
+    elif kind == "invaders":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#AB47BC"))
+        p.drawRoundedRect(QRectF(22, 20, 56, 30), 8, 8)
+        p.setBrush(QColor("#0B2F3A"))
+        p.drawEllipse(QPointF(38, 34), 5.0, 5.0)
+        p.drawEllipse(QPointF(62, 34), 5.0, 5.0)
+        p.setBrush(QColor("#2ECC71"))
+        poly = QPolygonF([QPointF(50, 56), QPointF(76, 86), QPointF(24, 86)])
+        p.drawPolygon(poly)
+    else:  # pacman
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFD54F"))
+        p.drawPie(QRectF(14, 14, 72, 72), 32 * 16, 296 * 16)
+        p.setBrush(QColor("#0B2F3A"))
+        p.drawEllipse(QPointF(52, 30), 5.0, 5.0)
 
     p.end()
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -251,9 +288,11 @@ class _NextPiecePreview(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.fillRect(self.rect(), QColor("#07222B"))
+        # Match parent ArcadePanel background so rounded corners NEVER show black triangles!
+        p.fillRect(self.rect(), QColor("#0E3946"))
         p.setPen(QPen(QColor("#1E5D6B"), 1.5))
-        p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 6, 6)
+        p.setBrush(QColor("#07222B"))
+        p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 7, 7)
 
         if self._shape_key in _TETRIS_SHAPES:
             cells = _TETRIS_SHAPES[self._shape_key][0]
@@ -900,6 +939,221 @@ _ARKANOID_BONUSES: Dict[str, Tuple[str, str, str, int]] = {
 }
 
 
+def draw_arkanoid_capsule(p: QPainter, rect: QRectF, code: str) -> None:
+    """
+    Draws a glossy colored Arkanoid capsule pill with a crisp custom vector icon (QPainter)
+    so falling capsules on the playfield and the side cheat-sheet match 1-to-1!
+    """
+    _badge, _lbl, c_hex, _w = _ARKANOID_BONUSES.get(code, ("", "", "#2ECC71", 10))
+    is_bad = (code == "X")
+    bg = QColor("#455A64") if is_bad else QColor(c_hex)
+    bd = QColor("#E74C3C") if is_bad else QColor("#FFFFFF")
+    r = rect.height() / 2.0
+
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    # Pill shell
+    p.setPen(QPen(bd, 1.4 if is_bad else 1.25))
+    p.setBrush(bg)
+    p.drawRoundedRect(rect, r, r)
+
+    # Top glossy highlight
+    p.setPen(Qt.PenStyle.NoPen)
+    gloss = QColor("#FFFFFF")
+    gloss.setAlpha(72)
+    p.setBrush(gloss)
+    p.drawRoundedRect(
+        QRectF(rect.left() + 3.0, rect.top() + 1.5, max(4.0, rect.width() - 6.0), rect.height() * 0.34),
+        r * 0.5,
+        r * 0.5,
+    )
+
+    cx = rect.center().x()
+    cy = rect.center().y()
+    s = min(rect.height() * 0.36, 5.4)
+
+    if code == "E":
+        # Expand: outward double arrow <==>
+        p.setPen(QPen(QColor("#FFFFFF"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - s * 1.15, cy), QPointF(cx + s * 1.15, cy))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - s * 1.65, cy),
+            QPointF(cx - s * 0.75, cy - s * 0.72),
+            QPointF(cx - s * 0.75, cy + s * 0.72),
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(cx + s * 1.65, cy),
+            QPointF(cx + s * 0.75, cy - s * 0.72),
+            QPointF(cx + s * 0.75, cy + s * 0.72),
+        ]))
+    elif code == "M":
+        # Multiball x3: three crisp white spheres in a triangle
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        br = max(2.1, s * 0.44)
+        p.drawEllipse(QPointF(cx, cy - s * 0.48), br, br)
+        p.drawEllipse(QPointF(cx - s * 0.78, cy + s * 0.46), br, br)
+        p.drawEllipse(QPointF(cx + s * 0.78, cy + s * 0.46), br, br)
+    elif code == "F":
+        # Fireball: outer flame + bright yellow core
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFF176"))
+        fp = QPainterPath()
+        fp.moveTo(cx, cy - s * 1.15)
+        fp.cubicTo(cx + s * 1.1, cy - s * 0.15, cx + s * 0.9, cy + s * 1.05, cx, cy + s * 1.05)
+        fp.cubicTo(cx - s * 0.9, cy + s * 1.05, cx - s * 1.1, cy - s * 0.15, cx, cy - s * 1.15)
+        p.drawPath(fp)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(cx, cy + s * 0.30), s * 0.36, s * 0.42)
+    elif code == "L":
+        # Laser: two sharp vertical beams
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFF9C4"))
+        for dx in (-s * 0.72, s * 0.72):
+            p.drawPolygon(QPolygonF([
+                QPointF(cx + dx, cy - s * 0.95),
+                QPointF(cx + dx + s * 0.42, cy + s * 0.85),
+                QPointF(cx + dx - s * 0.42, cy + s * 0.85),
+            ]))
+    elif code == "S":
+        # Slow: hourglass
+        p.setPen(QPen(QColor("#FFFFFF"), 1.35))
+        p.setBrush(QColor("#E8F8F5"))
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - s * 0.72, cy - s * 0.85),
+            QPointF(cx + s * 0.72, cy - s * 0.85),
+            QPointF(cx, cy),
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - s * 0.72, cy + s * 0.85),
+            QPointF(cx + s * 0.72, cy + s * 0.85),
+            QPointF(cx, cy),
+        ]))
+    elif code == "C":
+        # Catch: U-shaped horseshoe magnet with white tips
+        p.setPen(QPen(QColor("#FFFFFF"), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        arc_r = QRectF(cx - s * 0.72, cy - s * 0.72, s * 1.44, s * 1.44)
+        p.drawArc(arc_r, 0, 180 * 16)
+        p.drawLine(QPointF(cx - s * 0.72, cy), QPointF(cx - s * 0.72, cy + s * 0.78))
+        p.drawLine(QPointF(cx + s * 0.72, cy), QPointF(cx + s * 0.72, cy + s * 0.78))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFCDD2"))
+        p.drawRect(QRectF(cx - s * 0.94, cy + s * 0.48, s * 0.44, s * 0.36))
+        p.drawRect(QRectF(cx + s * 0.50, cy + s * 0.48, s * 0.44, s * 0.36))
+    elif code == "+1":
+        # Extra life: vibrant red heart on gold capsule
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#D32F2F"))
+        hp = QPainterPath()
+        hp.moveTo(cx, cy + s * 0.95)
+        hp.cubicTo(cx - s * 1.45, cy + s * 0.12, cx - s * 1.2, cy - s * 1.05, cx, cy - s * 0.32)
+        hp.cubicTo(cx + s * 1.2, cy - s * 1.05, cx + s * 1.45, cy + s * 0.12, cx, cy + s * 0.95)
+        p.drawPath(hp)
+        p.setBrush(QColor("#FFCDD2"))
+        p.drawEllipse(QPointF(cx - s * 0.36, cy - s * 0.30), s * 0.18, s * 0.16)
+    else:  # X shrink anti-bonus: inward arrows ><
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FF8A80"))
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - s * 0.25, cy),
+            QPointF(cx - s * 1.25, cy - s * 0.75),
+            QPointF(cx - s * 1.25, cy + s * 0.75),
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(cx + s * 0.25, cy),
+            QPointF(cx + s * 1.25, cy - s * 0.75),
+            QPointF(cx + s * 1.25, cy + s * 0.75),
+        ]))
+
+    p.restore()
+
+
+class _ArkanoidCapsuleLegendWidget(QWidget):
+    """Compact 2-column visual cheat-sheet rendering the exact glossy Arkanoid capsules."""
+
+    _ORDER = ("E", "M", "F", "L", "S", "C", "+1", "X")
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(106)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#07222B"))
+
+        cols = 2
+        rows = 4
+        col_w = self.width() / float(cols)
+        row_h = self.height() / float(rows)
+
+        f = QFont("Segoe UI", 7.8)
+        f.setBold(True)
+        p.setFont(f)
+
+        for idx, code in enumerate(self._ORDER):
+            r = idx // cols
+            c = idx % cols
+            x0 = c * col_w + 3.0
+            y0 = r * row_h + (row_h - 16.0) / 2.0
+            pill_r = QRectF(x0, y0, 28.0, 16.0)
+            draw_arkanoid_capsule(p, pill_r, code)
+
+            lbl = _ARKANOID_BONUSES[code][1]
+            p.setPen(QColor("#FFAB91") if code == "X" else QColor("#D5F0F0"))
+            p.drawText(
+                QRectF(x0 + 32.0, r * row_h, max(20.0, col_w - 34.0), row_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                lbl,
+            )
+        p.end()
+
+
+class _InvadersBonusLegendWidget(QWidget):
+    """Compact 2-column visual legend for Space Invaders falling power-ups."""
+
+    _ORDER = ("D", "T", "S", "+1")
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(56)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#07222B"))
+
+        cols = 2
+        rows = 2
+        col_w = self.width() / float(cols)
+        row_h = self.height() / float(rows)
+
+        f = QFont("Segoe UI", 7.8)
+        f.setBold(True)
+        p.setFont(f)
+
+        for idx, code in enumerate(self._ORDER):
+            r = idx // cols
+            c = idx % cols
+            x0 = c * col_w + 3.0
+            y0 = r * row_h + (row_h - 16.0) / 2.0
+            pill_r = QRectF(x0, y0, 28.0, 16.0)
+            draw_invaders_bonus_pill(p, pill_r, code)
+
+            lbl = INVADERS_BONUSES[code][0]
+            p.setPen(QColor("#D5F0F0"))
+            p.drawText(
+                QRectF(x0 + 32.0, r * row_h, max(20.0, col_w - 34.0), row_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                lbl,
+            )
+        p.end()
+
+
 def _pick_random_arkanoid_bonus() -> str:
     codes = list(_ARKANOID_BONUSES.keys())
     weights = [_ARKANOID_BONUSES[c][3] for c in codes]
@@ -1468,18 +1722,10 @@ class ArkanoidBoardWidget(QWidget):
                 if br["max_hp"] >= 3 and br["hp"] == 1:
                     p.drawLine(QPointF(rx + rw * 0.72, ry + 2), QPointF(rx + rw * 0.62, ry + rh - 2))
 
-        # Falling bonus capsules
-        f_cap = QFont("Segoe UI", 8)
-        f_cap.setBold(True)
-        p.setFont(f_cap)
+        # Falling glossy bonus capsules with vector icons
         for bn in self._bonuses:
-            badge, _lbl, c_hex, _w = _ARKANOID_BONUSES[bn["code"]]
-            crect = QRectF(bn["x"] - 14, bn["y"] - 8, 28, 16)
-            p.setPen(QPen(QColor("#FFFFFF"), 1.3))
-            p.setBrush(QColor(c_hex))
-            p.drawRoundedRect(crect, 7.5, 7.5)
-            p.setPen(QColor("#061E26") if bn["code"] == "+1" else QColor("#FFFFFF"))
-            p.drawText(crect, Qt.AlignmentFlag.AlignCenter, badge)
+            crect = QRectF(bn["x"] - 15.0, bn["y"] - 8.5, 30.0, 17.0)
+            draw_arkanoid_capsule(p, crect, bn["code"])
 
         # Laser beams
         p.setPen(Qt.PenStyle.NoPen)
@@ -1592,7 +1838,7 @@ class ArcadeDialog(QDialog):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.setFixedSize(884, 566)
+        self.setFixedSize(924, 574)
         self.setObjectName("ArcadeRootDialog")
         self.setStyleSheet(
             """
@@ -1638,16 +1884,24 @@ class ArcadeDialog(QDialog):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
-        # ---- Top Game Switcher Bar ----
+        # ---- Top Game Switcher Bar (6 games) ----
         nav = QHBoxLayout()
-        nav.setSpacing(10)
-        for gid, label in (("tetris", "ТЕТРИС"), ("snake", "ЗМЕЙКА"), ("arkanoid", "АРКАНОИД")):
-            btn = QPushButton(f"  {label}")
-            btn.setIcon(_make_mini_game_icon(gid, size=20))
-            btn.setIconSize(QSize(20, 20))
+        nav.setSpacing(7)
+        game_tabs = (
+            ("tetris", "ТЕТРИС"),
+            ("snake", "ЗМЕЙКА"),
+            ("arkanoid", "АРКАНОИД"),
+            ("2048", "2048"),
+            ("invaders", "КОСМОС"),
+            ("pacman", "ПАКМАН"),
+        )
+        for gid, label in game_tabs:
+            btn = QPushButton(f" {label}")
+            btn.setIcon(_make_mini_game_icon(gid, size=18))
+            btn.setIconSize(QSize(18, 18))
             btn.setCheckable(True)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            btn.setFixedHeight(38)
+            btn.setFixedHeight(36)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, g=gid: self._select_game(g))
             self._game_btns[gid] = btn
@@ -1662,6 +1916,9 @@ class ArcadeDialog(QDialog):
         self.game_stack.addWidget(self._build_tetris_page())
         self.game_stack.addWidget(self._build_snake_page())
         self.game_stack.addWidget(self._build_arkanoid_page())
+        self.game_stack.addWidget(self._build_2048_page())
+        self.game_stack.addWidget(self._build_invaders_page())
+        self.game_stack.addWidget(self._build_pacman_page())
         body.addWidget(self.game_stack, 1)
 
         # Right column: Shared Monthly Office Leaderboard
@@ -1885,21 +2142,25 @@ class ArcadeDialog(QDialog):
         side = QVBoxLayout()
         side.setSpacing(6)
         b_sc, self.ark_score_lbl = self._make_stat_box("СЧЁТ", "0")
-        b_lv, self.ark_level_lbl = self._make_stat_box("УРОВЕНЬ", "1")
+        b_lv, self.ark_level_lbl = self._make_stat_box("УРОВ.", "1")
         b_lf, self.ark_lives_lbl = self._make_stat_box("ЖИЗНИ", "♥♥♥")
         side.addWidget(b_sc)
-        side.addWidget(b_lv)
-        side.addWidget(b_lf)
+
+        lv_lf_row = QHBoxLayout()
+        lv_lf_row.setSpacing(6)
+        lv_lf_row.addWidget(b_lv, 1)
+        lv_lf_row.addWidget(b_lf, 1)
+        side.addLayout(lv_lf_row)
 
         # Active boosts indicator
         boost_box = QFrame()
         boost_box.setObjectName("ArcadeStatBox")
         bl = QVBoxLayout(boost_box)
-        bl.setContentsMargins(6, 5, 6, 5)
-        bl.setSpacing(2)
+        bl.setContentsMargins(6, 4, 6, 4)
+        bl.setSpacing(1)
         bt = QLabel("БУСТЫ")
         bt.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        bt.setStyleSheet("QLabel { color: #8DD4CE; font-size: 7.4pt; font-weight: 700; background: transparent; border: none; }")
+        bt.setStyleSheet("QLabel { color: #8DD4CE; font-size: 7.3pt; font-weight: 700; background: transparent; border: none; }")
         self.ark_boost_lbl = QLabel("Нет активных")
         self.ark_boost_lbl.setWordWrap(True)
         self.ark_boost_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1910,26 +2171,17 @@ class ArcadeDialog(QDialog):
         bl.addWidget(self.ark_boost_lbl)
         side.addWidget(boost_box)
 
-        # Compact capsules cheat sheet
+        # Visual glossy capsules cheat-sheet (2 columns with exact QPainter pills)
         cap_box = QFrame()
         cap_box.setObjectName("ArcadeStatBox")
         cl = QVBoxLayout(cap_box)
-        cl.setContentsMargins(6, 5, 6, 5)
-        cl.setSpacing(2)
+        cl.setContentsMargins(5, 4, 5, 4)
+        cl.setSpacing(3)
         chdr = QLabel("КАПСУЛЫ")
         chdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         chdr.setStyleSheet("QLabel { color: #8DD4CE; font-size: 7.4pt; font-weight: 700; background: transparent; border: none; }")
         cl.addWidget(chdr)
-        caps_txt = QLabel(
-            "<b>E</b> Шире · <b>M</b> ×3 Мяч<br>"
-            "<b>F</b> Огонь · <b>L</b> Лазер<br>"
-            "<b>S</b> Медл. · <b>C</b> Магнит<br>"
-            "<b>+1</b> Жизнь · <b>X</b> Узкая"
-        )
-        caps_txt.setTextFormat(Qt.TextFormat.RichText)
-        caps_txt.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        caps_txt.setStyleSheet("QLabel { color: #CFEAEA; font-size: 7.5pt; background: transparent; border: none; }")
-        cl.addWidget(caps_txt)
+        cl.addWidget(_ArkanoidCapsuleLegendWidget())
         side.addWidget(cap_box)
 
         side.addWidget(
@@ -1946,6 +2198,166 @@ class ArcadeDialog(QDialog):
         lay.addLayout(side, 1)
         return panel
 
+    def _build_2048_page(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("ArcadePanel")
+        lay = QHBoxLayout(panel)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(12)
+
+        self.g2048_board = Game2048BoardWidget()
+        self.g2048_board.stats_changed.connect(self._on_2048_stats)
+        self.g2048_board.game_over_score.connect(lambda sc: self._report_score("2048", sc))
+        lay.addWidget(self.g2048_board, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        side = QVBoxLayout()
+        side.setSpacing(8)
+        b_sc, self.g2048_score_lbl = self._make_stat_box("СЧЁТ", "0")
+        b_mx, self.g2048_max_lbl = self._make_stat_box("МАКС. ПЛИТКА", "0")
+        b_mv, self.g2048_moves_lbl = self._make_stat_box("ХОДЫ", "0")
+        side.addWidget(b_sc)
+        side.addWidget(b_mx)
+        side.addWidget(b_mv)
+        side.addWidget(
+            self._make_keys_legend(
+                [
+                    ("← ↑ ↓ →", "сдвиг плиток"),
+                    ("W A S D", "альтернатива"),
+                    ("Enter", "старт / заново"),
+                ]
+            )
+        )
+        tip = QLabel("Складывай одинаковые числа.\nПосле 2048 можно играть дальше на рекорд месяца!")
+        tip.setWordWrap(True)
+        tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tip.setStyleSheet(
+            "QLabel { color: #F7DC6F; font-size: 7.9pt; background: transparent; border: none; padding: 4px 2px; }"
+        )
+        side.addWidget(tip)
+        side.addStretch(1)
+        lay.addLayout(side, 1)
+        return panel
+
+    def _build_invaders_page(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("ArcadePanel")
+        lay = QHBoxLayout(panel)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+
+        self.invaders_board = SpaceInvadersBoardWidget()
+        self.invaders_board.stats_changed.connect(self._on_invaders_stats)
+        self.invaders_board.game_over_score.connect(lambda sc: self._report_score("invaders", sc))
+        lay.addWidget(self.invaders_board, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        side = QVBoxLayout()
+        side.setSpacing(6)
+        b_sc, self.inv_score_lbl = self._make_stat_box("СЧЁТ", "0")
+        b_wv, self.inv_wave_lbl = self._make_stat_box("ВОЛНА", "1")
+        b_lf, self.inv_lives_lbl = self._make_stat_box("ЖИЗНИ", "♥♥♥")
+        side.addWidget(b_sc)
+
+        wv_lf_row = QHBoxLayout()
+        wv_lf_row.setSpacing(6)
+        wv_lf_row.addWidget(b_wv, 1)
+        wv_lf_row.addWidget(b_lf, 1)
+        side.addLayout(wv_lf_row)
+
+        boost_box = QFrame()
+        boost_box.setObjectName("ArcadeStatBox")
+        bl = QVBoxLayout(boost_box)
+        bl.setContentsMargins(6, 4, 6, 4)
+        bl.setSpacing(1)
+        bt = QLabel("АКТИВНЫЕ БУСТЫ")
+        bt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bt.setStyleSheet("QLabel { color: #8DD4CE; font-size: 7.3pt; font-weight: 700; background: transparent; border: none; }")
+        self.inv_boost_lbl = QLabel("Нет активных")
+        self.inv_boost_lbl.setWordWrap(True)
+        self.inv_boost_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.inv_boost_lbl.setStyleSheet(
+            "QLabel { color: #58D68D; font-size: 7.8pt; font-weight: 700; background: transparent; border: none; }"
+        )
+        bl.addWidget(bt)
+        bl.addWidget(self.inv_boost_lbl)
+        side.addWidget(boost_box)
+
+        bon_box = QFrame()
+        bon_box.setObjectName("ArcadeStatBox")
+        bnl = QVBoxLayout(bon_box)
+        bnl.setContentsMargins(5, 4, 5, 4)
+        bnl.setSpacing(3)
+        bhdr = QLabel("БОНУСЫ")
+        bhdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bhdr.setStyleSheet("QLabel { color: #8DD4CE; font-size: 7.4pt; font-weight: 700; background: transparent; border: none; }")
+        bnl.addWidget(bhdr)
+        bnl.addWidget(_InvadersBonusLegendWidget())
+        side.addWidget(bon_box)
+
+        side.addWidget(
+            self._make_keys_legend(
+                [
+                    ("← / →", "полёт"),
+                    ("Пробел", "огонь"),
+                    ("Esc", "пауза"),
+                    ("Enter", "старт"),
+                ]
+            )
+        )
+        ufo_note = QLabel("Красное НЛО сверху: +250 и гарантированный бонус!")
+        ufo_note.setWordWrap(True)
+        ufo_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ufo_note.setStyleSheet("QLabel { color: #F7DC6F; font-size: 7.6pt; background: transparent; border: none; }")
+        side.addWidget(ufo_note)
+        side.addStretch(1)
+        lay.addLayout(side, 1)
+        return panel
+
+    def _build_pacman_page(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("ArcadePanel")
+        lay = QHBoxLayout(panel)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+
+        self.pacman_board = PacManBoardWidget()
+        self.pacman_board.stats_changed.connect(self._on_pacman_stats)
+        self.pacman_board.game_over_score.connect(lambda sc: self._report_score("pacman", sc))
+        lay.addWidget(self.pacman_board, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        side = QVBoxLayout()
+        side.setSpacing(7)
+        b_sc, self.pac_score_lbl = self._make_stat_box("СЧЁТ", "0")
+        b_lv, self.pac_level_lbl = self._make_stat_box("УРОВ.", "1")
+        b_lf, self.pac_lives_lbl = self._make_stat_box("ЖИЗНИ", "♥♥♥")
+        b_dt, self.pac_dots_lbl = self._make_stat_box("ОСТАЛОСЬ ТОЧЕК", "0")
+        side.addWidget(b_sc)
+
+        lv_lf_row = QHBoxLayout()
+        lv_lf_row.setSpacing(6)
+        lv_lf_row.addWidget(b_lv, 1)
+        lv_lf_row.addWidget(b_lf, 1)
+        side.addLayout(lv_lf_row)
+        side.addWidget(b_dt)
+
+        side.addWidget(
+            self._make_keys_legend(
+                [
+                    ("← ↑ ↓ →", "маршрут"),
+                    ("W A S D", "альтернатива"),
+                    ("Esc", "пауза"),
+                    ("Enter", "старт"),
+                ]
+            )
+        )
+        pac_note = QLabel("Большие точки дают охоту на призраков (+200..+1600), вишенка +250!")
+        pac_note.setWordWrap(True)
+        pac_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pac_note.setStyleSheet("QLabel { color: #F7DC6F; font-size: 7.8pt; background: transparent; border: none; padding: 3px; }")
+        side.addWidget(pac_note)
+        side.addStretch(1)
+        lay.addLayout(side, 1)
+        return panel
+
     def _style_nav_buttons(self) -> None:
         for gid, btn in self._game_btns.items():
             is_act = gid == self._active_game
@@ -1953,12 +2365,12 @@ class ArcadeDialog(QDialog):
             if is_act:
                 btn.setStyleSheet(
                     "QPushButton { background-color: #145A66; color: #FFFFFF; border: 2px solid #2ECC71; "
-                    "border-radius: 8px; font-size: 10pt; font-weight: 800; }"
+                    "border-radius: 8px; font-size: 9.2pt; font-weight: 800; }"
                 )
             else:
                 btn.setStyleSheet(
                     "QPushButton { background-color: #092A34; color: #A8D4D8; border: 1.5px solid #1E5D6B; "
-                    "border-radius: 8px; font-size: 9.5pt; font-weight: 700; }"
+                    "border-radius: 8px; font-size: 8.8pt; font-weight: 700; }"
                     "QPushButton:hover { background-color: #103D4A; color: #FFFFFF; }"
                 )
 
@@ -1966,17 +2378,25 @@ class ArcadeDialog(QDialog):
         self.tetris_board.pause_if_running()
         self.snake_board.pause_if_running()
         self.arkanoid_board.pause_if_running()
+        self.g2048_board.pause_if_running()
+        self.invaders_board.pause_if_running()
+        self.pacman_board.pause_if_running()
         self._active_game = game_id if game_id in GAME_NAMES else "tetris"
-        idx_map = {"tetris": 0, "snake": 1, "arkanoid": 2}
+        idx_map = {"tetris": 0, "snake": 1, "arkanoid": 2, "2048": 3, "invaders": 4, "pacman": 5}
         self.game_stack.setCurrentIndex(idx_map.get(self._active_game, 0))
         self._style_nav_buttons()
         self.refresh_leaderboard()
-        if self._active_game == "tetris":
-            self.tetris_board.setFocus()
-        elif self._active_game == "snake":
-            self.snake_board.setFocus()
-        elif self._active_game == "arkanoid":
-            self.arkanoid_board.setFocus()
+        focus_map = {
+            "tetris": self.tetris_board,
+            "snake": self.snake_board,
+            "arkanoid": self.arkanoid_board,
+            "2048": self.g2048_board,
+            "invaders": self.invaders_board,
+            "pacman": self.pacman_board,
+        }
+        w = focus_map.get(self._active_game)
+        if w is not None:
+            w.setFocus()
 
     def _on_tetris_stats(self, score: int, lines: int, level: int, next_shape: str) -> None:
         self.tetris_score_lbl.setText(_fmt_score(score))
@@ -1994,6 +2414,23 @@ class ArcadeDialog(QDialog):
         self.ark_level_lbl.setText(str(level))
         self.ark_lives_lbl.setText("♥" * max(0, int(lives)) if lives > 0 else "0")
         self.ark_boost_lbl.setText(boosts_txt or "Нет активных")
+
+    def _on_2048_stats(self, score: int, max_tile: int, moves: int) -> None:
+        self.g2048_score_lbl.setText(_fmt_score(score))
+        self.g2048_max_lbl.setText(str(max_tile))
+        self.g2048_moves_lbl.setText(str(moves))
+
+    def _on_invaders_stats(self, score: int, wave: int, lives: int, boosts_txt: str) -> None:
+        self.inv_score_lbl.setText(_fmt_score(score))
+        self.inv_wave_lbl.setText(str(wave))
+        self.inv_lives_lbl.setText("♥" * max(0, int(lives)) if lives > 0 else "0")
+        self.inv_boost_lbl.setText(boosts_txt or "Нет активных")
+
+    def _on_pacman_stats(self, score: int, level: int, lives: int, dots_left: int) -> None:
+        self.pac_score_lbl.setText(_fmt_score(score))
+        self.pac_level_lbl.setText(str(level))
+        self.pac_lives_lbl.setText("♥" * max(0, int(lives)) if lives > 0 else "0")
+        self.pac_dots_lbl.setText(str(dots_left))
 
     def _report_score(self, base_game_id: str, score: int) -> None:
         if int(score or 0) <= 0:
@@ -2134,13 +2571,16 @@ class ArcadeDialog(QDialog):
     def keyPressEvent(self, event) -> None:
         act = _classify_key(event)
         if act:
-            if self._active_game == "tetris" and self.tetris_board.handle_action(act):
-                event.accept()
-                return
-            if self._active_game == "snake" and self.snake_board.handle_action(act):
-                event.accept()
-                return
-            if self._active_game == "arkanoid" and self.arkanoid_board.handle_action(act):
+            board_map = {
+                "tetris": self.tetris_board,
+                "snake": self.snake_board,
+                "arkanoid": self.arkanoid_board,
+                "2048": self.g2048_board,
+                "invaders": self.invaders_board,
+                "pacman": self.pacman_board,
+            }
+            cur_b = board_map.get(self._active_game)
+            if cur_b is not None and cur_b.handle_action(act):
                 event.accept()
                 return
         if event.key() == Qt.Key.Key_Escape:
@@ -2149,15 +2589,22 @@ class ArcadeDialog(QDialog):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event) -> None:
-        if not event.isAutoRepeat() and self._active_game == "arkanoid":
+        if not event.isAutoRepeat():
             act = _classify_key(event)
-            if act and self.arkanoid_board.handle_key_release(act):
-                event.accept()
-                return
+            if act:
+                if self._active_game == "arkanoid" and self.arkanoid_board.handle_key_release(act):
+                    event.accept()
+                    return
+                if self._active_game == "invaders" and self.invaders_board.handle_key_release(act):
+                    event.accept()
+                    return
         super().keyReleaseEvent(event)
 
     def closeEvent(self, event) -> None:
         self.tetris_board.pause_if_running()
         self.snake_board.pause_if_running()
         self.arkanoid_board.pause_if_running()
+        self.g2048_board.pause_if_running()
+        self.invaders_board.pause_if_running()
+        self.pacman_board.pause_if_running()
         super().closeEvent(event)
