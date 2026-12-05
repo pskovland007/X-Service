@@ -1,11 +1,11 @@
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QDate, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCalendarWidget,
+    QApplication,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QToolButton,
     QToolTip,
     QVBoxLayout,
@@ -26,7 +27,12 @@ from PySide6.QtWidgets import (
 
 from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
-from app.widgets import FL_DISPLAY, LiveSearchBox
+from app.widgets import (
+    FL_DISPLAY,
+    LiveSearchBox,
+    ThemedCalendarWidget,
+    make_nav_chevron_icon,
+)
 from app.workload_engine import (
     WORKLOAD_ADMIN_PASSWORD,
     CalendarFetchThread,
@@ -34,11 +40,16 @@ from app.workload_engine import (
     WorkloadStore,
     build_day_power_segments,
     check_slot_availability,
+    collect_month_grid,
+    collect_two_weeks_weekdays,
     compute_day_free_gaps,
+    compute_day_overview_info,
     compute_schedule,
     fmt_hhmm,
     format_date_long_ru,
     format_day_column_title,
+    format_month_year_ru,
+    format_short_day_ru,
     get_day_hour_statuses,
     load_workload_settings,
     parse_iso_date,
@@ -79,6 +90,27 @@ def _make_calendar_icon(size: int = 16, color_hex: str = "#145A32") -> QIcon:
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
+def _make_view_mode_icon(size: int = 15, color_hex: str = "#145A32") -> QIcon:
+    """Clean 2x2 rounded grid icon for the cyclic overview scale button."""
+    S = max(32, int(size) * 2)
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(S / 100.0, S / 100.0)
+    col = QColor(color_hex)
+    p.setPen(QPen(col, 6.5))
+    p.setBrush(QColor("#DDF4E6"))
+    p.drawRoundedRect(QRectF(12, 12, 32, 32), 7, 7)
+    p.drawRoundedRect(QRectF(56, 12, 32, 32), 7, 7)
+    p.setBrush(QColor("#FDEBD0"))
+    p.drawRoundedRect(QRectF(12, 56, 32, 32), 7, 7)
+    p.setBrush(QColor("#FFFFFF"))
+    p.drawRoundedRect(QRectF(56, 56, 32, 32), 7, 7)
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
 def _make_gear_icon(size: int = 16, color_hex: str = "#4D6257") -> QIcon:
     S = max(32, int(size) * 2)
     pix = QPixmap(S, S)
@@ -101,63 +133,61 @@ def _make_gear_icon(size: int = 16, color_hex: str = "#4D6257") -> QIcon:
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
 
-# ==================== POPUP CALENDAR PICKER ====================
+# ==================== MODERN ROUNDED VARIANT-B CALENDAR POPUP ====================
 class _DateJumpPopup(QDialog):
-    """Compact calendar popup to jump directly to any date (places selected date in the center column)."""
+    """
+    Soft, rounded calendar popup using ThemedCalendarWidget with Variant B heat-map cell fills
+    and hover tooltips ("Можем взять ещё ~N шт.").
+    """
 
     date_picked = Signal(object)  # datetime.date
 
-    def __init__(self, current_date: date, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        current_date: date,
+        day_info_provider: Optional[Callable[[date], Optional[Dict[str, Any]]]] = None,
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("WorkloadCalPopup")
-        self.setStyleSheet(
-            "QDialog#WorkloadCalPopup { background: #FFFFFF; border: 1.5px solid #A8C5B5; border-radius: 8px; }"
-        )
+        self.setStyleSheet("QDialog#WorkloadCalPopup { background: transparent; border: none; }")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
-        self._cal = QCalendarWidget()
-        self._cal.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
-        self._cal.setGridVisible(True)
-        self._cal.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
-        self._cal.setSelectedDate(_date_to_qdate(current_date))
-        self._cal.setStyleSheet(
-            """
-            QCalendarWidget QWidget#qt_calendar_navigationbar { background-color: #198744; }
-            QCalendarWidget QToolButton { color: #FFFFFF; font-weight: 700; background: transparent; border: none; padding: 4px 6px; }
-            QCalendarWidget QToolButton:hover { background: #146C35; border-radius: 4px; }
-            QCalendarWidget QAbstractItemView:enabled {
-                background: #FFFFFF;
-                color: #1C2833;
-                selection-background-color: #198744;
-                selection-color: #FFFFFF;
-            }
-            """
+        self._cal = ThemedCalendarWidget(
+            header_hex="#1E6F43",
+            accent_hex="#198744",
+            sel_hex="#D4EFDF",
+            show_today_button=True,
+            parent=self,
         )
+        if day_info_provider is not None:
+            self._cal.set_day_info_provider(day_info_provider)
+        qd = _date_to_qdate(current_date)
+        self._cal.setSelectedDate(qd)
+        self._cal.setCurrentPage(current_date.year, current_date.month)
         self._cal.clicked.connect(self._on_clicked)
         lay.addWidget(self._cal)
 
-        btn_row = QHBoxLayout()
-        btn_today = QPushButton("Сегодня")
-        btn_today.setFixedHeight(26)
-        btn_today.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_today.setStyleSheet(
-            "QPushButton { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; border-radius: 5px; font-weight: 600; padding: 0 12px; }"
-            "QPushButton:hover { background: #D4EFDF; }"
-        )
-        btn_today.clicked.connect(self._pick_today)
-        btn_row.addStretch(1)
-        btn_row.addWidget(btn_today)
-        lay.addLayout(btn_row)
+    def show_below(self, anchor_widget: QWidget) -> None:
+        self.adjustSize()
+        pos = anchor_widget.mapToGlobal(QPoint(0, anchor_widget.height() + 4))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = min(pos.x(), avail.right() - self.width() - 6)
+            y = pos.y()
+            if y + self.height() > avail.bottom() - 6:
+                y = anchor_widget.mapToGlobal(QPoint(0, 0)).y() - self.height() - 4
+            self.move(max(avail.left() + 6, x), max(avail.top() + 6, y))
+        else:
+            self.move(pos)
+        self.exec()
 
     def _on_clicked(self, qd: QDate) -> None:
         self.date_picked.emit(_qdate_to_date(qd))
-        self.accept()
-
-    def _pick_today(self) -> None:
-        self.date_picked.emit(date.today())
         self.accept()
 
 
@@ -302,13 +332,13 @@ class WorkloadSettingsDialog(QDialog):
         return dict(self._settings)
 
 
-# ==================== ADD / EDIT ENTRY DIALOG (2 Editable Fields: Hours : Minutes + 60/80/100/120 Rules) ====================
+# ==================== ADD / EDIT ENTRY DIALOG ====================
 class WorkloadEntryDialog(QDialog):
     """
     Clean add/edit popup for a cartridge batch:
     - Client (LiveSearchBox from org catalog + Физ. лицо)
     - Quantity (QSpinBox + wide +1/+2/+5/+10 buttons)
-    - Date + TWO editable dropdown fields [ Hours ▼ ] : [ Minutes ▼ ] with manual typing & busy/tight hour badges
+    - Variant-B Calendar Picker + TWO editable dropdown fields [ Hours ▼ ] : [ Minutes ▼ ]
     - Live validation: 09:00 -> prev workday 18:00; immovable agreed orders; >100 -> "НАДО СОГЛАСОВАТЬ!"; >120 -> blocked!
     """
 
@@ -322,6 +352,7 @@ class WorkloadEntryDialog(QDialog):
         initial_min: int,
         initial_qty: int = 5,
         edit_entry: Optional[Dict[str, Any]] = None,
+        day_info_provider: Optional[Callable[[date], Optional[Dict[str, Any]]]] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -331,6 +362,7 @@ class WorkloadEntryDialog(QDialog):
         self._all_entries = list(all_entries or [])
         self._edit_entry = dict(edit_entry) if edit_entry else None
         self._exclude_uid = str(self._edit_entry.get("entry_uid") or "") if self._edit_entry else ""
+        self._day_info_provider = day_info_provider
         self._selected_date: date = initial_date
         self._suggested_date: date = initial_date
         self._suggested_min: int = initial_min
@@ -403,7 +435,6 @@ class WorkloadEntryDialog(QDialog):
         qty_row.addStretch(1)
         form.addRow("Количество:", qty_row)
 
-        # Date + 2 separate editable fields: [ Hours ▼ ] : [ Minutes ▼ ]
         dt_row = QHBoxLayout()
         dt_row.setSpacing(6)
         self.btn_date = QPushButton(format_date_long_ru(self._selected_date))
@@ -476,7 +507,6 @@ class WorkloadEntryDialog(QDialog):
 
         root.addWidget(card)
 
-        # Rollback info banner for 09:00 AM -> previous workday 18:00
         self.prev_day_banner = QLabel("")
         self.prev_day_banner.setWordWrap(True)
         self.prev_day_banner.setVisible(False)
@@ -486,7 +516,6 @@ class WorkloadEntryDialog(QDialog):
         )
         root.addWidget(self.prev_day_banner)
 
-        # Live availability / agreement / ceiling banner
         self.hint_frame = QFrame()
         self.hint_frame.setObjectName("SlotHintFrame")
         h_lay = QHBoxLayout(self.hint_frame)
@@ -600,7 +629,6 @@ class WorkloadEntryDialog(QDialog):
                     col = QColor("#922B21")
                 self.hour_combo.setItemText(idx, lbl)
                 self.hour_combo.setItemData(idx, col, Qt.ItemDataRole.ForegroundRole)
-            # Keep clean 2-digit text in line edit
             digits = re.sub(r"[^0-9]", "", str(cur_txt or "").split()[0])
             if digits:
                 self.hour_combo.setEditText(digits[:2].zfill(2))
@@ -659,11 +687,13 @@ class WorkloadEntryDialog(QDialog):
         self._recompute_hint()
 
     def _open_date_popup(self) -> None:
-        pop = _DateJumpPopup(self._selected_date, parent=self)
+        pop = _DateJumpPopup(
+            self._selected_date,
+            day_info_provider=self._day_info_provider,
+            parent=self,
+        )
         pop.date_picked.connect(self._set_selected_date)
-        gpos = self.btn_date.mapToGlobal(QPoint(0, self.btn_date.height() + 2))
-        pop.move(gpos)
-        pop.exec()
+        pop.show_below(self.btn_date)
 
     def _set_selected_date(self, d: date) -> None:
         self._selected_date = d
@@ -755,7 +785,7 @@ class WorkloadEntryDialog(QDialog):
                 "border-radius: 6px; padding: 0 12px; font-weight: 700; }"
                 "QPushButton:hover { background: #A93226; }"
             )
-        else:  # busy or blocked
+        else:
             self.hint_frame.setStyleSheet(
                 "QFrame#SlotHintFrame { background: #FDEDEC; border: 1.5px solid #E74C3C; border-radius: 7px; }"
             )
@@ -817,17 +847,17 @@ class WorkloadEntryDialog(QDialog):
         }
 
 
-# ==================== 5-DAY VERTICAL "ЦЕЛЬНЫЙ СТАКАН" BOARD (QPainter, SCALES WITH WINDOW!) ====================
+# ==================== 5-DAY VERTICAL BOARD (09:00 TOP -> 18:00 BOTTOM, SCALES WITH WINDOW!) ====================
 class WorkloadBoardWidget(QWidget):
     """
-    Minimalist 5-day vertical "цельный стакан" workload canvas (QPainter):
-    - Expands smoothly to 100% of available height & width when window is resized/maximized!
-    - Time axis (09:00 bottom -> 18:00 top) stretches vertically so small batches become tall and crisp!
-    - Zero overlaps, zero micro-gaps (< 1 cart), zero spillover to next day
-    - Clicking a white gap passes its EXACT end time & green capacity to Add dialog (1-to-1 consistency!)
+    Minimalist 5-day vertical workload canvas (QPainter):
+    - Time axis runs naturally TOP-TO-BOTTOM: 09:00 at top -> 18:00 at bottom!
+    - Expands smoothly to 100% of available height & width when window is resized/maximized
+    - Zero overlaps, zero micro-gaps (< 1 cart), zero cross-day spillover
+    - Clicking a white gap opens Add dialog with exact slot time
     """
 
-    free_slot_clicked = Signal(object, int, int)  # date, due_min (gap end), approx_qty
+    free_slot_clicked = Signal(object, int, int)  # date, due_min, approx_qty
     entry_clicked = Signal(str)                   # entry_uid
     pan_days_requested = Signal(int)              # delta working days (-1 or +1)
 
@@ -884,17 +914,18 @@ class WorkloadBoardWidget(QWidget):
         self.update()
 
     def _y_for_minute(self, m: float, body_top: float, body_bottom: float) -> float:
+        """09:00 at top (body_top) -> 18:00 at bottom (body_bottom)."""
         ws = float(self._settings.get("work_start_min", 540))
         we = float(self._settings.get("work_end_min", 1080))
         span = max(60.0, we - ws)
         ratio = max(0.0, min(1.0, (float(m) - ws) / span))
-        return body_bottom - ratio * (body_bottom - body_top)
+        return body_top + ratio * (body_bottom - body_top)
 
     def _minute_for_y(self, y: float, body_top: float, body_bottom: float) -> int:
         ws = float(self._settings.get("work_start_min", 540))
         we = float(self._settings.get("work_end_min", 1080))
         h = max(1.0, body_bottom - body_top)
-        ratio = max(0.0, min(1.0, (body_bottom - float(y)) / h))
+        ratio = max(0.0, min(1.0, (float(y) - body_top) / h))
         raw_m = ws + ratio * (we - ws)
         snapped = int(round(raw_m / 15.0) * 15)
         return max(int(ws) + 15, min(int(we), snapped))
@@ -927,10 +958,10 @@ class WorkloadBoardWidget(QWidget):
         now_dt = datetime.now()
         now_m = now_dt.hour * 60.0 + now_dt.minute
 
-        # Dynamic slight font boost when user expands/maximizes the window
         body_h = max(200.0, body_bottom - body_top)
         scale_f = max(1.0, min(1.22, body_h / 460.0))
 
+        # 1. Left vertical time axis (09:00 at top -> 18:00 at bottom)
         axis_x = float(self.AXIS_W) - 8.0
         p.setPen(QPen(QColor("#8AA396"), 1.2))
         p.drawLine(QPointF(axis_x, body_top), QPointF(axis_x, body_bottom))
@@ -1002,18 +1033,20 @@ class WorkloadBoardWidget(QWidget):
             inner_x = cx + 6.0
             inner_w = max(20.0, col_w - 12.0)
 
+            # Shortened pre-holiday day bottom non-working cap (17:00 -> 18:00 at bottom)
             if self._cal is not None and self._cal.is_short_day(d):
                 p_segs = build_day_power_segments(d, self._cal, self._settings)
                 if p_segs and p_segs[-1][1] < we:
                     y_cut = self._y_for_minute(p_segs[-1][1], body_top, body_bottom)
-                    if y_cut > body_top + 2:
+                    if body_bottom > y_cut + 2:
                         p.setPen(Qt.PenStyle.NoPen)
                         p.setBrush(QColor("#F4F6F5"))
-                        p.drawRoundedRect(QRectF(inner_x, body_top, inner_w, y_cut - body_top - 2), 6, 6)
+                        p.drawRoundedRect(QRectF(inner_x, y_cut + 2.0, inner_w, body_bottom - y_cut - 2.0), 6, 6)
 
+            # Free white gaps (09:00 top -> 18:00 bottom: start_min is y_top, end_min is y_bot)
             for gap in self._gaps_by_date.get(d, []):
-                y_bot = self._y_for_minute(gap["start_min"], body_top, body_bottom)
-                y_top = self._y_for_minute(gap["end_min"], body_top, body_bottom)
+                y_top = self._y_for_minute(gap["start_min"], body_top, body_bottom)
+                y_bot = self._y_for_minute(gap["end_min"], body_top, body_bottom)
                 gh = y_bot - y_top
                 if gh >= 6.0:
                     grect = QRectF(inner_x, y_top + 1.5, inner_w, max(4.0, gh - 3.0))
@@ -1023,21 +1056,22 @@ class WorkloadBoardWidget(QWidget):
                         p.setBrush(QColor("#F2FBF5"))
                         p.drawRoundedRect(grect, 6, 6)
 
+            # Past time block on Today (from 09:00 top down to Now, matching order block style)
             if is_today and now_m > ws + 1.0:
                 clamped_now = min(float(we), now_m)
-                y_bot = self._y_for_minute(ws, body_top, body_bottom)
-                y_top = self._y_for_minute(clamped_now, body_top, body_bottom)
+                y_top = self._y_for_minute(ws, body_top, body_bottom)
+                y_bot = self._y_for_minute(clamped_now, body_top, body_bottom)
                 ph = y_bot - y_top
                 if ph >= 6.0:
-                    past_rect = QRectF(inner_x, y_top + 2.0, inner_w, max(4.0, ph - 3.0))
+                    past_rect = QRectF(inner_x, y_top + 1.5, inner_w, max(4.0, ph - 3.0))
                     p.setPen(QPen(QColor("#BFC9C4"), 1.0))
                     p.setBrush(QColor("#CFD7D3"))
                     p.drawRoundedRect(past_rect, 7, 7)
 
-            # Draw clean, non-overlapping order blocks (exact 3px visual gap, zero overlap!)
+            # Clean non-overlapping order blocks (start_min at top, end_min at bottom)
             for seg in self._segments_by_date.get(d, []):
-                y_bot = self._y_for_minute(seg["start_min"], body_top, body_bottom)
-                y_top = self._y_for_minute(seg["end_min"], body_top, body_bottom)
+                y_top = self._y_for_minute(seg["start_min"], body_top, body_bottom)
+                y_bot = self._y_for_minute(seg["end_min"], body_top, body_bottom)
                 raw_h = y_bot - y_top
                 bh = max(4.0, raw_h - 3.0)
                 brect = QRectF(inner_x, y_top + 1.5, inner_w, bh)
@@ -1072,6 +1106,7 @@ class WorkloadBoardWidget(QWidget):
                 elif bh >= 15.0:
                     p.drawText(brect.adjusted(7, 0, -7, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
+            # Crimson "Сейчас HH:MM" line on Today
             if is_today and ws <= now_m <= we:
                 y_now = self._y_for_minute(now_m, body_top, body_bottom)
                 p.setPen(QPen(QColor("#D94A4A"), 2.0))
@@ -1183,11 +1218,9 @@ class WorkloadBoardWidget(QWidget):
                     gap_dur = g_end - g_start
                     cap_q = max(1, int(obj.get("approx_qty") or 5))
                     if gap_dur <= 95.0:
-                        # Small/medium gap between orders: pick exact gap end so tooltip matches dialog 1-to-1
                         picked_due = int(round(g_end))
                         preset_q = min(5, cap_q)
                     else:
-                        # Large open space (e.g. empty day): pick the 15-min slot right where the user clicked!
                         _cw, _ct, body_top, body_bottom = self._layout_geometry()
                         clicked_m = self._minute_for_y(event.pos().y(), body_top, body_bottom)
                         min_usable = int(((int(round(g_start)) + 29) // 15) * 15)
@@ -1207,18 +1240,246 @@ class WorkloadBoardWidget(QWidget):
         super().wheelEvent(event)
 
 
+# ==================== 2-WEEK & MONTH VISUAL COLOR OVERVIEW (VARIANT B) ====================
+class WorkloadOverviewWidget(QWidget):
+    """
+    Clean color-coded Variant-B overview canvas for:
+      - '2w' (2 weeks: 2 rows x 5 Mon-Fri large rounded cards)
+      - 'month' (current month: 6 rows x 7 Mon-Sun rounded tiles)
+    Hover shows exact remaining capacity ("Можем взять ещё ~N шт.").
+    Clicking any workday jumps immediately back to the 5-day detailed view centered on that date.
+    """
+
+    day_clicked = Signal(object)  # datetime.date
+    pan_requested = Signal(int)   # -1 or +1
+
+    _WEEKDAYS_5 = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница")
+    _WEEKDAYS_7 = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setMinimumSize(760, 420)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        self._mode: str = "2w"
+        self._grid_rows: List[List[date]] = []
+        self._focus_month: int = date.today().month
+        self._focus_year: int = date.today().year
+        self._info_by_date: Dict[date, Dict[str, Any]] = {}
+        self._tile_rects: List[Tuple[QRectF, date, Dict[str, Any]]] = []
+        self._hover_date: Optional[date] = None
+
+    def set_overview_data(
+        self,
+        mode: str,
+        grid_rows: List[List[date]],
+        info_by_date: Dict[date, Dict[str, Any]],
+        focus_year: int = 0,
+        focus_month: int = 0,
+    ) -> None:
+        self._mode = mode if mode in ("2w", "month") else "2w"
+        self._grid_rows = list(grid_rows or [])
+        self._info_by_date = dict(info_by_date or {})
+        self._focus_year = int(focus_year or date.today().year)
+        self._focus_month = int(focus_month or date.today().month)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#EDF5F0"))
+
+        self._tile_rects = []
+        if not self._grid_rows:
+            p.end()
+            return
+
+        rows_n = len(self._grid_rows)
+        cols_n = len(self._grid_rows[0]) if self._grid_rows else 5
+        pad_x = 10.0
+        pad_top = 6.0
+        pad_bot = 8.0
+        wd_h = 28.0
+        gap = 10.0 if self._mode == "2w" else 7.0
+
+        avail_w = max(240.0, float(self.width()) - pad_x * 2.0 - gap * (cols_n - 1))
+        avail_h = max(200.0, float(self.height()) - pad_top - pad_bot - wd_h - 6.0 - gap * (rows_n - 1))
+        col_w = avail_w / float(cols_n)
+        row_h = avail_h / float(rows_n)
+
+        # Weekday header labels
+        f_wd = QFont("Segoe UI", 9.4 if self._mode == "2w" else 9.0)
+        f_wd.setBold(True)
+        p.setFont(f_wd)
+        labels = self._WEEKDAYS_5 if cols_n == 5 else self._WEEKDAYS_7
+        for c_i in range(cols_n):
+            rx = pad_x + c_i * (col_w + gap)
+            p.setPen(QColor("#C86D63") if (cols_n == 7 and c_i >= 5) else QColor("#2D523E"))
+            p.drawText(QRectF(rx, pad_top, col_w, wd_h), Qt.AlignmentFlag.AlignCenter, labels[c_i])
+
+        today = date.today()
+        grid_top = pad_top + wd_h + 6.0
+
+        f_day_big = QFont("Segoe UI", 11.5 if self._mode == "2w" else 10.2)
+        f_day_big.setBold(True)
+        f_sub = QFont("Segoe UI", 9.0 if self._mode == "2w" else 8.2)
+        f_sub_b = QFont("Segoe UI", 9.2 if self._mode == "2w" else 8.4)
+        f_sub_b.setBold(True)
+
+        for r_i, row_dates in enumerate(self._grid_rows):
+            for c_i, d in enumerate(row_dates):
+                tx = pad_x + c_i * (col_w + gap)
+                ty = grid_top + r_i * (row_h + gap)
+                rect = QRectF(tx, ty, col_w, row_h)
+                info = self._info_by_date.get(d) or {
+                    "is_workday": True,
+                    "qty": 0,
+                    "can_take_norm": 60,
+                    "severity": "free",
+                    "bg": "#FFFFFF",
+                    "fg": "#1E3127",
+                    "border": "#D5E2DA",
+                    "muted": False,
+                    "tooltip": "",
+                }
+                self._tile_rects.append((rect, d, info))
+
+                in_month = (self._mode != "month") or (d.month == self._focus_month and d.year == self._focus_year)
+                is_today = (d == today)
+                is_hov = (self._hover_date is not None and d == self._hover_date)
+                is_work = bool(info.get("is_workday", True))
+
+                bg_c = QColor(str(info.get("bg") or "#FFFFFF"))
+                fg_c = QColor(str(info.get("fg") or "#1E3127"))
+                bd_c = QColor(str(info.get("border") or "#D0DFD6"))
+
+                if not in_month:
+                    bg_c = QColor("#F6FAF7")
+                    fg_c = QColor("#B2C0B8")
+                    bd_c = QColor("#E2EAE5")
+                elif is_hov and is_work:
+                    bg_c = bg_c.darker(103) if bg_c != QColor("#FFFFFF") else QColor("#F2FBF5")
+                    bd_c = QColor("#198744")
+
+                border_w = 2.2 if is_today else (1.7 if (is_hov and is_work) else 1.1)
+                if is_today:
+                    bd_c = QColor("#198744")
+
+                p.setPen(QPen(bd_c, border_w))
+                p.setBrush(bg_c)
+                p.drawRoundedRect(rect, 11.0 if self._mode == "2w" else 8.5, 11.0 if self._mode == "2w" else 8.5)
+
+                # Date label inside tile
+                if self._mode == "2w":
+                    day_lbl = f"Сегодня, {format_short_day_ru(d)}" if is_today else format_short_day_ru(d)
+                    p.setFont(f_day_big)
+                    p.setPen(QColor("#145A32") if is_today else fg_c)
+                    p.drawText(rect.adjusted(12, 10, -12, -10), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, day_lbl)
+
+                    if not is_work:
+                        p.setFont(f_sub)
+                        p.setPen(QColor("#B5837E"))
+                        p.drawText(rect.adjusted(12, 34, -12, -10), Qt.AlignmentFlag.AlignCenter, "Выходной")
+                    else:
+                        qty = int(info.get("qty") or 0)
+                        if qty > 0:
+                            p.setFont(f_sub_b)
+                            p.setPen(fg_c)
+                            p.drawText(rect.adjusted(12, 34, -12, -12), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom, f"{qty} шт.")
+                        if info.get("is_short_day"):
+                            p.setFont(f_sub)
+                            p.setPen(QColor("#6E8579"))
+                            p.drawText(rect.adjusted(12, 12, -12, -10), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop, "сокр.")
+                else:
+                    # Month tile: clean day number top-left + subtle qty bottom-right only if > 0
+                    p.setFont(f_day_big)
+                    p.setPen(QColor("#145A32") if (is_today and in_month) else fg_c)
+                    p.drawText(rect.adjusted(9, 6, -8, -6), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, str(d.day))
+
+                    if is_today and in_month:
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QColor("#198744"))
+                        p.drawEllipse(QPointF(rect.right() - 11.0, rect.top() + 12.0), 3.6, 3.6)
+
+                    if in_month and is_work:
+                        qty = int(info.get("qty") or 0)
+                        if qty > 0 and row_h >= 44.0:
+                            p.setFont(f_sub_b)
+                            p.setPen(fg_c)
+                            p.drawText(rect.adjusted(8, 22, -9, -6), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom, f"{qty} шт.")
+
+        p.end()
+
+    def _hit_tile(self, pos: QPoint) -> Tuple[Optional[date], Optional[Dict[str, Any]]]:
+        pt = QPointF(pos)
+        for rect, d, info in self._tile_rects:
+            if rect.contains(pt):
+                return d, info
+        return None, None
+
+    def mouseMoveEvent(self, event) -> None:
+        d, info = self._hit_tile(event.pos())
+        if d != self._hover_date:
+            self._hover_date = d
+            self.update()
+        if d is not None and info is not None:
+            is_work = bool(info.get("is_workday", True))
+            self.setCursor(Qt.CursorShape.PointingHandCursor if is_work else Qt.CursorShape.ArrowCursor)
+            tip = str(info.get("tooltip") or "").strip()
+            if tip:
+                QToolTip.showText(self.mapToGlobal(event.pos()), tip, self)
+            else:
+                QToolTip.hideText()
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            QToolTip.hideText()
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_date is not None:
+            self._hover_date = None
+            self.update()
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            d, info = self._hit_tile(event.pos())
+            if d is not None and info is not None and info.get("is_workday", True):
+                self.day_clicked.emit(d)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        dy = event.angleDelta().y()
+        if dy != 0:
+            self.pan_requested.emit(-1 if dy > 0 else 1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 # ==================== MAIN WORKLOAD WINDOW ====================
 class WorkloadDialog(QDialog):
     """
     Calm, minimalist workshop load board («Загруженность мастерской»):
-    - Top bar locked to fixed compact height so resizing/maximizing stretches the 5 vertical glasses 100%!
-    - Fixed-deadline model (60 green / 80 orange / 100 red+agree / 120 ceiling), no cross-day spillover
-    - 09:00 orders automatically schedule onto previous workday up to 18:00
-    - Settings protected by Master-Admin password (55555)
+    - Time scale 09:00 TOP -> 18:00 BOTTOM
+    - Cyclic overview scale button (left of calendar): Обзор: 5 дн. -> Обзор: 2 нед. -> Обзор: Месяц
+    - Modern rounded Variant-B calendar popup with soft color heat-map & hover tooltips
+    - Crisp symmetric vector arrows (< >) everywhere
+    - Fixed-deadline 60/80/100/120 model, 09:00 prev-day rollover, password 55555 on Settings
     """
 
     workload_changed = Signal()
     entry_mutated = Signal(dict)
+
+    _VIEW_MODES = ("5d", "2w", "month")
+    _VIEW_MODE_LABELS = {
+        "5d": "Обзор: 5 дн.",
+        "2w": "Обзор: 2 нед.",
+        "month": "Обзор: Месяц",
+    }
 
     def __init__(
         self,
@@ -1235,8 +1496,11 @@ class WorkloadDialog(QDialog):
         self._entries: List[Dict[str, Any]] = []
         self._cal_worker: Optional[CalendarFetchThread] = None
 
+        self._view_mode: str = "5d"
         self._anchor_mode: str = "left"
         self._anchor_date: date = self._cal.next_workday(date.today(), include_self=True)
+        self._month_year: int = date.today().year
+        self._month_num: int = date.today().month
 
         self.setWindowTitle("Загруженность мастерской — X-Сервис")
         self.setWindowFlags(
@@ -1247,8 +1511,8 @@ class WorkloadDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.resize(1020, 660)
-        self.setMinimumSize(860, 520)
+        self.resize(1040, 670)
+        self.setMinimumSize(880, 520)
         self.setObjectName("WorkloadRootDialog")
         self.setStyleSheet(
             """
@@ -1273,14 +1537,14 @@ class WorkloadDialog(QDialog):
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
 
-        # ---- Fixed-height Top Bar (never steals vertical space when window is maximized!) ----
+        # ---- Fixed-height Top Bar ----
         top_bar = QWidget()
         top_bar.setObjectName("WorkloadTopBar")
         top_bar.setStyleSheet("QWidget#WorkloadTopBar { background: transparent; }")
         top_bar.setFixedHeight(38)
         top = QHBoxLayout(top_bar)
         top.setContentsMargins(2, 0, 2, 0)
-        top.setSpacing(8)
+        top.setSpacing(7)
 
         lbl_title = QLabel("Загруженность мастерской")
         lbl_title.setStyleSheet(
@@ -1289,12 +1553,26 @@ class WorkloadDialog(QDialog):
         top.addWidget(lbl_title)
         top.addStretch(1)
 
+        # Cyclic Scale Button LEFT of Calendar: Обзор: 5 дн. -> Обзор: 2 нед. -> Обзор: Месяц
+        self.btn_view_mode = QPushButton(self._VIEW_MODE_LABELS["5d"])
+        self.btn_view_mode.setIcon(_make_view_mode_icon(15))
+        self.btn_view_mode.setIconSize(QSize(15, 15))
+        self.btn_view_mode.setFixedHeight(30)
+        self.btn_view_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_view_mode.setToolTip("Переключить масштаб: 5 дней → 2 недели → Месяц")
+        self.btn_view_mode.setStyleSheet(
+            "QPushButton { background: #FFFFFF; color: #145A32; border: 1px solid #B7D3C2; "
+            "border-radius: 7px; padding: 0 11px; font-weight: 700; font-size: 9pt; }"
+            "QPushButton:hover { background: #E6F7EC; border-color: #198744; }"
+        )
+        self.btn_view_mode.clicked.connect(self._cycle_view_mode)
+
         self.btn_date_jump = QPushButton("")
         self.btn_date_jump.setIcon(_make_calendar_icon(16))
         self.btn_date_jump.setIconSize(QSize(16, 16))
         self.btn_date_jump.setFixedHeight(30)
         self.btn_date_jump.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_date_jump.setToolTip("Выбрать дату в календаре (выбранный день встанет по центру)")
+        self.btn_date_jump.setToolTip("Открыть календарь загруженности (выбранный день встанет по центру)")
         self.btn_date_jump.setStyleSheet(
             "QPushButton { background: #FFFFFF; color: #1C2833; border: 1px solid #C2D4CA; border-radius: 7px; padding: 0 12px; font-weight: 600; font-size: 9.2pt; }"
             "QPushButton:hover { background: #F2FAF5; border-color: #198744; }"
@@ -1302,26 +1580,28 @@ class WorkloadDialog(QDialog):
         self.btn_date_jump.clicked.connect(self._open_calendar_jump)
 
         btn_prev = QToolButton()
-        btn_prev.setText("◀")
+        btn_prev.setIcon(make_nav_chevron_icon(left=True, color_hex="#145A32", size=14))
+        btn_prev.setIconSize(QSize(14, 14))
         btn_prev.setFixedSize(30, 30)
         btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_prev.setToolTip("Сдвинуть на 1 рабочий день назад")
+        btn_prev.setToolTip("Назад")
         btn_prev.setStyleSheet(
-            "QToolButton { background: #FFFFFF; color: #145A32; border: 1px solid #C2D4CA; border-radius: 7px; font-weight: 700; }"
+            "QToolButton { background: #FFFFFF; border: 1px solid #C2D4CA; border-radius: 7px; }"
             "QToolButton:hover { background: #E6F7EC; border-color: #198744; }"
         )
-        btn_prev.clicked.connect(lambda: self._pan_days(-1))
+        btn_prev.clicked.connect(lambda: self._pan_current_view(-1))
 
         btn_next = QToolButton()
-        btn_next.setText("▶")
+        btn_next.setIcon(make_nav_chevron_icon(left=False, color_hex="#145A32", size=14))
+        btn_next.setIconSize(QSize(14, 14))
         btn_next.setFixedSize(30, 30)
         btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_next.setToolTip("Сдвинуть на 1 рабочий день вперёд")
+        btn_next.setToolTip("Вперёд")
         btn_next.setStyleSheet(
-            "QToolButton { background: #FFFFFF; color: #145A32; border: 1px solid #C2D4CA; border-radius: 7px; font-weight: 700; }"
+            "QToolButton { background: #FFFFFF; border: 1px solid #C2D4CA; border-radius: 7px; }"
             "QToolButton:hover { background: #E6F7EC; border-color: #198744; }"
         )
-        btn_next.clicked.connect(lambda: self._pan_days(1))
+        btn_next.clicked.connect(lambda: self._pan_current_view(1))
 
         self.btn_today = QPushButton("Сегодня")
         self.btn_today.setFixedHeight(30)
@@ -1332,6 +1612,7 @@ class WorkloadDialog(QDialog):
         )
         self.btn_today.clicked.connect(self._jump_to_today)
 
+        top.addWidget(self.btn_view_mode)
         top.addWidget(self.btn_date_jump)
         top.addWidget(btn_prev)
         top.addWidget(btn_next)
@@ -1364,40 +1645,52 @@ class WorkloadDialog(QDialog):
         top.addWidget(self.btn_add)
         root.addWidget(top_bar, 0)
 
-        # ---- Expanding Board Area ----
+        # ---- Expanding Center Stack (Page 0: 5-Day Board, Page 1: 2-Week / Month Overview) ----
         mid = QHBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(2)
 
         btn_side_l = QToolButton()
-        btn_side_l.setText("‹")
-        btn_side_l.setFixedWidth(22)
+        btn_side_l.setIcon(make_nav_chevron_icon(left=True, color_hex="#6D8A7B", size=16))
+        btn_side_l.setIconSize(QSize(16, 16))
+        btn_side_l.setFixedSize(26, 44)
         btn_side_l.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_side_l.setToolTip("Предыдущий рабочий день")
+        btn_side_l.setToolTip("Назад")
         btn_side_l.setStyleSheet(
-            "QToolButton { background: transparent; color: #7F9A8C; border: none; font-size: 22pt; font-weight: 600; }"
-            "QToolButton:hover { color: #145A32; background: #DCECE2; border-radius: 6px; }"
+            "QToolButton { background: transparent; border: none; border-radius: 7px; }"
+            "QToolButton:hover { background: #DCECE2; }"
         )
-        btn_side_l.clicked.connect(lambda: self._pan_days(-1))
+        btn_side_l.clicked.connect(lambda: self._pan_current_view(-1))
+
+        self.view_stack = QStackedWidget()
+        self.view_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self.board = WorkloadBoardWidget()
         self.board.free_slot_clicked.connect(self._on_free_slot_clicked)
         self.board.entry_clicked.connect(self._on_entry_clicked)
         self.board.pan_days_requested.connect(self._pan_days)
 
+        self.overview_widget = WorkloadOverviewWidget()
+        self.overview_widget.day_clicked.connect(self._on_overview_day_clicked)
+        self.overview_widget.pan_requested.connect(self._pan_current_view)
+
+        self.view_stack.addWidget(self.board)
+        self.view_stack.addWidget(self.overview_widget)
+
         btn_side_r = QToolButton()
-        btn_side_r.setText("›")
-        btn_side_r.setFixedWidth(22)
+        btn_side_r.setIcon(make_nav_chevron_icon(left=False, color_hex="#6D8A7B", size=16))
+        btn_side_r.setIconSize(QSize(16, 16))
+        btn_side_r.setFixedSize(26, 44)
         btn_side_r.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_side_r.setToolTip("Следующий рабочий день")
+        btn_side_r.setToolTip("Вперёд")
         btn_side_r.setStyleSheet(
-            "QToolButton { background: transparent; color: #7F9A8C; border: none; font-size: 22pt; font-weight: 600; }"
-            "QToolButton:hover { color: #145A32; background: #DCECE2; border-radius: 6px; }"
+            "QToolButton { background: transparent; border: none; border-radius: 7px; }"
+            "QToolButton:hover { background: #DCECE2; }"
         )
-        btn_side_r.clicked.connect(lambda: self._pan_days(1))
+        btn_side_r.clicked.connect(lambda: self._pan_current_view(1))
 
         mid.addWidget(btn_side_l, 0, Qt.AlignmentFlag.AlignVCenter)
-        mid.addWidget(self.board, 1)
+        mid.addWidget(self.view_stack, 1)
         mid.addWidget(btn_side_r, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(mid, 1)
 
@@ -1411,32 +1704,108 @@ class WorkloadDialog(QDialog):
         self._cal_worker = w
         w.start()
 
+    def _calendar_day_info_provider(self, d: date) -> Dict[str, Any]:
+        # Load entries covering requested date if outside currently loaded window
+        min_d = d - timedelta(days=45)
+        max_d = d + timedelta(days=45)
+        entries_for_cal = self._store.list_entries(min_date=min_d, max_date=max_d)
+        return compute_day_overview_info(d, entries_for_cal, self._cal, self._settings)
+
+    def _make_cached_cal_provider(self) -> Callable[[date], Dict[str, Any]]:
+        """Fast per-popup cached provider so hovering across 42 calendar tiles has zero DB lag."""
+        all_near = self._store.list_entries(
+            min_date=date.today() - timedelta(days=90),
+            max_date=date.today() + timedelta(days=365),
+        )
+        cache: Dict[date, Dict[str, Any]] = {}
+        now_snap = datetime.now()
+
+        def _get(d: date) -> Dict[str, Any]:
+            if d not in cache:
+                cache[d] = compute_day_overview_info(d, all_near, self._cal, self._settings, now_dt=now_snap)
+            return cache[d]
+
+        return _get
+
     def _visible_days(self) -> List[date]:
         if self._anchor_mode == "center":
             return self._cal.collect_workdays_centered(self._anchor_date, before=2, after=2)
         return self._cal.collect_workdays_from(self._anchor_date, count=5)
 
+    def _cycle_view_mode(self) -> None:
+        idx = self._VIEW_MODES.index(self._view_mode) if self._view_mode in self._VIEW_MODES else 0
+        nxt = self._VIEW_MODES[(idx + 1) % len(self._VIEW_MODES)]
+        self._set_view_mode(nxt)
+
+    def _set_view_mode(self, mode: str) -> None:
+        self._view_mode = mode if mode in self._VIEW_MODES else "5d"
+        self.btn_view_mode.setText(self._VIEW_MODE_LABELS[self._view_mode])
+        if self._view_mode == "month":
+            self._month_year = self._anchor_date.year
+            self._month_num = self._anchor_date.month
+        self.view_stack.setCurrentIndex(0 if self._view_mode == "5d" else 1)
+        self.refresh_board()
+
     def refresh_board(self) -> None:
         today = date.today()
-        vis_days = self._visible_days()
-        min_d = min(vis_days[0], today) - timedelta(days=14)
-        max_d = max(vis_days[-1], today) + timedelta(days=21)
-        self._entries = self._store.list_entries(min_date=min_d, max_date=max_d)
-        segs_by_date, _spans = compute_schedule(self._entries, self._cal, self._settings)
+        now_dt = datetime.now()
 
-        center_hi = self._cal.next_workday(self._anchor_date, include_self=True) if self._anchor_mode == "center" else None
-        self.board.set_board_data(
-            days=vis_days,
-            segments_by_date=segs_by_date,
-            cal=self._cal,
-            settings=self._settings,
-            center_highlight_date=center_hi,
+        if self._view_mode == "5d":
+            vis_days = self._visible_days()
+            min_d = min(vis_days[0], today) - timedelta(days=14)
+            max_d = max(vis_days[-1], today) + timedelta(days=21)
+            self._entries = self._store.list_entries(min_date=min_d, max_date=max_d)
+            segs_by_date, _spans = compute_schedule(self._entries, self._cal, self._settings)
+
+            center_hi = self._cal.next_workday(self._anchor_date, include_self=True) if self._anchor_mode == "center" else None
+            self.board.set_board_data(
+                days=vis_days,
+                segments_by_date=segs_by_date,
+                cal=self._cal,
+                settings=self._settings,
+                center_highlight_date=center_hi,
+            )
+
+            if self._anchor_mode == "center":
+                self.btn_date_jump.setText(format_date_long_ru(center_hi or self._anchor_date))
+            else:
+                self.btn_date_jump.setText(f"Сегодня: {format_date_long_ru(today)}")
+            return
+
+        if self._view_mode == "2w":
+            grid = collect_two_weeks_weekdays(self._anchor_date)
+            d_first = grid[0][0]
+            d_last = grid[-1][-1]
+            self._entries = self._store.list_entries(min_date=d_first - timedelta(days=7), max_date=d_last + timedelta(days=7))
+            info_map: Dict[date, Dict[str, Any]] = {}
+            for row in grid:
+                for d in row:
+                    info_map[d] = compute_day_overview_info(d, self._entries, self._cal, self._settings, now_dt=now_dt)
+            self.overview_widget.set_overview_data(
+                mode="2w",
+                grid_rows=grid,
+                info_by_date=info_map,
+            )
+            self.btn_date_jump.setText(f"{format_short_day_ru(d_first)} – {format_short_day_ru(d_last)} {d_last.year}")
+            return
+
+        # Month overview
+        grid = collect_month_grid(self._month_year, self._month_num)
+        d_first = grid[0][0]
+        d_last = grid[-1][-1]
+        self._entries = self._store.list_entries(min_date=d_first - timedelta(days=7), max_date=d_last + timedelta(days=7))
+        info_map = {}
+        for row in grid:
+            for d in row:
+                info_map[d] = compute_day_overview_info(d, self._entries, self._cal, self._settings, now_dt=now_dt)
+        self.overview_widget.set_overview_data(
+            mode="month",
+            grid_rows=grid,
+            info_by_date=info_map,
+            focus_year=self._month_year,
+            focus_month=self._month_num,
         )
-
-        if self._anchor_mode == "center":
-            self.btn_date_jump.setText(format_date_long_ru(center_hi or self._anchor_date))
-        else:
-            self.btn_date_jump.setText(f"Сегодня: {format_date_long_ru(today)}")
+        self.btn_date_jump.setText(format_month_year_ru(self._month_year, self._month_num))
 
     def _on_clock_tick(self) -> None:
         if self.isVisible():
@@ -1447,17 +1816,47 @@ class WorkloadDialog(QDialog):
         self._anchor_date = self._cal.shift_workdays(self._anchor_date, int(delta))
         self.refresh_board()
 
+    def _pan_current_view(self, delta: int) -> None:
+        step = -1 if int(delta) < 0 else 1
+        if self._view_mode == "5d":
+            self._pan_days(step)
+        elif self._view_mode == "2w":
+            self._anchor_date = self._anchor_date + timedelta(days=7 * step)
+            self.refresh_board()
+        else:
+            m = self._month_num + step
+            y = self._month_year
+            if m < 1:
+                m = 12
+                y -= 1
+            elif m > 12:
+                m = 1
+                y += 1
+            self._month_year = y
+            self._month_num = m
+            self._anchor_date = date(y, m, 1)
+            self.refresh_board()
+
     def _jump_to_today(self) -> None:
+        td = date.today()
         self._anchor_mode = "left"
-        self._anchor_date = self._cal.next_workday(date.today(), include_self=True)
-        self.refresh_board()
+        self._anchor_date = self._cal.next_workday(td, include_self=True)
+        self._month_year = td.year
+        self._month_num = td.month
+        if self._view_mode != "5d":
+            self._set_view_mode("5d")
+        else:
+            self.refresh_board()
 
     def _open_calendar_jump(self) -> None:
-        pop = _DateJumpPopup(self._anchor_date, parent=self)
+        cur_d = date(self._month_year, self._month_num, 1) if self._view_mode == "month" else self._anchor_date
+        pop = _DateJumpPopup(
+            cur_d,
+            day_info_provider=self._make_cached_cal_provider(),
+            parent=self,
+        )
         pop.date_picked.connect(self._on_calendar_date_picked)
-        gpos = self.btn_date_jump.mapToGlobal(QPoint(0, self.btn_date_jump.height() + 3))
-        pop.move(gpos)
-        pop.exec()
+        pop.show_below(self.btn_date_jump)
 
     def _on_calendar_date_picked(self, picked: date) -> None:
         if picked == date.today():
@@ -1465,7 +1864,17 @@ class WorkloadDialog(QDialog):
             return
         self._anchor_mode = "center"
         self._anchor_date = self._cal.next_workday(picked, include_self=True)
-        self.refresh_board()
+        self._month_year = picked.year
+        self._month_num = picked.month
+        self._set_view_mode("5d")
+
+    def _on_overview_day_clicked(self, picked: date) -> None:
+        if picked == date.today():
+            self._jump_to_today()
+            return
+        self._anchor_mode = "center"
+        self._anchor_date = self._cal.next_workday(picked, include_self=True)
+        self._set_view_mode("5d")
 
     def _open_settings(self) -> None:
         pwd, ok = QInputDialog.getText(
@@ -1525,6 +1934,7 @@ class WorkloadDialog(QDialog):
             initial_min=m0,
             initial_qty=preset_qty,
             edit_entry=None,
+            day_info_provider=self._make_cached_cal_provider(),
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -1559,6 +1969,7 @@ class WorkloadDialog(QDialog):
             initial_min=m0,
             initial_qty=int(target.get("qty") or 5),
             edit_entry=target,
+            day_info_provider=self._make_cached_cal_provider(),
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:

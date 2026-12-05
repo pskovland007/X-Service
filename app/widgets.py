@@ -1,3 +1,4 @@
+from datetime import date as _py_date, timedelta as _py_timedelta
 import re
 import math
 import time
@@ -41,6 +42,8 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QTableView,
+    QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -563,6 +566,27 @@ def make_chevron_icon(down: bool = True, color_hex: str = "#566573", size: int =
     else:
         poly = QPolygonF([QPointF(6, 28), QPointF(34, 28), QPointF(20, 10)])
     p.drawPolygon(poly)
+    p.end()
+    return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+def make_nav_chevron_icon(left: bool = True, color_hex: str = "#145A32", size: int = 14) -> QIcon:
+    """Draws a crisp, perfectly centered symmetric left/right chevron icon (Win7 & Win11 safe)."""
+    S = max(32, int(size) * 2)
+    pix = QPixmap(S, S)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(S / 100.0, S / 100.0)
+    pen = QPen(QColor(color_hex), 10.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    if left:
+        p.drawLine(QPointF(62, 22), QPointF(34, 50))
+        p.drawLine(QPointF(34, 50), QPointF(62, 78))
+    else:
+        p.drawLine(QPointF(38, 22), QPointF(66, 50))
+        p.drawLine(QPointF(66, 50), QPointF(38, 78))
     p.end()
     return QIcon(pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
@@ -1219,78 +1243,461 @@ class FlowLayout(QLayout):
         return y + line_h - rect.y() + m.bottom()
 
 
-class ThemedCalendarWidget(QCalendarWidget):
-    """Unified, unclipped calendar widget matching the app/tab theme cleanly."""
+_CAL_MONTHS_RU = (
+    "",
+    "Январь",
+    "Февраль",
+    "Март",
+    "Апрель",
+    "Май",
+    "Июнь",
+    "Июль",
+    "Август",
+    "Сентябрь",
+    "Октябрь",
+    "Ноябрь",
+    "Декабрь",
+)
+_CAL_WEEKDAYS_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 
-    def __init__(self, header_hex: str = "#1E6F43", accent_hex: str = "#198744", sel_hex: str = "#D4EFDF", parent=None):
+
+class _SoftCalendarGrid(QWidget):
+    """Custom QPainter rounded day grid (Variant B soft cell fill + crisp hover tooltips, zero clipped rows)."""
+
+    date_clicked = Signal(QDate)
+
+    def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setGridVisible(False)
-        self.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
-        self.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
-        self.setFixedSize(316, 248)
-        self.apply_colors(header_hex, accent_hex, sel_hex)
+        self.setMouseTracking(True)
+        self.setMinimumSize(324, 246)
+        self._year: int = QDate.currentDate().year()
+        self._month: int = QDate.currentDate().month()
+        self._selected: QDate = QDate.currentDate()
+        self._accent_hex: str = "#198744"
+        self._sel_hex: str = "#D4EFDF"
+        self._highlighted_dates: Dict[QDate, Tuple[str, str]] = {}
+        self._day_info_provider: Optional[Callable[[Any], Optional[Dict[str, Any]]]] = None
+        self._cell_rects: List[Tuple[QRectF, QDate, Optional[Dict[str, Any]]]] = []
+        self._hover_date: Optional[QDate] = None
 
-        wk_fmt = QTextCharFormat()
-        wk_fmt.setForeground(QBrush(QColor("#C06C62")))
-        self.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, wk_fmt)
-        self.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, wk_fmt)
+    def set_colors(self, accent_hex: str, sel_hex: str) -> None:
+        self._accent_hex = accent_hex or "#198744"
+        self._sel_hex = sel_hex or "#D4EFDF"
+        self.update()
+
+    def set_page(self, year: int, month: int) -> None:
+        self._year = int(year)
+        self._month = max(1, min(12, int(month)))
+        self.update()
+
+    def set_selected(self, qd: QDate) -> None:
+        if qd and qd.isValid():
+            self._selected = QDate(qd)
+            self.update()
+
+    def set_date_highlight(self, qd: QDate, bg_hex: str, fg_hex: str) -> None:
+        if not qd or not qd.isValid():
+            return
+        if bg_hex:
+            self._highlighted_dates[QDate(qd)] = (bg_hex, fg_hex)
+        else:
+            self._highlighted_dates.pop(QDate(qd), None)
+        self.update()
+
+    def set_day_info_provider(self, provider: Optional[Callable[[Any], Optional[Dict[str, Any]]]]) -> None:
+        self._day_info_provider = provider
+        self.update()
+
+    def _build_grid_dates(self) -> List[QDate]:
+        first_d = _py_date(self._year, self._month, 1)
+        lead = first_d.weekday()  # Monday = 0
+        start_d = first_d - _py_timedelta(days=lead)
+        out: List[QDate] = []
+        for i in range(42):
+            dd = start_d + _py_timedelta(days=i)
+            out.append(QDate(dd.year, dd.month, dd.day))
+        return out
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#FFFFFF"))
+
+        self._cell_rects = []
+        w = float(self.width())
+        h = float(self.height())
+        pad_x = 8.0
+        wd_h = 24.0
+        grid_top = wd_h + 4.0
+        grid_h = max(120.0, h - grid_top - 4.0)
+        col_w = (w - pad_x * 2.0) / 7.0
+        row_h = grid_h / 6.0
+
+        # Weekday header row
+        f_wd = QFont("Segoe UI", 8.8)
+        f_wd.setBold(True)
+        p.setFont(f_wd)
+        for ci, wd_lbl in enumerate(_CAL_WEEKDAYS_RU):
+            rx = pad_x + ci * col_w
+            p.setPen(QColor("#C86D63") if ci >= 5 else QColor("#5D7367"))
+            p.drawText(QRectF(rx, 2.0, col_w, wd_h), Qt.AlignmentFlag.AlignCenter, wd_lbl)
+
+        # Subtle divider below weekdays
+        p.setPen(QPen(QColor("#E6EFEA"), 1.0))
+        p.drawLine(QPointF(pad_x + 2, wd_h + 2.0), QPointF(w - pad_x - 2, wd_h + 2.0))
+
+        today_q = QDate.currentDate()
+        dates = self._build_grid_dates()
+        accent_c = QColor(self._accent_hex)
+
+        f_day = QFont("Segoe UI", 9.6)
+        f_day_b = QFont("Segoe UI", 9.6)
+        f_day_b.setBold(True)
+
+        for idx, qd in enumerate(dates):
+            ri = idx // 7
+            ci = idx % 7
+            in_month = (qd.month() == self._month and qd.year() == self._year)
+            is_today = (qd == today_q)
+            is_sel = (qd == self._selected)
+            is_hov = (self._hover_date is not None and qd == self._hover_date)
+            is_wknd = (ci >= 5)
+
+            cell_r = QRectF(
+                pad_x + ci * col_w + 2.5,
+                grid_top + ri * row_h + 2.0,
+                col_w - 5.0,
+                row_h - 4.0,
+            )
+
+            info: Optional[Dict[str, Any]] = None
+            if self._day_info_provider is not None:
+                try:
+                    info = self._day_info_provider(_py_date(qd.year(), qd.month(), qd.day()))
+                except Exception:
+                    info = None
+
+            self._cell_rects.append((cell_r, qd, info))
+
+            # Determine soft tile fill & text color
+            bg_c: Optional[QColor] = None
+            fg_c = QColor("#1E3127")
+            border_c: Optional[QColor] = None
+            border_w = 1.0
+
+            if info is not None:
+                if not in_month:
+                    bg_hex = str(info.get("bg") or "")
+                    if bg_hex and bg_hex.upper() != "#FFFFFF":
+                        bg_c = QColor(bg_hex)
+                        bg_c.setAlpha(110)
+                    fg_c = QColor("#B2C0B8") if not is_wknd else QColor("#DFB2AC")
+                else:
+                    bg_hex = str(info.get("bg") or "")
+                    if bg_hex and bg_hex.upper() != "#FFFFFF":
+                        bg_c = QColor(bg_hex)
+                    if info.get("muted"):
+                        fg_c = QColor("#C87C74") if is_wknd else QColor("#B07A74")
+                    elif info.get("fg"):
+                        fg_c = QColor(str(info["fg"]))
+                    else:
+                        fg_c = QColor("#1E3127")
+                    if info.get("border"):
+                        border_c = QColor(str(info["border"]))
+            else:
+                if not in_month:
+                    fg_c = QColor("#B8C4BE") if not is_wknd else QColor("#E2B9B4")
+                elif is_wknd:
+                    fg_c = QColor("#C06C62")
+                hl = self._highlighted_dates.get(qd)
+                if hl is not None and in_month:
+                    bg_c = QColor(hl[0])
+                    if hl[1]:
+                        fg_c = QColor(hl[1])
+
+            # Selected date styling:
+            # - When workload heat-map provider is active, keep the Variant B soft fill and draw a crisp dark-green 2px border!
+            # - In regular tabs, fill selected tile with accent green & crisp white text.
+            if is_sel:
+                if self._day_info_provider is not None:
+                    border_c = accent_c
+                    border_w = 2.0
+                    if bg_c is None:
+                        bg_c = QColor("#EEF7F1")
+                else:
+                    bg_c = accent_c
+                    fg_c = QColor("#FFFFFF")
+                    border_c = None
+            elif is_hov:
+                if bg_c is None:
+                    bg_c = QColor("#EEF7F2")
+                else:
+                    bg_c = bg_c.darker(104)
+                border_c = QColor("#8BC4A1")
+                border_w = 1.2
+            elif is_today:
+                border_c = accent_c
+                border_w = 1.3
+
+            if bg_c is not None or border_c is not None:
+                p.setBrush(bg_c if bg_c is not None else Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(border_c, border_w) if border_c is not None else Qt.PenStyle.NoPen)
+                p.drawRoundedRect(cell_r, 8.0, 8.0)
+
+            p.setFont(f_day_b if (is_today or is_sel or (self._highlighted_dates.get(qd) is not None and in_month)) else f_day)
+            p.setPen(fg_c)
+            p.drawText(cell_r, Qt.AlignmentFlag.AlignCenter, str(qd.day()))
+
+            # Tiny green dot under Today's number for instant orientation
+            if is_today:
+                dot_c = QColor("#FFFFFF") if (is_sel and self._day_info_provider is None) else accent_c
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(dot_c)
+                p.drawEllipse(QPointF(cell_r.center().x(), cell_r.bottom() - 4.2), 2.1, 2.1)
+
+        p.end()
+
+    def _hit(self, pos: QPoint) -> Tuple[Optional[QDate], Optional[Dict[str, Any]]]:
+        pt = QPointF(pos)
+        for rect, qd, info in self._cell_rects:
+            if rect.contains(pt):
+                return qd, info
+        return None, None
+
+    def mouseMoveEvent(self, event) -> None:
+        qd, info = self._hit(event.pos())
+        if qd != self._hover_date:
+            self._hover_date = qd
+            self.update()
+        if qd is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            tip = str((info or {}).get("tooltip") or "").strip()
+            if tip:
+                QToolTip.showText(self.mapToGlobal(event.pos()), tip, self)
+            else:
+                QToolTip.hideText()
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            QToolTip.hideText()
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_date is not None:
+            self._hover_date = None
+            self.update()
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            qd, _info = self._hit(event.pos())
+            if qd is not None:
+                self._selected = QDate(qd)
+                self.update()
+                self.date_clicked.emit(QDate(qd))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class ThemedCalendarWidget(QFrame):
+    """
+    Modern, softly rounded calendar widget matching X-Service's calm green/white aesthetic.
+    Replaces boxy QCalendarWidget everywhere in the app while keeping full API compatibility,
+    and optionally renders Variant B soft workload heat-map cell fills & hover tooltips.
+    """
+
+    clicked = Signal(QDate)
+
+    def __init__(
+        self,
+        header_hex: str = "#1E6F43",
+        accent_hex: str = "#198744",
+        sel_hex: str = "#D4EFDF",
+        show_today_button: bool = True,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("ModernCalendarCard")
+        self._header_hex = header_hex or "#1E6F43"
+        self._accent_hex = accent_hex or "#198744"
+        self._sel_hex = sel_hex or "#D4EFDF"
+        cur = QDate.currentDate()
+        self._year = cur.year()
+        self._month = cur.month()
+        self._selected = QDate(cur)
+
+        self.setFixedWidth(346)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
+
+        # Rounded header pill with symmetric vector chevrons
+        self._hdr_bar = QFrame()
+        self._hdr_bar.setObjectName("ModernCalHeader")
+        self._hdr_bar.setFixedHeight(36)
+        hl = QHBoxLayout(self._hdr_bar)
+        hl.setContentsMargins(6, 3, 6, 3)
+        hl.setSpacing(4)
+
+        self._btn_prev = QToolButton()
+        self._btn_prev.setFixedSize(28, 28)
+        self._btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_prev.setIcon(make_nav_chevron_icon(left=True, color_hex="#FFFFFF", size=13))
+        self._btn_prev.setIconSize(QSize(13, 13))
+        self._btn_prev.setStyleSheet(
+            "QToolButton { background: transparent; border: none; border-radius: 6px; }"
+            "QToolButton:hover { background: rgba(255, 255, 255, 45); }"
+        )
+        self._btn_prev.clicked.connect(lambda: self._step_month(-1))
+
+        self._btn_month_year = QPushButton("")
+        self._btn_month_year.setFixedHeight(28)
+        self._btn_month_year.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_month_year.setToolTip("Выбрать месяц")
+        self._btn_month_year.setStyleSheet(
+            "QPushButton { background: transparent; color: #FFFFFF; border: none; border-radius: 6px; "
+            "font-size: 10pt; font-weight: 700; padding: 0 10px; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 45); }"
+        )
+        self._btn_month_year.clicked.connect(self._open_month_menu)
+
+        self._btn_next = QToolButton()
+        self._btn_next.setFixedSize(28, 28)
+        self._btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_next.setIcon(make_nav_chevron_icon(left=False, color_hex="#FFFFFF", size=13))
+        self._btn_next.setIconSize(QSize(13, 13))
+        self._btn_next.setStyleSheet(
+            "QToolButton { background: transparent; border: none; border-radius: 6px; }"
+            "QToolButton:hover { background: rgba(255, 255, 255, 45); }"
+        )
+        self._btn_next.clicked.connect(lambda: self._step_month(1))
+
+        hl.addWidget(self._btn_prev)
+        hl.addStretch(1)
+        hl.addWidget(self._btn_month_year)
+        hl.addStretch(1)
+        hl.addWidget(self._btn_next)
+        root.addWidget(self._hdr_bar)
+
+        self._grid = _SoftCalendarGrid(self)
+        self._grid.date_clicked.connect(self._on_grid_clicked)
+        root.addWidget(self._grid)
+
+        if show_today_button:
+            foot = QHBoxLayout()
+            foot.setContentsMargins(2, 0, 2, 0)
+            foot.addStretch(1)
+            self._btn_today = QPushButton("Сегодня")
+            self._btn_today.setFixedHeight(28)
+            self._btn_today.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._btn_today.setStyleSheet(
+                "QPushButton { background: #EAFAF1; color: #145A32; border: 1px solid #A9DFBF; "
+                "border-radius: 7px; font-weight: 600; font-size: 8.8pt; padding: 0 14px; }"
+                "QPushButton:hover { background: #D4EFDF; border-color: #198744; }"
+            )
+            self._btn_today.clicked.connect(self._pick_today)
+            foot.addWidget(self._btn_today)
+            root.addLayout(foot)
+
+        self.apply_colors(self._header_hex, self._accent_hex, self._sel_hex)
+        self._sync_header_label()
 
     def apply_colors(self, header_hex: str, accent_hex: str, sel_hex: str) -> None:
+        self._header_hex = header_hex or "#1E6F43"
+        self._accent_hex = accent_hex or "#198744"
+        self._sel_hex = sel_hex or "#D4EFDF"
         self.setStyleSheet(
-            f"""
-            QCalendarWidget {{
-                background-color: #FFFFFF;
-                border: 1.5px solid {accent_hex};
-                border-radius: 6px;
-            }}
-            QCalendarWidget QWidget#qt_calendar_navigationbar {{
-                background-color: {header_hex};
-                min-height: 34px;
-                border-top-left-radius: 5px;
-                border-top-right-radius: 5px;
-                padding: 2px 6px;
-            }}
-            QCalendarWidget QToolButton {{
-                color: #FFFFFF;
-                background-color: transparent;
-                border: none;
-                border-radius: 4px;
-                font-weight: 600;
-                font-size: 10pt;
-                padding: 3px 7px;
-            }}
-            QCalendarWidget QToolButton:hover {{
-                background-color: rgba(255, 255, 255, 40);
-            }}
-            QCalendarWidget QToolButton::menu-indicator {{
-                image: none;
-            }}
-            QCalendarWidget QSpinBox {{
-                background-color: rgba(255, 255, 255, 235);
-                color: #1C2833;
-                border: none;
-                border-radius: 4px;
-                padding: 2px 6px;
-                min-height: 20px;
-            }}
-            QCalendarWidget QMenu {{
-                background-color: #FFFFFF;
-                color: #1C2833;
-                border: 1px solid #BDC3C7;
-            }}
-            QCalendarWidget QAbstractItemView:enabled {{
-                background-color: #FFFFFF;
-                color: #1C2833;
-                font-size: 9.5pt;
-                selection-background-color: {accent_hex};
-                selection-color: #FFFFFF;
-                outline: 0;
-            }}
-            QCalendarWidget QAbstractItemView:disabled {{
-                color: #BDC3C7;
-            }}
-            """
+            f"QFrame#ModernCalendarCard {{ background-color: #FFFFFF; border: 1.5px solid {self._accent_hex}; border-radius: 12px; }}"
         )
+        self._hdr_bar.setStyleSheet(
+            f"QFrame#ModernCalHeader {{ background-color: {self._header_hex}; border: none; border-radius: 8px; }}"
+        )
+        self._grid.set_colors(self._accent_hex, self._sel_hex)
+
+    def set_day_info_provider(self, provider: Optional[Callable[[Any], Optional[Dict[str, Any]]]]) -> None:
+        self._grid.set_day_info_provider(provider)
+
+    def _sync_header_label(self) -> None:
+        m_lbl = _CAL_MONTHS_RU[self._month] if 1 <= self._month <= 12 else str(self._month)
+        self._btn_month_year.setText(f"{m_lbl} {self._year}")
+
+    def _step_month(self, delta: int) -> None:
+        m = self._month + int(delta)
+        y = self._year
+        while m < 1:
+            m += 12
+            y -= 1
+        while m > 12:
+            m -= 12
+            y += 1
+        self.setCurrentPage(y, m)
+
+    def _open_month_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #FFFFFF; border: 1px solid #BDCAC2; border-radius: 7px; padding: 3px; }"
+            "QMenu::item { padding: 5px 14px; border-radius: 4px; color: #1C2833; }"
+            "QMenu::item:selected { background: #D4EFDF; color: #145A32; }"
+        )
+        for m_i in range(1, 13):
+            act = menu.addAction(f"{_CAL_MONTHS_RU[m_i]} {self._year}")
+            if m_i == self._month:
+                f = act.font()
+                f.setBold(True)
+                act.setFont(f)
+            act.triggered.connect(lambda _c=False, mi=m_i: self.setCurrentPage(self._year, mi))
+        menu.addSeparator()
+        act_py = menu.addAction(f"← {self._year - 1} год")
+        act_py.triggered.connect(lambda: self.setCurrentPage(self._year - 1, self._month))
+        act_ny = menu.addAction(f"→ {self._year + 1} год")
+        act_ny.triggered.connect(lambda: self.setCurrentPage(self._year + 1, self._month))
+        pos = self._btn_month_year.mapToGlobal(QPoint(0, self._btn_month_year.height() + 2))
+        menu.exec(pos)
+
+    def _on_grid_clicked(self, qd: QDate) -> None:
+        self._selected = QDate(qd)
+        self.clicked.emit(QDate(qd))
+
+    def _pick_today(self) -> None:
+        td = QDate.currentDate()
+        self.setSelectedDate(td)
+        self.setCurrentPage(td.year(), td.month())
+        self.clicked.emit(QDate(td))
+
+    # --- QCalendarWidget-compatible API ---
+    def setSelectedDate(self, qdate: QDate) -> None:
+        if qdate and qdate.isValid():
+            self._selected = QDate(qdate)
+            self._grid.set_selected(self._selected)
+
+    def selectedDate(self) -> QDate:
+        return QDate(self._selected)
+
+    def setCurrentPage(self, year: int, month: int) -> None:
+        self._year = int(year)
+        self._month = max(1, min(12, int(month)))
+        self._sync_header_label()
+        self._grid.set_page(self._year, self._month)
+
+    def setDateTextFormat(self, qdate: QDate, fmt: QTextCharFormat) -> None:
+        if not qdate or not qdate.isValid():
+            return
+        bg = fmt.background().color() if fmt.background().style() != Qt.BrushStyle.NoBrush else None
+        fg = fmt.foreground().color() if fmt.foreground().style() != Qt.BrushStyle.NoBrush else None
+        if bg is not None and bg.isValid():
+            self._grid.set_date_highlight(qdate, bg.name(), fg.name() if (fg is not None and fg.isValid()) else "#145A32")
+        else:
+            self._grid.set_date_highlight(qdate, "", "")
+
+    def setGridVisible(self, _visible: bool) -> None:
+        pass
+
+    def setVerticalHeaderFormat(self, _fmt) -> None:
+        pass
+
+    def setFirstDayOfWeek(self, _dow) -> None:
+        pass
 
 
 class _DismissablePopupFrame(QFrame):

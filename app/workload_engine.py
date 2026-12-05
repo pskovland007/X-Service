@@ -1478,3 +1478,171 @@ def compute_today_load_summary(
     if day_qty > g_lim:
         return pct, "orange"
     return pct, "green"
+
+
+# ==================== VARIANT B HEAT-MAP OVERVIEW HELPERS (CALENDAR / 2 WEEKS / MONTH) ====================
+_MONTH_NOM_RU = (
+    "", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+)
+_MONTH_SHORT_RU = (
+    "", "янв", "фев", "мар", "апр", "май", "июн",
+    "июл", "авг", "сен", "окт", "ноя", "дек",
+)
+
+# Variant B calm pastel fills for calendar, 2-week overview, and month overview
+VARIANT_B_COLORS: Dict[str, Tuple[str, str, str]] = {
+    # severity -> (bg_hex, fg_hex, border_hex)
+    "free": ("#FFFFFF", "#1E3127", "#D5E2DA"),
+    "green": ("#DDF4E6", "#145A32", "#9FD9B6"),
+    "orange": ("#FDEBD0", "#9A5B06", "#F5C07A"),
+    "red": ("#FADBD8", "#922B21", "#EE9B93"),
+    "off": ("#F4F6F5", "#B5837E", "#E3E9E6"),
+}
+
+
+def format_month_year_ru(year: int, month: int) -> str:
+    m_lbl = _MONTH_NOM_RU[month] if 1 <= month <= 12 else str(month)
+    return f"{m_lbl} {year}"
+
+
+def format_short_day_ru(d: date) -> str:
+    return f"{d.day} {_MONTH_SHORT_RU[d.month]}"
+
+
+def collect_two_weeks_weekdays(anchor: date) -> List[List[date]]:
+    """Returns 2 rows x 5 dates (Mon-Fri of anchor's week and the following week)."""
+    monday = anchor - timedelta(days=anchor.weekday())
+    row1 = [monday + timedelta(days=i) for i in range(5)]
+    row2 = [monday + timedelta(days=7 + i) for i in range(5)]
+    return [row1, row2]
+
+
+def collect_month_grid(year: int, month: int) -> List[List[date]]:
+    """Returns 6 rows x 7 dates (Mon-Sun) covering the entire requested month cleanly."""
+    first_d = date(int(year), int(month), 1)
+    start_d = first_d - timedelta(days=first_d.weekday())
+    rows: List[List[date]] = []
+    for r in range(6):
+        rows.append([start_d + timedelta(days=r * 7 + c) for c in range(7)])
+    return rows
+
+
+def compute_day_overview_info(
+    d: date,
+    entries: List[Dict[str, Any]],
+    cal: ProductionCalendarCache,
+    settings: Dict[str, Any],
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Computes Variant B pastel fill color and exact hover tooltip ("Можем взять ещё ~N шт.")
+    for any date `d` (used identically in Calendar Popup, 2-Week Overview, and Month Overview).
+    """
+    now_cur = now_dt or datetime.now()
+    today = now_cur.date()
+    d_label = format_day_column_title(d, today)
+
+    if not cal.is_workday(d):
+        bg, fg, bd = VARIANT_B_COLORS["off"]
+        return {
+            "date": d,
+            "is_workday": False,
+            "is_short_day": False,
+            "is_past": d < today,
+            "qty": 0,
+            "can_take_norm": 0,
+            "can_take_max": 0,
+            "severity": "off",
+            "bg": bg,
+            "fg": fg,
+            "border": bd,
+            "muted": True,
+            "tooltip": f"{d_label} — выходной / праздник (мастеров нет)",
+        }
+
+    segs = build_effective_segments(d, cal, settings)
+    ws = segs[0][0]
+    we = segs[-1][1]
+    is_short = cal.is_short_day(d)
+    g_lim = int(settings.get("green_day_limit", 60))
+    r_lim = int(settings.get("red_day_limit", 100))
+    h_lim = int(settings.get("hard_day_limit", 120))
+
+    day_entries = [e for e in entries if parse_iso_date(str(e.get("work_date") or "")) == d]
+    qty = sum(max(1, int(e.get("qty") or 1)) for e in day_entries)
+
+    if d < today:
+        sev = "free" if qty == 0 else ("red" if qty >= r_lim else ("orange" if qty > g_lim else "green"))
+        bg, fg, bd = VARIANT_B_COLORS[sev]
+        tip = f"{d_label} — прошедший день (было записано {qty} шт.)" if qty > 0 else f"{d_label} — прошедший день"
+        return {
+            "date": d,
+            "is_workday": True,
+            "is_short_day": is_short,
+            "is_past": True,
+            "qty": qty,
+            "can_take_norm": 0,
+            "can_take_max": 0,
+            "severity": sev,
+            "bg": bg,
+            "fg": fg,
+            "border": bd,
+            "muted": False,
+            "tooltip": tip,
+        }
+
+    # Exact remaining green & hard capacities
+    if d == today:
+        blocks = _layout_single_day(d, day_entries, cal, settings)
+        gaps = compute_day_free_gaps(d, blocks, cal, settings, now_dt=now_cur)
+        can_take_norm = sum(int(g.get("approx_qty") or 0) for g in gaps)
+        now_m = max(ws, float(now_cur.hour * 60 + now_cur.minute))
+        rem_hard_time = interval_hard_cartridges(d, now_m, we, cal, settings)
+        can_take_max = max(0, min(h_lim - qty, rem_hard_time))
+    else:
+        day_green_cap = min(g_lim, interval_green_cartridges(d, ws, we, cal, settings))
+        day_hard_cap = min(h_lim, interval_hard_cartridges(d, ws, we, cal, settings))
+        can_take_norm = max(0, day_green_cap - qty)
+        can_take_max = max(0, day_hard_cap - qty)
+
+    if qty == 0:
+        sev = "free"
+    elif qty >= r_lim:
+        sev = "red"
+    elif qty > g_lim:
+        sev = "orange"
+    else:
+        sev = "green"
+
+    bg, fg, bd = VARIANT_B_COLORS[sev]
+    short_note = " (сокр. до 17:00)" if is_short else ""
+    if can_take_norm > 0:
+        if qty > 0:
+            tip = f"{d_label}{short_note}: можем взять ещё ~{can_take_norm} шт. по норме (записано {qty} шт.)"
+        else:
+            tip = f"{d_label}{short_note}: свободно — можем взять ~{can_take_norm} шт."
+    elif can_take_max > 0:
+        agree_note = " (требует согласования!)" if qty >= r_lim else " (выше нормы)"
+        tip = f"{d_label}{short_note}: записано {qty} шт. — можно добрать до ~{can_take_max} шт.{agree_note}"
+    else:
+        if d == today and (now_cur.hour * 60 + now_cur.minute) >= we:
+            tip = f"{d_label}: рабочий день завершён (записано {qty} шт.)"
+        else:
+            tip = f"{d_label}{short_note}: день полностью заполнен ({qty} из {h_lim} шт.)"
+
+    return {
+        "date": d,
+        "is_workday": True,
+        "is_short_day": is_short,
+        "is_past": False,
+        "qty": qty,
+        "can_take_norm": can_take_norm,
+        "can_take_max": can_take_max,
+        "severity": sev,
+        "bg": bg,
+        "fg": fg,
+        "border": bd,
+        "muted": False,
+        "tooltip": tip,
+    }

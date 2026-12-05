@@ -3,7 +3,7 @@ from datetime import datetime
 import os
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -472,10 +472,11 @@ class SettingsDialog(QDialog):
 
         tw_lay.addWidget(work_box)
 
-        # Updates Box on Page 0
+        # Updates Box on Page 0 (generous vertical padding so status label never clips while downloading!)
         upd_box = QGroupBox("Обновления программы (GitHub Releases)")
         u_lay = QVBoxLayout(upd_box)
-        u_lay.setSpacing(6)
+        u_lay.setContentsMargins(12, 12, 12, 14)
+        u_lay.setSpacing(8)
         u_row = QHBoxLayout()
         self.upd_ver_lbl = QLabel(f"Текущая версия: <b>v{APP_VERSION}</b>")
         self.btn_check_upd = QPushButton("Проверить обновления")
@@ -494,17 +495,20 @@ class SettingsDialog(QDialog):
         self.upd_progress = QProgressBar()
         self.upd_progress.setRange(0, 100)
         self.upd_progress.setVisible(False)
-        self.upd_progress.setFixedHeight(16)
+        self.upd_progress.setFixedHeight(18)
         u_lay.addWidget(self.upd_progress)
 
         self.upd_status_lbl = QLabel("Нажмите «Проверить обновления», чтобы проверить наличие новой версии прямо сейчас.")
         self.upd_status_lbl.setWordWrap(True)
-        self.upd_status_lbl.setStyleSheet("color: #566573; font-size: 9pt;")
+        self.upd_status_lbl.setMinimumHeight(24)
+        self.upd_status_lbl.setStyleSheet("QLabel { color: #566573; font-size: 9pt; padding-bottom: 4px; background: transparent; border: none; }")
         u_lay.addWidget(self.upd_status_lbl)
         tw_lay.addWidget(upd_box)
+        tw_lay.addSpacing(10)
         tw_lay.addStretch(1)
 
-        self._pages.addWidget(_wrap_scroll(tab_work))
+        self._work_scroll = _wrap_scroll(tab_work)
+        self._pages.addWidget(self._work_scroll)
 
         # ==================== Page 1: Вкладки и цвета (ALL tabs!) ====================
         tab_colors_page = QWidget()
@@ -941,6 +945,12 @@ class SettingsDialog(QDialog):
         self._update_arch_stats_label()
         QMessageBox.critical(self, "Ошибка загрузки архивов", err)
 
+    def _scroll_work_page_to_bottom(self) -> None:
+        if getattr(self, "_work_scroll", None) is not None:
+            sb = self._work_scroll.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+
     def _check_updates_now(self) -> None:
         if self._update_worker is not None and self._update_worker.isRunning():
             return
@@ -950,6 +960,7 @@ class SettingsDialog(QDialog):
         self.upd_progress.setVisible(True)
         self.upd_status_lbl.setStyleSheet("color: #1B4F72; font-size: 9pt;")
         self.upd_status_lbl.setText("Подключение к GitHub Releases...")
+        QTimer.singleShot(20, self._scroll_work_page_to_bottom)
 
         w = UpdateCheckerThread(manual=True)
         w.status_update.connect(self.upd_status_lbl.setText)
@@ -973,6 +984,7 @@ class SettingsDialog(QDialog):
         self.upd_status_lbl.setStyleSheet("color: #145A32; font-weight: 600; font-size: 9.5pt;")
         self.upd_status_lbl.setText(f"Версия v{new_ver} скачана и готова к установке!")
         self.btn_install_upd.setVisible(True)
+        QTimer.singleShot(20, self._scroll_work_page_to_bottom)
         self.update_downloaded.emit(new_ver, file_path)
 
     def _on_upd_uptodate(self, cur_ver: str) -> None:
