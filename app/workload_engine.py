@@ -27,6 +27,38 @@ DEFAULT_WORKLOAD_SETTINGS: Dict[str, Any] = {
 }
 
 WORKLOAD_ADMIN_PASSWORD = "55555"
+DRAG_GRACE_SECONDS = 300  # 5 minutes after creation during which mouse drag-and-drop is allowed
+
+
+def drag_remaining_seconds(
+    created_at: str,
+    limit_sec: int = DRAG_GRACE_SECONDS,
+    now_dt: Optional[datetime] = None,
+) -> int:
+    """
+    Returns remaining seconds (0..limit_sec) during which a freshly created order can be dragged
+    with the mouse. Once 5 minutes have passed, returns 0 (only edit dialog can change it).
+    """
+    s = str(created_at or "").strip()
+    if not s:
+        return 0
+    dt_created: Optional[datetime] = None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%d.%m.%Y %H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M"):
+        try:
+            dt_created = datetime.strptime(s[:19], fmt)
+            break
+        except ValueError:
+            continue
+    if dt_created is None:
+        return 0
+    now_cur = now_dt or datetime.now()
+    elapsed = (now_cur - dt_created).total_seconds()
+    if elapsed < -120.0:
+        return 0
+    if elapsed < 0.0:
+        return int(limit_sec)
+    rem = float(limit_sec) - elapsed
+    return max(0, int(math.ceil(rem))) if rem > 0.0 else 0
 
 _FALLBACK_RU_HOLIDAYS = {
     (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8),
@@ -807,6 +839,7 @@ def _layout_single_day(
             "due_min": due_min,
             "order_idx": order_idx,
             "day_cum_qty": chrono_cum_by_uid.get(uid, qty),
+            "created_at": str(entry.get("created_at") or ""),
         }
 
         groups.sort(key=lambda g: g["g_start"])
@@ -960,6 +993,7 @@ def _layout_single_day(
                     "real_end_min": max(seg_start + 1.0, cur_top),
                     "severity": sev,
                     "day_cum_qty": int(item["day_cum_qty"]),
+                    "created_at": str(item.get("created_at") or ""),
                     "is_continued_next": False,
                     "is_continuation": False,
                 }

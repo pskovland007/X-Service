@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QRegion,
     QTextCharFormat,
 )
 from PySide6.QtWidgets import (
@@ -1243,6 +1244,22 @@ class FlowLayout(QLayout):
         return y + line_h - rect.y() + m.bottom()
 
 
+def apply_rounded_popup_mask(widget: QWidget, radius: float = 12.0) -> None:
+    """
+    Physically clips top-level frameless popup windows to a rounded rectangle using QWidget.setMask().
+    Eliminates black/white square corner artifacts on Windows 7, Windows 10, and Windows 11!
+    """
+    try:
+        r = widget.rect()
+        if r.width() <= 2 or r.height() <= 2:
+            return
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(r), float(radius), float(radius))
+        widget.setMask(QRegion(path.toFillPolygon().toPolygon()))
+    except Exception:
+        pass
+
+
 _CAL_MONTHS_RU = (
     "",
     "Январь",
@@ -1707,8 +1724,14 @@ class _DismissablePopupFrame(QFrame):
     + global app eventFilter so inner dropdowns never prematurely close the outer panel.
     """
 
-    def __init__(self, parent: Optional[QWidget] = None, allow_child_popups: bool = False):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        allow_child_popups: bool = False,
+        mask_radius: float = 0.0,
+    ):
         self._allow_child_popups = bool(allow_child_popups)
+        self._mask_radius: float = float(mask_radius or 0.0)
         flags = (
             (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
             if self._allow_child_popups
@@ -1739,8 +1762,15 @@ class _DismissablePopupFrame(QFrame):
                     pass
             self._app_filter_installed = False
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._mask_radius > 0.0:
+            apply_rounded_popup_mask(self, self._mask_radius)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if self._mask_radius > 0.0:
+            apply_rounded_popup_mask(self, self._mask_radius)
         self._install_app_filter()
 
     def hideEvent(self, event) -> None:
@@ -1995,8 +2025,8 @@ class UnifiedDatePicker(QWidget):
         self.setFixedSize(122, 28)
         self.setFocusProxy(self.line_edit)
 
-        self._popup = _DismissablePopupFrame(self)
-        self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
+        self._popup = _DismissablePopupFrame(self, mask_radius=12.0)
+        self._popup.setStyleSheet("QFrame { background: #FFFFFF; border: none; }")
         p_lay = QVBoxLayout(self._popup)
         p_lay.setContentsMargins(0, 0, 0, 0)
         self._cal = ThemedCalendarWidget(header_hex=header_hex, accent_hex=accent_hex, sel_hex=sel_hex)
@@ -2247,8 +2277,8 @@ class CalendarJumpButton(QWidget):
         self.setFixedHeight(28)
         self.setToolTip("Открыть календарь и перейти к выбранному дню")
 
-        self._popup = _DismissablePopupFrame(self)
-        self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
+        self._popup = _DismissablePopupFrame(self, mask_radius=12.0)
+        self._popup.setStyleSheet("QFrame { background: #FFFFFF; border: none; }")
         p_lay = QVBoxLayout(self._popup)
         p_lay.setContentsMargins(0, 0, 0, 0)
 

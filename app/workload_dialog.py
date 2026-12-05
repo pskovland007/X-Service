@@ -31,10 +31,13 @@ from app.widgets import (
     FL_DISPLAY,
     LiveSearchBox,
     ThemedCalendarWidget,
+    apply_rounded_popup_mask,
     make_nav_chevron_icon,
 )
 from app.workload_engine import (
+    DRAG_GRACE_SECONDS,
     WORKLOAD_ADMIN_PASSWORD,
+    drag_remaining_seconds,
     CalendarFetchThread,
     ProductionCalendarCache,
     WorkloadStore,
@@ -151,7 +154,7 @@ class _DateJumpPopup(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("WorkloadCalPopup")
-        self.setStyleSheet("QDialog#WorkloadCalPopup { background: transparent; border: none; }")
+        self.setStyleSheet("QDialog#WorkloadCalPopup { background: #FFFFFF; border: none; }")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -171,8 +174,17 @@ class _DateJumpPopup(QDialog):
         self._cal.clicked.connect(self._on_clicked)
         lay.addWidget(self._cal)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        apply_rounded_popup_mask(self, 12.0)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_rounded_popup_mask(self, 12.0)
+
     def show_below(self, anchor_widget: QWidget) -> None:
         self.adjustSize()
+        apply_rounded_popup_mask(self, 12.0)
         pos = anchor_widget.mapToGlobal(QPoint(0, anchor_widget.height() + 4))
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
         if screen is not None:
@@ -851,15 +863,16 @@ class WorkloadEntryDialog(QDialog):
 class WorkloadBoardWidget(QWidget):
     """
     Minimalist 5-day vertical workload canvas (QPainter):
-    - Time axis runs naturally TOP-TO-BOTTOM: 09:00 at top -> 18:00 at bottom!
+    - Time axis runs naturally TOP-TO-BOTTOM: 09:00 at top -> 18:00 at bottom
     - Expands smoothly to 100% of available height & width when window is resized/maximized
-    - Zero overlaps, zero micro-gaps (< 1 cart), zero cross-day spillover
-    - Clicking a white gap opens Add dialog with exact slot time
+    - Fresh orders (< 5 min after creation) can be dragged with LMB to another day/time with live preview
+    - Older orders (> 5 min) are protected from accidental dragging (editable via click)
     """
 
-    free_slot_clicked = Signal(object, int, int)  # date, due_min, approx_qty
-    entry_clicked = Signal(str)                   # entry_uid
-    pan_days_requested = Signal(int)              # delta working days (-1 or +1)
+    free_slot_clicked = Signal(object, int, int)       # date, due_min, approx_qty
+    entry_clicked = Signal(str)                        # entry_uid
+    entry_drag_dropped = Signal(str, object, int, dict)  # entry_uid, picked_date, picked_min, slot_info
+    pan_days_requested = Signal(int)                   # delta working days (-1 or +1)
 
     AXIS_W = 54
     PAD_TOP = 4
@@ -871,6 +884,7 @@ class WorkloadBoardWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(760, 420)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -878,6 +892,7 @@ class WorkloadBoardWidget(QWidget):
         self._center_highlight_date: Optional[date] = None
         self._segments_by_date: Dict[date, List[Dict[str, Any]]] = {}
         self._gaps_by_date: Dict[date, List[Dict[str, Any]]] = {}
+        self._all_entries: List[Dict[str, Any]] = []
         self._cal: Optional[ProductionCalendarCache] = None
         self._settings: Dict[str, Any] = {}
 
@@ -886,9 +901,21 @@ class WorkloadBoardWidget(QWidget):
         self._hover_gap_key: Optional[Tuple[date, float]] = None
         self._hover_entry_uid: str = ""
 
+        # Pan-by-drag state (empty space only)
         self._drag_start_x: Optional[int] = None
         self._drag_accum_x: float = 0.0
         self._did_pan_drag: bool = False
+
+        # Order Drag & Drop state (fresh < 5 min entries only)
+        self._press_pos: Optional[QPoint] = None
+        self._pressed_order: Optional[Dict[str, Any]] = None
+        self._pressed_order_date: Optional[date] = None
+        self._drag_locked_notified: bool = False
+        self._drag_order: Optional[Dict[str, Any]] = None
+        self._drag_origin_date: Optional[date] = None
+        self._drag_preview_date: Optional[date] = None
+        self._drag_preview_min: int = 0
+        self._drag_preview_info: Optional[Dict[str, Any]] = None
 
     def sizeHint(self) -> QSize:
         return QSize(940, 560)
@@ -900,18 +927,35 @@ class WorkloadBoardWidget(QWidget):
         cal: ProductionCalendarCache,
         settings: Dict[str, Any],
         center_highlight_date: Optional[date] = None,
+        all_entries: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self._days = list(days or [])
         self._segments_by_date = segments_by_date or {}
+        self._all_entries = list(all_entries or [])
         self._cal = cal
         self._settings = dict(settings)
         self._center_highlight_date = center_highlight_date
+        self._cancel_order_drag(redraw=False)
         now_dt = datetime.now()
         self._gaps_by_date = {
             d: compute_day_free_gaps(d, self._segments_by_date.get(d, []), cal, self._settings, now_dt=now_dt)
             for d in self._days
         }
         self.update()
+
+    def _cancel_order_drag(self, redraw: bool = True) -> None:
+        self._press_pos = None
+        self._pressed_order = None
+        self._pressed_order_date = None
+        self._drag_locked_notified = False
+        self._drag_order = None
+        self._drag_origin_date = None
+        self._drag_preview_date = None
+        self._drag_preview_min = 0
+        self._drag_preview_info = None
+        if redraw:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
 
     def _y_for_minute(self, m: float, body_top: float, body_bottom: float) -> float:
         """09:00 at top (body_top) -> 18:00 at bottom (body_bottom)."""
@@ -921,14 +965,15 @@ class WorkloadBoardWidget(QWidget):
         ratio = max(0.0, min(1.0, (float(m) - ws) / span))
         return body_top + ratio * (body_bottom - body_top)
 
-    def _minute_for_y(self, y: float, body_top: float, body_bottom: float) -> int:
+    def _minute_for_y(self, y: float, body_top: float, body_bottom: float, allow_start: bool = False) -> int:
         ws = float(self._settings.get("work_start_min", 540))
         we = float(self._settings.get("work_end_min", 1080))
         h = max(1.0, body_bottom - body_top)
         ratio = max(0.0, min(1.0, (float(y) - body_top) / h))
         raw_m = ws + ratio * (we - ws)
         snapped = int(round(raw_m / 15.0) * 15)
-        return max(int(ws) + 15, min(int(we), snapped))
+        lo = int(ws) if allow_start else (int(ws) + 15)
+        return max(lo, min(int(we), snapped))
 
     def _layout_geometry(self) -> Tuple[float, float, float, float]:
         col_count = max(1, len(self._days))
@@ -938,6 +983,24 @@ class WorkloadBoardWidget(QWidget):
         body_top = card_top + self.HEADER_H + 6.0
         body_bottom = float(self.height()) - self.PAD_BOTTOM - 6.0
         return col_w, card_top, body_top, body_bottom
+
+    def _column_date_for_x(self, x: float) -> Optional[date]:
+        if not self._days:
+            return None
+        col_w, _ct, _bt, _bb = self._layout_geometry()
+        for idx, d in enumerate(self._days):
+            cx = float(self.AXIS_W) + idx * (col_w + self.COL_GAP)
+            if (cx - self.COL_GAP * 0.5) <= x <= (cx + col_w + self.COL_GAP * 0.5):
+                return d
+        return None
+
+    def _column_rect_for_date(self, target_d: date) -> Optional[Tuple[float, float]]:
+        if target_d not in self._days:
+            return None
+        col_w, _ct, _bt, _bb = self._layout_geometry()
+        idx = self._days.index(target_d)
+        cx = float(self.AXIS_W) + idx * (col_w + self.COL_GAP)
+        return cx + 6.0, max(20.0, col_w - 12.0)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -996,20 +1059,23 @@ class WorkloadBoardWidget(QWidget):
             "red": ("#E05252", "#BD3838"),
         }
 
+        drag_uid = str(self._drag_order.get("entry_uid") or "") if self._drag_order is not None else ""
+
         for idx, d in enumerate(self._days):
             cx = float(self.AXIS_W) + idx * (col_w + self.COL_GAP)
             card_rect = QRectF(cx, card_top, col_w, card_h)
             is_today = (d == today)
             is_center_hi = (self._center_highlight_date is not None and d == self._center_highlight_date)
+            is_drag_col = (self._drag_order is not None and self._drag_preview_date == d)
 
-            border_col = QColor("#198744") if (is_today or is_center_hi) else QColor("#C6D8CE")
-            border_w = 1.6 if (is_today or is_center_hi) else 1.2
+            border_col = QColor("#198744") if (is_today or is_center_hi or is_drag_col) else QColor("#C6D8CE")
+            border_w = 1.8 if is_drag_col else (1.6 if (is_today or is_center_hi) else 1.2)
             p.setPen(QPen(border_col, border_w))
-            p.setBrush(QColor("#FFFFFF"))
+            p.setBrush(QColor("#FAFEFB") if is_drag_col else QColor("#FFFFFF"))
             p.drawRoundedRect(card_rect, 9, 9)
 
             hdr_rect = QRectF(cx + 0.8, card_top + 0.8, col_w - 1.6, self.HEADER_H)
-            hdr_bg = QColor("#D5E9DC") if is_today else (QColor("#DFEFE5") if is_center_hi else QColor("#EBF3EE"))
+            hdr_bg = QColor("#D5E9DC") if (is_today or is_drag_col) else (QColor("#DFEFE5") if is_center_hi else QColor("#EBF3EE"))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(hdr_bg)
             p.drawRoundedRect(hdr_rect, 8, 8)
@@ -1019,7 +1085,7 @@ class WorkloadBoardWidget(QWidget):
             p.drawLine(QPointF(cx + 1, card_top + self.HEADER_H), QPointF(cx + col_w - 1, card_top + self.HEADER_H))
 
             p.setFont(f_hdr)
-            p.setPen(QColor("#145A32") if (is_today or is_center_hi) else QColor("#243B30"))
+            p.setPen(QColor("#145A32") if (is_today or is_center_hi or is_drag_col) else QColor("#243B30"))
             title_txt = format_day_column_title(d, today)
             if self._cal is not None and self._cal.is_short_day(d):
                 title_txt += " · сокр."
@@ -1033,7 +1099,6 @@ class WorkloadBoardWidget(QWidget):
             inner_x = cx + 6.0
             inner_w = max(20.0, col_w - 12.0)
 
-            # Shortened pre-holiday day bottom non-working cap (17:00 -> 18:00 at bottom)
             if self._cal is not None and self._cal.is_short_day(d):
                 p_segs = build_day_power_segments(d, self._cal, self._settings)
                 if p_segs and p_segs[-1][1] < we:
@@ -1043,7 +1108,6 @@ class WorkloadBoardWidget(QWidget):
                         p.setBrush(QColor("#F4F6F5"))
                         p.drawRoundedRect(QRectF(inner_x, y_cut + 2.0, inner_w, body_bottom - y_cut - 2.0), 6, 6)
 
-            # Free white gaps (09:00 top -> 18:00 bottom: start_min is y_top, end_min is y_bot)
             for gap in self._gaps_by_date.get(d, []):
                 y_top = self._y_for_minute(gap["start_min"], body_top, body_bottom)
                 y_bot = self._y_for_minute(gap["end_min"], body_top, body_bottom)
@@ -1051,12 +1115,11 @@ class WorkloadBoardWidget(QWidget):
                 if gh >= 6.0:
                     grect = QRectF(inner_x, y_top + 1.5, inner_w, max(4.0, gh - 3.0))
                     self._gap_hit_rects.append((grect, gap, d))
-                    if self._hover_gap_key == (d, float(gap["start_min"])):
+                    if self._drag_order is None and self._hover_gap_key == (d, float(gap["start_min"])):
                         p.setPen(QPen(QColor("#A3D9B5"), 1.2, Qt.PenStyle.DashLine))
                         p.setBrush(QColor("#F2FBF5"))
                         p.drawRoundedRect(grect, 6, 6)
 
-            # Past time block on Today (from 09:00 top down to Now, matching order block style)
             if is_today and now_m > ws + 1.0:
                 clamped_now = min(float(we), now_m)
                 y_top = self._y_for_minute(ws, body_top, body_bottom)
@@ -1068,7 +1131,6 @@ class WorkloadBoardWidget(QWidget):
                     p.setBrush(QColor("#CFD7D3"))
                     p.drawRoundedRect(past_rect, 7, 7)
 
-            # Clean non-overlapping order blocks (start_min at top, end_min at bottom)
             for seg in self._segments_by_date.get(d, []):
                 y_top = self._y_for_minute(seg["start_min"], body_top, body_bottom)
                 y_bot = self._y_for_minute(seg["end_min"], body_top, body_bottom)
@@ -1077,36 +1139,57 @@ class WorkloadBoardWidget(QWidget):
                 brect = QRectF(inner_x, y_top + 1.5, inner_w, bh)
                 self._order_hit_rects.append((brect, seg, d))
 
+                is_being_dragged = bool(drag_uid and str(seg.get("entry_uid") or "") == drag_uid)
                 is_past_blk = (d < today) or (is_today and float(seg["due_min"]) <= now_m)
                 if is_past_blk:
                     bg_hex, bd_hex = "#A5B2AC", "#8E9C96"
                 else:
                     bg_hex, bd_hex = sev_palette.get(str(seg.get("severity") or "green"), ("#43A062", "#31804C"))
 
-                is_hov = bool(self._hover_entry_uid and seg.get("entry_uid") == self._hover_entry_uid)
+                is_hov = bool(self._drag_order is None and self._hover_entry_uid and seg.get("entry_uid") == self._hover_entry_uid)
                 fill_c = QColor(bg_hex).lighter(108) if is_hov else QColor(bg_hex)
-                p.setPen(QPen(QColor("#145A32") if is_hov else QColor(bd_hex), 1.6 if is_hov else 1.1))
-                p.setBrush(fill_c)
                 rad = min(7.0, bh / 2.0)
-                p.drawRoundedRect(brect, rad, rad)
+
+                if is_being_dragged:
+                    fill_c.setAlpha(75)
+                    p.setPen(QPen(QColor(bd_hex), 1.4, Qt.PenStyle.DashLine))
+                    p.setBrush(fill_c)
+                    p.drawRoundedRect(brect, rad, rad)
+                else:
+                    p.setPen(QPen(QColor("#145A32") if is_hov else QColor(bd_hex), 1.6 if is_hov else 1.1))
+                    p.setBrush(fill_c)
+                    p.drawRoundedRect(brect, rad, rad)
 
                 main_lbl = f"{seg['client']} ({seg['qty_total']} шт.)"
                 p.setFont(f_blk)
-                p.setPen(QColor("#FFFFFF"))
+                txt_col = QColor("#FFFFFF")
+                if is_being_dragged:
+                    txt_col.setAlpha(150)
+                p.setPen(txt_col)
                 fm_b = QFontMetrics(f_blk)
-                elided = fm_b.elidedText(main_lbl, Qt.TextElideMode.ElideRight, int(max(12, inner_w - 12)))
+                rem_drag = drag_remaining_seconds(str(seg.get("created_at") or ""), now_dt=now_dt)
+                right_pad = 16 if (is_hov and rem_drag > 0 and bh >= 18.0) else 7
+                elided = fm_b.elidedText(main_lbl, Qt.TextElideMode.ElideRight, int(max(12, inner_w - 7 - right_pad)))
 
                 if bh >= 36.0 and seg.get("comment"):
-                    p.drawText(brect.adjusted(7, 5, -7, -16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, elided)
+                    p.drawText(brect.adjusted(7, 5, -right_pad, -16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, elided)
                     p.setFont(f_sub)
                     p.setPen(QColor("#EEF7F1"))
                     fm_s = QFontMetrics(f_sub)
-                    c_el = fm_s.elidedText(str(seg["comment"]), Qt.TextElideMode.ElideRight, int(max(12, inner_w - 12)))
-                    p.drawText(brect.adjusted(7, 22, -7, -3), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, c_el)
+                    c_el = fm_s.elidedText(str(seg["comment"]), Qt.TextElideMode.ElideRight, int(max(12, inner_w - 7 - right_pad)))
+                    p.drawText(brect.adjusted(7, 22, -right_pad, -3), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, c_el)
                 elif bh >= 15.0:
-                    p.drawText(brect.adjusted(7, 0, -7, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+                    p.drawText(brect.adjusted(7, 0, -right_pad, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
-            # Crimson "Сейчас HH:MM" line on Today
+                # Subtle 3-dot drag handle on hover ONLY for freshly created orders (< 5 min)
+                if is_hov and rem_drag > 0 and bh >= 18.0:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 200))
+                    gx = brect.right() - 8.5
+                    gy_mid = brect.center().y()
+                    for dy in (-4.5, 0.0, 4.5):
+                        p.drawEllipse(QPointF(gx, gy_mid + dy), 1.4, 1.4)
+
             if is_today and ws <= now_m <= we:
                 y_now = self._y_for_minute(now_m, body_top, body_bottom)
                 p.setPen(QPen(QColor("#D94A4A"), 2.0))
@@ -1127,7 +1210,126 @@ class WorkloadBoardWidget(QWidget):
                 p.setPen(QColor("#B03A2E"))
                 p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, now_tag)
 
+        # ---- LIVE DRAG & DROP PREVIEW OVERLAY ----
+        if (
+            self._drag_order is not None
+            and self._drag_preview_date is not None
+            and self._drag_preview_info is not None
+        ):
+            self._paint_drag_preview(p, body_top, body_bottom, today, f_blk)
+
         p.end()
+
+    def _paint_drag_preview(
+        self,
+        p: QPainter,
+        body_top: float,
+        body_bottom: float,
+        today: date,
+        f_blk: QFont,
+    ) -> None:
+        assert self._drag_order is not None
+        assert self._drag_preview_date is not None
+        assert self._drag_preview_info is not None
+
+        info = self._drag_preview_info
+        picked_d = self._drag_preview_date
+        picked_m = self._drag_preview_min
+        exec_d = info.get("exec_date", picked_d)
+        exec_m = int(info.get("exec_due_min", picked_m))
+        st = str(info.get("status") or "blocked")
+
+        # Choose colors matching status
+        if st == "green":
+            fill_c, bd_c, pill_bg, pill_fg = QColor(46, 204, 113, 185), QColor("#145A32"), QColor("#145A32"), QColor("#FFFFFF")
+            st_txt = "Свободно"
+            pen_style = Qt.PenStyle.SolidLine
+        elif st == "orange":
+            fill_c, bd_c, pill_bg, pill_fg = QColor(243, 156, 18, 195), QColor("#9A5B06"), QColor("#B9770E"), QColor("#FFFFFF")
+            st_txt = "Плотно (выше нормы)"
+            pen_style = Qt.PenStyle.SolidLine
+        elif st == "red_agree":
+            fill_c, bd_c, pill_bg, pill_fg = QColor(231, 76, 60, 195), QColor("#922B21"), QColor("#C0392B"), QColor("#FFFFFF")
+            st_txt = "НАДО СОГЛАСОВАТЬ!"
+            pen_style = Qt.PenStyle.SolidLine
+        else:
+            fill_c, bd_c, pill_bg, pill_fg = QColor(149, 165, 166, 160), QColor("#C0392B"), QColor("#922B21"), QColor("#FFFFFF")
+            st_txt = "Занято / невозможно"
+            pen_style = Qt.PenStyle.DashLine
+
+        # Ghost block drawn on execution day column (or picked column if blocked / rolled day off-screen)
+        draw_d = exec_d if (exec_d in self._days and info.get("can_submit")) else picked_d
+        col_geom = self._column_rect_for_date(draw_d)
+        if col_geom is None:
+            return
+        gx, gw = col_geom
+
+        if info.get("can_submit"):
+            ps = float(info.get("place_start", max(540, exec_m - 45)))
+            pe = float(info.get("place_end", exec_m))
+            if pe <= ps + 5.0:
+                ps = max(float(self._settings.get("work_start_min", 540)), pe - 35.0)
+            y_top = self._y_for_minute(ps, body_top, body_bottom)
+            y_bot = self._y_for_minute(pe, body_top, body_bottom)
+        else:
+            y_bot = self._y_for_minute(float(picked_m), body_top, body_bottom)
+            y_top = max(body_top, y_bot - 30.0)
+
+        bh = max(14.0, (y_bot - y_top) - 2.0)
+        grect = QRectF(gx, y_top + 1.0, gw, bh)
+
+        p.setPen(QPen(bd_c, 2.0, pen_style))
+        p.setBrush(fill_c)
+        p.drawRoundedRect(grect, 7.0, 7.0)
+
+        # Crisp ghost client label inside
+        lbl = f"{self._drag_order['client']} ({self._drag_order['qty_total']} шт.)"
+        p.setFont(f_blk)
+        p.setPen(QColor("#FFFFFF"))
+        fm_b = QFontMetrics(f_blk)
+        el = fm_b.elidedText(lbl, Qt.TextElideMode.ElideRight, int(max(16, gw - 12)))
+        if bh >= 16.0:
+            p.drawText(grect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, el)
+
+        # Crisp target deadline guide line across column
+        y_line = self._y_for_minute(float(exec_m if (draw_d == exec_d and info.get("can_submit")) else picked_m), body_top, body_bottom)
+        p.setPen(QPen(bd_c, 2.2))
+        p.drawLine(QPointF(gx - 3, y_line), QPointF(gx + gw + 3, y_line))
+
+        # Floating time + status pill badge (anchored on picked_d column, clamped cleanly inside widget!)
+        p_col = self._column_rect_for_date(picked_d) or (gx, gw)
+        px, pw = p_col
+        day_lbl = format_day_column_title(picked_d, today)
+        if info.get("rolled_to_prev_day"):
+            ex_lbl = format_day_column_title(exec_d, today)
+            line1 = f"{day_lbl} 09:00 → {ex_lbl} до {fmt_hhmm(exec_m)}"
+        else:
+            line1 = f"{day_lbl} · к {fmt_hhmm(picked_m)}"
+
+        f_pill = QFont("Segoe UI", 8.4)
+        f_pill.setBold(True)
+        f_pill_s = QFont("Segoe UI", 7.8)
+        fm1 = QFontMetrics(f_pill)
+        fm2 = QFontMetrics(f_pill_s)
+        pill_w = max(fm1.horizontalAdvance(line1), fm2.horizontalAdvance(st_txt)) + 20.0
+        pill_h = 36.0
+        pill_x = px + (pw - pill_w) / 2.0
+        pill_x = max(float(self.AXIS_W) + 4.0, min(float(self.width()) - pill_w - 8.0, pill_x))
+        pill_y = y_top - pill_h - 6.0
+        if pill_y < body_top + 2.0:
+            pill_y = min(body_bottom - pill_h - 2.0, y_bot + 6.0)
+
+        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+        p.setPen(QPen(QColor("#FFFFFF"), 1.5))
+        p.setBrush(pill_bg)
+        p.drawRoundedRect(pill_rect, 7.0, 7.0)
+
+        p.setFont(f_pill)
+        p.setPen(pill_fg)
+        p.drawText(QRectF(pill_x + 8, pill_y + 3, pill_w - 16, 16), Qt.AlignmentFlag.AlignCenter, line1)
+        p.setFont(f_pill_s)
+        p.setPen(QColor("#F4FAF6"))
+        p.drawText(QRectF(pill_x + 8, pill_y + 18, pill_w - 16, 15), Qt.AlignmentFlag.AlignCenter, st_txt)
 
     def _hit_test(self, pos: QPoint) -> Tuple[str, Any, Optional[date]]:
         pt = QPointF(pos)
@@ -1140,6 +1342,51 @@ class WorkloadBoardWidget(QWidget):
         return "", None, None
 
     def mouseMoveEvent(self, event) -> None:
+        # 1. Active or pending order drag
+        if self._drag_order is not None or self._pressed_order is not None:
+            if self._drag_order is None and self._pressed_order is not None and self._press_pos is not None:
+                dist = abs(event.pos().x() - self._press_pos.x()) + abs(event.pos().y() - self._press_pos.y())
+                if dist < 9:
+                    return
+                rem = drag_remaining_seconds(str(self._pressed_order.get("created_at") or ""))
+                if rem <= 0:
+                    if not self._drag_locked_notified:
+                        self._drag_locked_notified = True
+                        QToolTip.showText(
+                            self.mapToGlobal(event.pos()),
+                            "Перетаскивание заблокировано (прошло > 5 мин) — нажмите для редактирования",
+                            self,
+                        )
+                    return
+                self._drag_order = self._pressed_order
+                self._drag_origin_date = self._pressed_order_date
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                QToolTip.hideText()
+
+            if self._drag_order is not None and self._cal is not None:
+                target_d = self._column_date_for_x(float(event.pos().x()))
+                _cw, _ct, body_top, body_bottom = self._layout_geometry()
+                target_m = self._minute_for_y(float(event.pos().y()), body_top, body_bottom, allow_start=True)
+                if target_d is not None:
+                    if target_d != self._drag_preview_date or target_m != self._drag_preview_min or self._drag_preview_info is None:
+                        self._drag_preview_date = target_d
+                        self._drag_preview_min = target_m
+                        self._drag_preview_info = check_slot_availability(
+                            req_date=target_d,
+                            req_min=target_m,
+                            qty=int(self._drag_order.get("qty_total") or 1),
+                            entries=self._all_entries,
+                            cal=self._cal,
+                            settings=self._settings,
+                            exclude_uid=str(self._drag_order.get("entry_uid") or ""),
+                        )
+                else:
+                    self._drag_preview_date = None
+                    self._drag_preview_info = None
+                self.update()
+            return
+
+        # 2. Horizontal board panning (started on empty space)
         if self._drag_start_x is not None:
             dx = event.pos().x() - self._drag_start_x
             self._drag_start_x = event.pos().x()
@@ -1152,6 +1399,7 @@ class WorkloadBoardWidget(QWidget):
                 self.pan_days_requested.emit(delta)
             return
 
+        # 3. Normal hover tooltips
         kind, obj, d = self._hit_test(event.pos())
         new_gap_key = (d, float(obj["start_min"])) if (kind == "gap" and d is not None) else None
         new_uid = str(obj.get("entry_uid") or "") if kind == "order" else ""
@@ -1162,13 +1410,17 @@ class WorkloadBoardWidget(QWidget):
             self.update()
 
         if kind == "order" and obj is not None:
-            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            rem = drag_remaining_seconds(str(obj.get("created_at") or ""))
+            self.setCursor(Qt.CursorShape.OpenHandCursor if rem > 0 else Qt.CursorShape.PointingHandCursor)
             lines = [
                 f"{obj['client']} — {obj['qty_total']} шт.",
                 f"Готово к: {fmt_hhmm(obj['due_min'])}  (участок {fmt_hhmm(obj['start_min'])} – {fmt_hhmm(obj['end_min'])})",
             ]
             if obj.get("comment"):
                 lines.append(f"Примечание: {obj['comment']}")
+            if rem > 0:
+                mins_left = max(1, (rem + 59) // 60)
+                lines.append(f"Можно перетащить мышкой (ещё ~{mins_left} мин)")
             lines.append("Нажмите для редактирования или удаления")
             QToolTip.showText(self.mapToGlobal(event.pos()), "\n".join(lines), self)
         elif kind == "gap" and obj is not None:
@@ -1186,33 +1438,72 @@ class WorkloadBoardWidget(QWidget):
             QToolTip.hideText()
 
     def leaveEvent(self, event) -> None:
-        if self._hover_gap_key is not None or self._hover_entry_uid:
-            self._hover_gap_key = None
-            self._hover_entry_uid = ""
-            self.update()
-        QToolTip.hideText()
+        if self._drag_order is None:
+            if self._hover_gap_key is not None or self._hover_entry_uid:
+                self._hover_gap_key = None
+                self._hover_entry_uid = ""
+                self.update()
+            QToolTip.hideText()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start_x = event.pos().x()
-            self._drag_accum_x = 0.0
-            self._did_pan_drag = False
+            self.setFocus()
+            kind, obj, d = self._hit_test(event.pos())
+            if kind == "order" and obj is not None and d is not None:
+                self._press_pos = QPoint(event.pos())
+                self._pressed_order = dict(obj)
+                self._pressed_order_date = d
+                self._drag_locked_notified = False
+                self._drag_start_x = None
+            else:
+                self._press_pos = None
+                self._pressed_order = None
+                self._pressed_order_date = None
+                self._drag_start_x = event.pos().x()
+                self._drag_accum_x = 0.0
+                self._did_pan_drag = False
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            # Case A: Finished an active order drag
+            if self._drag_order is not None:
+                drag_ord = dict(self._drag_order)
+                orig_d = self._drag_origin_date
+                targ_d = self._drag_preview_date
+                targ_m = self._drag_preview_min
+                info = dict(self._drag_preview_info) if self._drag_preview_info is not None else None
+                self._cancel_order_drag(redraw=True)
+                if targ_d is not None and info is not None:
+                    exec_d = info.get("exec_date", targ_d)
+                    exec_m = int(info.get("exec_due_min", targ_m))
+                    orig_m = int(round(float(drag_ord.get("due_min") or 0)))
+                    if exec_d != orig_d or abs(exec_m - orig_m) >= 2:
+                        self.entry_drag_dropped.emit(str(drag_ord.get("entry_uid") or ""), targ_d, targ_m, info)
+                event.accept()
+                return
+
+            # Case B: Clicked an order without dragging (or attempted drag on >5min locked order)
+            if self._pressed_order is not None:
+                po = dict(self._pressed_order)
+                was_locked = self._drag_locked_notified
+                self._cancel_order_drag(redraw=False)
+                if not was_locked:
+                    self.entry_clicked.emit(str(po.get("entry_uid") or ""))
+                event.accept()
+                return
+
+            # Case C: Clicked empty space / white gap (or finished panning)
             was_pan = self._did_pan_drag
             self._drag_start_x = None
             self._drag_accum_x = 0.0
             self._did_pan_drag = False
             if not was_pan:
                 kind, obj, d = self._hit_test(event.pos())
-                if kind == "order" and obj is not None:
-                    self.entry_clicked.emit(str(obj.get("entry_uid") or ""))
-                elif kind == "gap" and obj is not None and d is not None:
+                if kind == "gap" and obj is not None and d is not None:
                     g_start = float(obj["start_min"])
                     g_end = float(obj["end_min"])
                     gap_dur = g_end - g_start
@@ -1231,7 +1522,17 @@ class WorkloadBoardWidget(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and (self._drag_order is not None or self._pressed_order is not None):
+            self._cancel_order_drag(redraw=True)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def wheelEvent(self, event) -> None:
+        if self._drag_order is not None:
+            event.accept()
+            return
         dy = event.angleDelta().y()
         if dy != 0:
             self.pan_days_requested.emit(-1 if dy > 0 else 1)
@@ -1668,6 +1969,7 @@ class WorkloadDialog(QDialog):
         self.board = WorkloadBoardWidget()
         self.board.free_slot_clicked.connect(self._on_free_slot_clicked)
         self.board.entry_clicked.connect(self._on_entry_clicked)
+        self.board.entry_drag_dropped.connect(self._on_entry_drag_dropped)
         self.board.pan_days_requested.connect(self._pan_days)
 
         self.overview_widget = WorkloadOverviewWidget()
@@ -1764,6 +2066,7 @@ class WorkloadDialog(QDialog):
                 cal=self._cal,
                 settings=self._settings,
                 center_highlight_date=center_hi,
+                all_entries=self._entries,
             )
 
             if self._anchor_mode == "center":
@@ -1990,6 +2293,80 @@ class WorkloadDialog(QDialog):
             self.workload_changed.emit()
             if mutated:
                 self.entry_mutated.emit(mutated)
+
+    def _on_entry_drag_dropped(
+        self,
+        entry_uid: str,
+        picked_date: date,
+        picked_min: int,
+        info: Dict[str, Any],
+    ) -> None:
+        target = next((e for e in self._entries if str(e.get("entry_uid") or "") == entry_uid), None)
+        if not target:
+            return
+        if not info.get("can_submit", False):
+            QMessageBox.warning(
+                self,
+                "Перенос невозможен",
+                str(info.get("reason") or "Выбранное время занято или превышен предел дня."),
+            )
+            return
+
+        today = date.today()
+        exec_d = info.get("exec_date", picked_date)
+        exec_m = int(info.get("exec_due_min", picked_min))
+        exec_lbl = format_day_column_title(exec_d, today)
+        cl_lbl = f"«{target.get('client') or 'Физ. лицо'} ({int(target.get('qty') or 1)} шт.)»"
+
+        extra_lines: List[str] = []
+        if info.get("rolled_to_prev_day"):
+            p_lbl = format_day_column_title(picked_date, today)
+            extra_lines.append(f"Выдача: {p_lbl} к 09:00 → выполнение ставится на {exec_lbl} до {fmt_hhmm(exec_m)}.")
+
+        st = str(info.get("status") or "green")
+        if st == "red_agree":
+            dlg_title = "Требуется согласование переноса"
+            body = f"⚠ НАДО СОГЛАСОВАТЬ!\n\nПеренести {cl_lbl} на {exec_lbl} к {fmt_hhmm(exec_m)}?"
+            if info.get("reason"):
+                extra_lines.append(str(info["reason"]))
+        elif st == "orange":
+            dlg_title = "Подтверждение переноса"
+            body = f"Перенести {cl_lbl} на {exec_lbl} к {fmt_hhmm(exec_m)}?"
+            extra_lines.append("Внимание: плотная загрузка (выше нормы).")
+        else:
+            dlg_title = "Подтверждение переноса"
+            body = f"Перенести {cl_lbl} на {exec_lbl} к {fmt_hhmm(exec_m)}?"
+
+        if extra_lines:
+            body = body + "\n\n" + "\n".join(extra_lines)
+
+        ans = QMessageBox.question(
+            self,
+            dlg_title,
+            body,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        comment = str(target.get("comment") or "").strip()
+        if info.get("rolled_to_prev_day"):
+            tag = f"к 09:00 {format_day_column_title(picked_date, today)}"
+            if "09:00" not in comment:
+                comment = f"{tag}; {comment}" if comment else tag
+
+        mutated = self._store.update_entry(
+            entry_uid=entry_uid,
+            work_date=exec_d,
+            start_min=exec_m,
+            client=str(target.get("client") or "Физ. лицо"),
+            qty=int(target.get("qty") or 1),
+            comment=comment,
+        )
+        self.refresh_board()
+        self.workload_changed.emit()
+        if mutated:
+            self.entry_mutated.emit(mutated)
 
     def closeEvent(self, event) -> None:
         if self._cal_worker is not None and self._cal_worker.isRunning():
