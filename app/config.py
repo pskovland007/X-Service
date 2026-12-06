@@ -33,6 +33,30 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "Флажок",
     ],
     "inkjet_parts": ["Промывка", "Прокачка", "Чип"],
+    "external_masters": ["Гена"],
+    "computer_works": [
+        "Диагностика",
+        "ТО (чистка + термопаста)",
+        "ТО с заменой термопрокладок",
+        "Установка Windows + драйверы",
+        "Настройка ПО / Office",
+        "Установка ЭЦП / КриптоПро / 1С",
+        "Перенос / восстановление данных",
+        "Замена / установка SSD / HDD",
+        "Установка / замена ОЗУ",
+        "Замена кулера / вентилятора",
+        "Замена / ремонт блока питания",
+        "Замена матрицы / ремонт подсветки",
+        "Замена клавиатуры",
+        "Замена АКБ (ноутбук / ИБП)",
+        "Ремонт петель / корпуса",
+        "Ремонт материнской платы / цепи питания",
+        "Прошивка BIOS",
+        "Замена лампы проектора",
+        "Сборка / апгрейд ПК",
+        "Выезд инженера / удалёнка",
+    ],
+    "computer_work_prices": {},
     "printer_works": [
         "ТО",
         "Диагностика",
@@ -67,12 +91,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "printer_work_prices": {},
     "active_year": "2027",
     "printers_active_sheet": "Принтеры",
+    "computers_active_sheet": "Компьютеры",
     "auto_rollover_2027": True,
     "rollover_2027_done": False,
     "tables_registry_ts": 0.0,
     "system_table": {},
     "tables": [],
     "printers_table": {},
+    "computers_table": {},
     "local_files": [],
     "hidden_tabs": [],
     "column_widths": {},
@@ -403,6 +429,10 @@ class AppConfig:
         val = str(self.data.get("printers_active_sheet") or "").strip()
         return val or "Принтеры"
 
+    def get_computers_active_sheet(self) -> str:
+        val = str(self.data.get("computers_active_sheet") or "").strip()
+        return val or "Компьютеры"
+
     def apply_auto_rollover_2027(self, today_dt: Optional[date] = None) -> bool:
         """
         Automatically switches both Cartridges and Printers active sheets to '2027' starting 2027-01-01
@@ -423,6 +453,9 @@ class AppConfig:
             if str(self.data.get("printers_active_sheet") or "").strip() != "2027":
                 self.data["printers_active_sheet"] = "2027"
                 changed = True
+            if str(self.data.get("computers_active_sheet") or "").strip() != "2027":
+                self.data["computers_active_sheet"] = "2027"
+                changed = True
             self.data["rollover_2027_done"] = True
             self.save()
             return changed
@@ -439,13 +472,18 @@ class AppConfig:
             prn = self.get_printers_table()
             if prn and str(prn.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
                 prn = None
+            comp = self.get_computers_table()
+            if comp and str(comp.get("spreadsheet_id") or "") == "LOCAL_COMPUTERS_TEST":
+                comp = None
             payload: Dict[str, Any] = {
                 "tables_registry_ts": ts_val,
                 "system_table": self.get_system_table() or {},
                 "tables": self.get_tables(),
                 "printers_table": prn or {},
+                "computers_table": comp or {},
                 "active_year": str(self.data.get("active_year") or "2027").strip() or "2027",
                 "printers_active_sheet": self.get_printers_active_sheet(),
+                "computers_active_sheet": self.get_computers_active_sheet(),
                 "auto_rollover_2027": bool(self.data.get("auto_rollover_2027", True)),
                 "rollover_2027_done": bool(self.data.get("rollover_2027_done", False)),
             }
@@ -503,11 +541,18 @@ class AppConfig:
                 pt = payload.get("printers_table")
                 self.set_printers_table(pt if isinstance(pt, dict) else None, autosave=False)
                 changed = True
+            if "computers_table" in payload:
+                ct = payload.get("computers_table")
+                self.set_computers_table(ct if isinstance(ct, dict) else None, autosave=False)
+                changed = True
             if payload.get("active_year"):
                 self.data["active_year"] = str(payload["active_year"]).strip()
                 changed = True
             if payload.get("printers_active_sheet"):
                 self.data["printers_active_sheet"] = str(payload["printers_active_sheet"]).strip()
+                changed = True
+            if payload.get("computers_active_sheet"):
+                self.data["computers_active_sheet"] = str(payload["computers_active_sheet"]).strip()
                 changed = True
             if "auto_rollover_2027" in payload:
                 self.data["auto_rollover_2027"] = bool(payload["auto_rollover_2027"])
@@ -768,6 +813,35 @@ class AppConfig:
         if autosave:
             self.save()
 
+    def get_computers_table(self) -> Optional[Dict[str, Any]]:
+        raw = self.data.get("computers_table")
+        if not isinstance(raw, dict):
+            return None
+        sid = str(raw.get("spreadsheet_id") or extract_spreadsheet_id(str(raw.get("url") or ""))).strip()
+        if not sid:
+            return None
+        return {
+            "name": str(raw.get("name") or "Компьютеры").strip() or "Компьютеры",
+            "url": str(raw.get("url") or sid).strip(),
+            "spreadsheet_id": sid,
+            "theme": str(raw.get("theme") or "peach").strip() or "peach",
+            "custom_color": str(raw.get("custom_color") or "").strip(),
+        }
+
+    def set_computers_table(self, tbl: Optional[Dict[str, Any]], autosave: bool = True) -> None:
+        if not tbl or not str(tbl.get("spreadsheet_id") or "").strip():
+            self.data["computers_table"] = {}
+        else:
+            self.data["computers_table"] = {
+                "name": str(tbl.get("name") or "Компьютеры").strip() or "Компьютеры",
+                "url": str(tbl.get("url") or tbl["spreadsheet_id"]).strip(),
+                "spreadsheet_id": str(tbl["spreadsheet_id"]).strip(),
+                "theme": str(tbl.get("theme") or "peach").strip() or "peach",
+                "custom_color": str(tbl.get("custom_color") or "").strip(),
+            }
+        if autosave:
+            self.save()
+
     def get_hidden_tabs(self) -> List[str]:
         raw = self.data.get("hidden_tabs") or []
         out = []
@@ -810,6 +884,13 @@ class AppConfig:
                 return {
                     "theme": str(pt.get("theme") or default_theme),
                     "custom_color": str(pt.get("custom_color") or ""),
+                }
+        if key == "computers":
+            ct = self.get_computers_table()
+            if ct:
+                return {
+                    "theme": str(ct.get("theme") or default_theme),
+                    "custom_color": str(ct.get("custom_color") or ""),
                 }
         if key.startswith("local:"):
             luid = key.split(":", 1)[1]

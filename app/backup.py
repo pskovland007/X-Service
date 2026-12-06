@@ -31,15 +31,21 @@ def create_daily_backup_xlsx(
     cache_db: CacheDB,
     active_year: str = "2027",
     force: bool = False,
+    printers_active_sheet: str = "",
+    computers_active_sheet: str = "",
 ) -> Optional[Path]:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
+    prn_sheet = str(printers_active_sheet or active_year or "Принтеры").strip()
+    comp_sheet = str(computers_active_sheet or "Компьютеры").strip()
+
     by_file = cache_db.get_active_year_records_by_file(active_year)
-    prn_rows = cache_db.get_active_year_printer_records(active_year)
+    prn_rows = cache_db.get_active_year_printer_records(prn_sheet)
+    comp_rows = cache_db.get_active_year_computer_records(comp_sheet)
     typo_rows = cache_db.get_typo_orders(include_deleted=False, limit=1000)
 
-    if not by_file and not prn_rows and not typo_rows:
+    if not by_file and not prn_rows and not comp_rows and not typo_rows:
         return None
 
     bkp_dir = get_backups_dir()
@@ -96,7 +102,7 @@ def create_daily_backup_xlsx(
 
     if prn_rows:
         ws_p = _new_sheet(
-            f"Принтеры_{active_year}",
+            f"Принтеры_{prn_sheet}",
             ["Клиент", "Квитанция", "Принтер-Копир", "S/n", "Счётчик", "Вып. работа", "Дата", "Мастер", "Стоимость", "Комментарий"],
         )
         for r in prn_rows:
@@ -111,6 +117,33 @@ def create_daily_backup_xlsx(
                     str(r.get("date_str") or ""),
                     str(r.get("master") or ""),
                     str(r.get("cost") or ""),
+                    str(r.get("comment") or ""),
+                ]
+            )
+
+    if comp_rows:
+        ws_c = _new_sheet(
+            f"Компьютеры_{comp_sheet}",
+            [
+                "Клиент", "Квитанция", "Тип", "Устройство", "S/n", "Вып. работа",
+                "Дата", "Мастер", "2-й мастер", "Отдать 2-му", "Итого", "Наша выручка", "Комментарий",
+            ],
+        )
+        for r in comp_rows:
+            ws_c.append(
+                [
+                    str(r.get("client") or ""),
+                    str(r.get("receipt") or ""),
+                    str(r.get("dev_type") or ""),
+                    str(r.get("device") or ""),
+                    str(r.get("serial") or ""),
+                    str(r.get("work") or ""),
+                    str(r.get("date_str") or ""),
+                    str(r.get("master") or ""),
+                    str(r.get("ext_master") or ""),
+                    int(r.get("ext_payout") or 0) or "",
+                    str(r.get("cost") or ""),
+                    int(r.get("our_revenue") or 0) or "",
                     str(r.get("comment") or ""),
                 ]
             )
@@ -259,7 +292,15 @@ class DailyBackupThread(QThread):
             if not self.force and last_date == today:
                 return
             active_year = str(self.config.get("active_year", "2027"))
-            xlsx_path = create_daily_backup_xlsx(self.cache_db, active_year=active_year, force=self.force)
+            prn_sh = self.config.get_printers_active_sheet()
+            comp_sh = self.config.get_computers_active_sheet()
+            xlsx_path = create_daily_backup_xlsx(
+                self.cache_db,
+                active_year=active_year,
+                force=self.force,
+                printers_active_sheet=prn_sh,
+                computers_active_sheet=comp_sh,
+            )
             snap_path = create_full_snapshot_zip(self.cache_db, self.config, force=self.force)
             if xlsx_path or snap_path:
                 self.config.set("last_backup_date", today)

@@ -499,10 +499,12 @@ class CatalogTab(QWidget):
         ("parts", "Расходные материалы"),
         ("toners", "Тонеры"),
         ("printer_works", "Работы (Принтеры)"),
+        ("computer_works", "Работы (Компьютеры)"),
         ("part_brands", "Производители"),
         ("typo_services", "Работы (Типография)"),
         ("orgs", "Клиенты"),
         ("masters", "Мастера"),
+        ("external_masters", "Сторонние мастера"),
     ]
 
     def __init__(self, cache_db: CacheDB, config: AppConfig, parent=None):
@@ -1164,6 +1166,14 @@ class CatalogTab(QWidget):
             self.btn_merge_sel.setVisible(False)
             self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Например: ТО, Замена печки...")
+        elif sec == "computer_works":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
+            self.price_host.setVisible(is_admin)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
+            self.ed_name.setPlaceholderText("Например: ТО, Установка Windows, Замена SSD...")
         elif sec == "typo_services":
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
@@ -1192,6 +1202,14 @@ class CatalogTab(QWidget):
             self.btn_merge_sel.setVisible(False)
             self.btn_switch_laser.setVisible(False)
             self.ed_name.setPlaceholderText("Имя мастера (например: Костя, Дэн)...")
+        elif sec == "external_masters":
+            self.lbl_type.setVisible(False)
+            self.ed_type_combo.setVisible(False)
+            self.model_part_host.setVisible(False)
+            self.price_host.setVisible(False)
+            self.btn_merge_sel.setVisible(False)
+            self.btn_switch_laser.setVisible(False)
+            self.ed_name.setPlaceholderText("Имя стороннего мастера (например: Гена)...")
         else:
             self.lbl_type.setVisible(False)
             self.ed_type_combo.setVisible(False)
@@ -1217,10 +1235,12 @@ class CatalogTab(QWidget):
             "parts": len(self.config.get("repair_parts") or []) + len(self.config.get("inkjet_parts") or []),
             "toners": len(self.config.get("toners") or []),
             "printer_works": len(self.config.get("printer_works") or []),
+            "computer_works": len(self.config.get("computer_works") or []),
             "part_brands": len(self.config.get("part_brands") or []),
             "typo_services": self.cache_db.count_typo_services(),
             "orgs": len(self.cache_db.get_all_orgs(by_frequency=False)),
             "masters": len(self.config.get("masters") or []),
+            "external_masters": len(self.config.get("external_masters") or []),
         }
         for k, v in counts.items():
             if k in self._sec_badges:
@@ -1288,6 +1308,14 @@ class CatalogTab(QWidget):
                     pr = self.config.get_item_pricing("printer_work_prices", nm)
                     rows.append({"name": nm, "price": pr["price"], "cogs": pr["cogs"]})
             headers = ["Работа (Принтеры)", "Цена (₽)", "Себест. (₽)"]
+        elif sec == "computer_works":
+            works = list(self.config.get("computer_works") or [])
+            total_cnt = len(works)
+            for nm in works:
+                if not q or q in nm.lower():
+                    pr = self.config.get_item_pricing("computer_work_prices", nm)
+                    rows.append({"name": nm, "price": pr["price"], "cogs": pr["cogs"]})
+            headers = ["Работа (Компьютеры)", "Цена (₽)", "Себест. (₽)"]
         elif sec == "part_brands":
             brands = list(self.config.get("part_brands") or ["Ориг.", "CET", "Hi-Black"])
             total_cnt = len(brands)
@@ -1302,6 +1330,13 @@ class CatalogTab(QWidget):
                 if not q or q in nm.lower():
                     rows.append({"name": nm})
             headers = ["Имя мастера"]
+        elif sec == "external_masters":
+            ext_list = list(self.config.get("external_masters") or ["Гена"])
+            total_cnt = len(ext_list)
+            for nm in ext_list:
+                if not q or q in nm.lower():
+                    rows.append({"name": nm})
+            headers = ["Сторонний мастер (2-й мастер ПК)"]
         elif sec == "typo_services":
             try:
                 self.cache_db.ensure_default_typo_services_seeded()
@@ -1368,7 +1403,7 @@ class CatalogTab(QWidget):
                 self.table.setItem(r_i, 3, it3)
             elif sec == "parts":
                 self.table.setItem(r_i, 1, QTableWidgetItem(item["col2"]))
-            elif sec == "printer_works":
+            elif sec in ("printer_works", "computer_works"):
                 it1 = QTableWidgetItem(str(item["price"]) if item["price"] > 0 else "—")
                 it2 = QTableWidgetItem(str(item["cogs"]) if item["cogs"] > 0 else "—")
                 it1.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
@@ -1437,7 +1472,7 @@ class CatalogTab(QWidget):
                 idx = self.ed_type_combo.findData(row.get("list_key", "repair_parts"))
                 if idx >= 0:
                     self.ed_type_combo.setCurrentIndex(idx)
-            elif sec == "printer_works":
+            elif sec in ("printer_works", "computer_works"):
                 self.ed_price.setValue(int(row.get("price") or 0))
                 self.ed_cogs.setValue(int(row.get("cogs") or 0))
             elif sec == "typo_services":
@@ -1633,11 +1668,20 @@ class CatalogTab(QWidget):
             if self._is_admin():
                 self.config.set_item_pricing("printer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
+        elif sec == "computer_works":
+            self.config.add_unique_list_item("computer_works", name)
+            if self._is_admin():
+                self.config.set_item_pricing("computer_work_prices", name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
         elif sec == "part_brands":
             self.config.add_unique_list_item("part_brands", name)
             self.toners_changed.emit()
         elif sec == "masters":
             self.config.add_unique_list_item("masters", name)
+            self.masters_changed.emit()
+            self.toners_changed.emit()
+        elif sec == "external_masters":
+            self.config.add_unique_list_item("external_masters", name)
             self.masters_changed.emit()
             self.toners_changed.emit()
         elif sec == "typo_services":
@@ -1704,6 +1748,13 @@ class CatalogTab(QWidget):
             if self._is_admin():
                 self.config.set_item_pricing("printer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
             self.toners_changed.emit()
+        elif sec == "computer_works":
+            self.config.rename_list_item("computer_works", old_name, new_name)
+            if old_name != new_name:
+                self.config.delete_item_pricing("computer_work_prices", old_name, autosave=False)
+            if self._is_admin():
+                self.config.set_item_pricing("computer_work_prices", new_name, self.ed_price.value(), self.ed_cogs.value())
+            self.toners_changed.emit()
         elif sec == "part_brands":
             self.config.rename_list_item("part_brands", old_name, new_name)
             self.toners_changed.emit()
@@ -1711,6 +1762,10 @@ class CatalogTab(QWidget):
             self.config.rename_list_item("masters", old_name, new_name)
             if str(self.config.get("current_master") or "").strip().lower() == old_name.lower():
                 self.config.set("current_master", new_name)
+            self.masters_changed.emit()
+            self.toners_changed.emit()
+        elif sec == "external_masters":
+            self.config.rename_list_item("external_masters", old_name, new_name)
             self.masters_changed.emit()
             self.toners_changed.emit()
         elif sec == "typo_services":
@@ -1775,6 +1830,11 @@ class CatalogTab(QWidget):
                 self.config.delete_list_item("printer_works", r["name"])
                 self.config.delete_item_pricing("printer_work_prices", r["name"])
             self.toners_changed.emit()
+        elif sec == "computer_works":
+            for r in sel:
+                self.config.delete_list_item("computer_works", r["name"])
+                self.config.delete_item_pricing("computer_work_prices", r["name"])
+            self.toners_changed.emit()
         elif sec == "part_brands":
             for r in sel:
                 self.config.delete_list_item("part_brands", r["name"])
@@ -1788,6 +1848,11 @@ class CatalogTab(QWidget):
                 self.config.delete_list_item("masters", r["name"])
             if str(self.config.get("current_master") or "").strip() not in remaining:
                 self.config.set("current_master", remaining[0])
+            self.masters_changed.emit()
+            self.toners_changed.emit()
+        elif sec == "external_masters":
+            for r in sel:
+                self.config.delete_list_item("external_masters", r["name"])
             self.masters_changed.emit()
             self.toners_changed.emit()
         elif sec == "typo_services":

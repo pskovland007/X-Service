@@ -61,6 +61,22 @@ PRINTER_ACTIVE_HEADERS = [
     "Комментарий",
 ]
 
+COMPUTER_ACTIVE_HEADERS = [
+    "Клиент",
+    "Квитанция",
+    "Тип",
+    "Устройство",
+    "S/n",
+    "Вып. работа",
+    "Дата",
+    "Мастер",
+    "2-й мастер",
+    "Отдать 2-му",
+    "Итого",
+    "Наша выручка",
+    "Комментарий",
+]
+
 DETAILS_SHEET_NAME = "Детали"
 DETAILS_HEADERS = [
     "Лист",
@@ -101,7 +117,7 @@ PRICE_HEADERS = [
 SERVICE_SHEETS = {
     "Настройки", "Справочники", "Прайс", "Отчёты",
     DETAILS_SHEET_NAME, COUNTER_SHEET_NAME,
-    "_История", "_Профили", "_Рекорды", "_Загруженность", "_Справочники", "Типография", "Типография_Услуги",
+    "_История", "_Профили", "_Рекорды", "_Загруженность", "_Справочники", "Типография", "Типография_Услуги", "Сводка",
 }
 
 WEAR_TEXT_MAP = {
@@ -865,7 +881,7 @@ class SheetsClient:
         ws = self._ensure_settings_sheet(sh)
         smap = self._read_settings_map(ws)
 
-        for key in ("toners", "repair_parts", "inkjet_parts", "printer_works", "part_brands", "masters"):
+        for key in ("toners", "repair_parts", "inkjet_parts", "printer_works", "computer_works", "part_brands", "masters", "external_masters"):
             local_list: List[str] = list(self.config.get(key) or [])
             remote_list: List[str] = []
             if key in smap:
@@ -2557,6 +2573,304 @@ class SheetsClient:
         ws = sh.worksheet(sheet_name)
         _retry_on_quota(lambda: ws.delete_rows(row_num))
 
+    # ==================== COMPUTERS / ELECTRONICS SHEETS SYNC ====================
+    @staticmethod
+    def _is_computer_header_row(row: List[str]) -> bool:
+        joined = " ".join(str(c or "").strip().lower() for c in row[:10])
+        if not joined:
+            return True
+        return ("клиент" in joined) and ("устройств" in joined or "вып." in joined or "тип" in joined)
+
+    @staticmethod
+    def _parse_money_cell(raw: Any) -> int:
+        s = str(raw or "").strip()
+        if not s:
+            return 0
+        tot = 0
+        for part in s.replace(",", ".").split("+"):
+            m = re.search(r"\d+(?:\.\d+)?", part)
+            if m:
+                try:
+                    tot += int(round(float(m.group(0))))
+                except ValueError:
+                    pass
+        return max(0, tot)
+
+    def ensure_computer_active_sheet(self, sh: Any, active_sheet: str = "Компьютеры") -> Any:
+        try:
+            ws = sh.worksheet(active_sheet)
+        except _get_gspread().WorksheetNotFound:
+            ws = _retry_on_quota(
+                lambda: sh.add_worksheet(title=active_sheet, rows=1000, cols=len(COMPUTER_ACTIVE_HEADERS))
+            )
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:M1",
+                    values=[COMPUTER_ACTIVE_HEADERS],
+                    value_input_option="USER_ENTERED",
+                )
+            )
+            return ws
+
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
+        if not first_row or all(not c.strip() for c in first_row):
+            if ws.col_count < len(COMPUTER_ACTIVE_HEADERS):
+                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(COMPUTER_ACTIVE_HEADERS)))
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name="A1:M1",
+                    values=[COMPUTER_ACTIVE_HEADERS],
+                    value_input_option="USER_ENTERED",
+                )
+            )
+        elif ws.col_count < len(COMPUTER_ACTIVE_HEADERS):
+            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(COMPUTER_ACTIVE_HEADERS)))
+        return ws
+
+    def _parse_computer_rows(
+        self, values: List[List[str]], start_row: int = 2, green_rows: Optional[set] = None
+    ) -> List[Dict[str, Any]]:
+        gset = green_rows or set()
+        records: List[Dict[str, Any]] = []
+        last_date = ""
+        for offset, row in enumerate(values):
+            r_num = start_row + offset
+            padded = list(row) + [""] * max(0, 13 - len(row))
+            if r_num <= 4 and self._is_computer_header_row(padded):
+                continue
+            client = padded[0].strip()
+            receipt = _clean_num_str(padded[1])
+            dev_type = padded[2].strip()
+            device = padded[3].strip()
+            serial = _clean_num_str(padded[4])
+            work = padded[5].strip()
+            raw_date = normalize_date_str(padded[6])
+            master = padded[7].strip()
+            ext_master = padded[8].strip()
+            ext_payout = self._parse_money_cell(padded[9])
+            cost_raw = _clean_num_str(padded[10])
+            total_rub = self._parse_money_cell(cost_raw)
+            our_rev_cell = self._parse_money_cell(padded[11])
+            our_rev = our_rev_cell if our_rev_cell > 0 else (max(0, total_rub - ext_payout) if total_rub > 0 else 0)
+            comment = padded[12].strip()
+
+            if raw_date:
+                last_date = raw_date
+            if not (client or receipt or device or serial or work):
+                continue
+            records.append(
+                {
+                    "row_num": r_num,
+                    "client": client,
+                    "receipt": receipt,
+                    "dev_type": dev_type,
+                    "device": device,
+                    "serial": serial,
+                    "work": work,
+                    "date_str": raw_date or last_date,
+                    "master": master,
+                    "ext_master": ext_master,
+                    "ext_payout": ext_payout,
+                    "cost": cost_raw,
+                    "total_rub": total_rub,
+                    "our_revenue": our_rev,
+                    "comment": comment,
+                    "billed": r_num in gset,
+                }
+            )
+        return records
+
+    def sync_computer_active_sheet(
+        self,
+        table_cfg: Dict[str, Any],
+        cache_db: CacheDB,
+        active_sheet: str = "Компьютеры",
+    ) -> int:
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self.ensure_computer_active_sheet(sh, active_sheet)
+        values = _retry_on_quota(lambda: ws.get("A2:M", value_render_option="FORMATTED_VALUE")) or []
+        green_rows: set = set()
+        if values:
+            try:
+                green_rows = self._read_column_a_green_rows_range(sh, active_sheet, 2, len(values) + 1)
+            except Exception:
+                green_rows = set()
+
+        records = self._parse_computer_rows(values, start_row=2, green_rows=green_rows)
+        file_id = table_cfg["spreadsheet_id"]
+        hash_key = f"computer_sheet_hash:{file_id}:{active_sheet}"
+        new_digest = _compute_records_digest(records)
+        old_digest = cache_db.get_meta(hash_key, "")
+        if old_digest and old_digest == new_digest and not cache_db.has_pending_ops_for_file(file_id):
+            existing_rows = cache_db.count_computer_sheet_records(file_id, active_sheet)
+            if existing_rows == len(records):
+                return len(records)
+
+        written = cache_db.replace_computer_sheet_records(
+            file_id=file_id,
+            file_name=table_cfg["name"],
+            sheet_name=active_sheet,
+            is_archive=False,
+            records=records,
+        )
+        cache_db.set_meta(hash_key, new_digest)
+        self.last_changed_file_ids.add(file_id)
+        return written
+
+    def sync_computer_archives(
+        self,
+        table_cfg: Dict[str, Any],
+        cache_db: CacheDB,
+        active_sheet: str = "Компьютеры",
+        force: bool = False,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[int, List[str]]:
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        total_loaded = 0
+        summary_lines: List[str] = []
+        chunk_size = 25000
+
+        for ws in sh.worksheets():
+            title = ws.title.strip()
+            if title == active_sheet or title in SERVICE_SHEETS:
+                continue
+            if not force and cache_db.is_archive_synced(table_cfg["spreadsheet_id"], title):
+                msg = f"{table_cfg['name']} / {title}: уже в кэше (пропуск)"
+                summary_lines.append(msg)
+                if progress_cb:
+                    progress_cb(msg)
+                continue
+
+            max_rows = max(ws.row_count, 1)
+            all_records: List[Dict[str, Any]] = []
+            start_row = 1
+            empty_chunks = 0
+            while start_row <= max_rows:
+                end_row = min(start_row + chunk_size - 1, max_rows)
+                if progress_cb:
+                    progress_cb(
+                        f"Загрузка архива «{table_cfg['name']}» → лист «{title}» (строки {start_row:,}–{end_row:,})...".replace(",", " ")
+                    )
+                rng = f"A{start_row}:M{end_row}"
+                chunk = (
+                    _retry_on_quota(
+                        lambda r=rng: ws.get(r, value_render_option="FORMATTED_VALUE"),
+                        progress_cb=progress_cb,
+                    )
+                    or []
+                )
+                if not chunk:
+                    empty_chunks += 1
+                    if empty_chunks >= 2:
+                        break
+                    start_row = end_row + 1
+                    continue
+                empty_chunks = 0
+                actual_end = start_row + len(chunk) - 1
+                g_rows = self._read_column_a_green_rows_range(sh, title, start_row, actual_end, progress_cb=progress_cb)
+                all_records.extend(self._parse_computer_rows(chunk, start_row=start_row, green_rows=g_rows))
+                if end_row >= max_rows:
+                    break
+                start_row = end_row + 1
+                time.sleep(0.35)
+
+            if not all_records:
+                continue
+            loaded = cache_db.replace_computer_sheet_records(
+                file_id=table_cfg["spreadsheet_id"],
+                file_name=table_cfg["name"],
+                sheet_name=title,
+                is_archive=True,
+                records=all_records,
+            )
+            total_loaded += loaded
+            line = f"{table_cfg['name']} / {title}: загружено {loaded:,} строк ПК (только чтение)".replace(",", " ")
+            summary_lines.append(line)
+            if progress_cb:
+                progress_cb(line)
+
+        return total_loaded, summary_lines
+
+    def _build_computer_row_values(self, record: Dict[str, Any]) -> List[Any]:
+        cost_str = str(record.get("cost") or "").strip()
+        if cost_str.startswith("="):
+            cost_str = "'" + cost_str
+        ext_master = str(record.get("ext_master") or "").strip()
+        ext_payout = max(0, int(record.get("ext_payout") or 0)) if ext_master else 0
+        total_rub = int(record.get("total_rub") or 0) or self._parse_money_cell(cost_str)
+        our_rev = max(0, total_rub - ext_payout) if total_rub > 0 else 0
+        return [
+            str(record.get("client") or "").strip(),
+            str(record.get("receipt") or "").strip(),
+            str(record.get("dev_type") or "").strip(),
+            str(record.get("device") or "").strip(),
+            str(record.get("serial") or "").strip(),
+            str(record.get("work") or "").strip(),
+            normalize_date_str(str(record.get("date_str") or "")),
+            str(record.get("master") or "").strip(),
+            ext_master,
+            ext_payout if ext_payout > 0 else "",
+            cost_str if cost_str else (total_rub if total_rub > 0 else ""),
+            our_rev if total_rub > 0 else "",
+            str(record.get("comment") or "").strip(),
+        ]
+
+    def append_computer_record(
+        self,
+        table_cfg: Dict[str, Any],
+        record: Dict[str, Any],
+        active_sheet: str = "Компьютеры",
+    ) -> int:
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self.ensure_computer_active_sheet(sh, active_sheet)
+        row_values = self._build_computer_row_values(record)
+        resp = _retry_on_quota(
+            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:M1")
+        )
+        row_num = 0
+        try:
+            updated_range = resp.get("updates", {}).get("updatedRange", "")
+            m = re.search(r"![A-Z]+(\d+)", updated_range)
+            if m:
+                row_num = int(m.group(1))
+        except Exception:
+            row_num = 0
+        return row_num
+
+    def update_computer_record(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_num: int,
+        record: Dict[str, Any],
+    ) -> None:
+        if row_num < 2:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+        if ws.col_count < len(COMPUTER_ACTIVE_HEADERS):
+            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(COMPUTER_ACTIVE_HEADERS)))
+        row_values = self._build_computer_row_values(record)
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A{row_num}:M{row_num}",
+                values=[row_values],
+                value_input_option="USER_ENTERED",
+            )
+        )
+
+    def delete_computer_record(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_num: int,
+    ) -> None:
+        if row_num < 2:
+            return
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = sh.worksheet(sheet_name)
+        _retry_on_quota(lambda: ws.delete_rows(row_num))
+
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         with self._lock:
             return self._flush_pending_ops_locked(cache_db)
@@ -2574,9 +2888,13 @@ class SheetsClient:
         prn_tbl = self.config.get_printers_table()
         if prn_tbl:
             tables_by_id.setdefault(prn_tbl["spreadsheet_id"], prn_tbl)
+        comp_tbl = self.config.get_computers_table()
+        if comp_tbl:
+            tables_by_id.setdefault(comp_tbl["spreadsheet_id"], comp_tbl)
         flushed = 0
         deleted_sheets = set()
         deleted_printer_sheets = set()
+        deleted_computer_sheets = set()
 
         for op in ops:
             tbl = tables_by_id.get(op["file_id"])
@@ -2702,6 +3020,41 @@ class SheetsClient:
                             row_nums.append(int(r_obj["row_num"]))
                     if row_nums:
                         self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
+                elif op_type == "add_computer_record":
+                    row_num = self.append_computer_record(tbl, payload, active_sheet=sheet_name)
+                    if local_id > 0:
+                        cache_db.mark_computer_record_synced(
+                            local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
+                elif op_type == "edit_computer_record":
+                    rec = cache_db.resolve_computer_record(
+                        record_id=local_id,
+                        file_id=tbl["spreadsheet_id"],
+                        sheet_name=sheet_name,
+                        row_num=int(payload.get("row_num") or 0),
+                    )
+                    target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
+                    actual_id = int((rec or {}).get("id") or local_id or 0)
+                    if target_row >= 2:
+                        self.update_computer_record(tbl, sheet_name, target_row, payload)
+                        cache_db.mark_computer_record_synced(
+                            actual_id, target_row, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
+                elif op_type == "delete_computer_record":
+                    target_row = int(payload.get("row_num") or 0)
+                    if target_row >= 2:
+                        self.delete_computer_record(tbl, sheet_name, target_row)
+                        deleted_computer_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                elif op_type == "set_computer_billed":
+                    billed = bool(payload.get("billed"))
+                    rec_ids = payload.get("record_ids") or []
+                    row_nums = list(payload.get("row_nums") or [])
+                    for rid in rec_ids:
+                        r_obj = cache_db.get_computer_record_by_id(int(rid))
+                        if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                            row_nums.append(int(r_obj["row_num"]))
+                    if row_nums:
+                        self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
 
                 if op.get("file_id"):
                     self.last_flushed_file_ids.add(str(op["file_id"]))
@@ -2742,6 +3095,14 @@ class SheetsClient:
             if tbl:
                 try:
                     self.sync_printer_active_sheet(tbl, cache_db, active_year=sname)
+                except Exception:
+                    pass
+
+        for sid, sname in deleted_computer_sheets:
+            tbl = tables_by_id.get(sid)
+            if tbl:
+                try:
+                    self.sync_computer_active_sheet(tbl, cache_db, active_sheet=sname)
                 except Exception:
                     pass
 

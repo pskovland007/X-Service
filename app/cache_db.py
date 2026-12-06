@@ -1,3 +1,4 @@
+import re
 from contextlib import contextmanager
 import os
 import uuid
@@ -274,6 +275,45 @@ class CacheDB:
                     device_lower TEXT NOT NULL,
                     usage_count INTEGER NOT NULL DEFAULT 1
                 );
+
+                CREATE TABLE IF NOT EXISTS computer_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    sheet_name TEXT NOT NULL,
+                    row_num INTEGER NOT NULL,
+                    is_archive INTEGER NOT NULL DEFAULT 0,
+                    client TEXT NOT NULL DEFAULT '',
+                    client_lower TEXT NOT NULL DEFAULT '',
+                    receipt TEXT NOT NULL DEFAULT '',
+                    receipt_lower TEXT NOT NULL DEFAULT '',
+                    dev_type TEXT NOT NULL DEFAULT '',
+                    dev_type_lower TEXT NOT NULL DEFAULT '',
+                    device TEXT NOT NULL DEFAULT '',
+                    device_lower TEXT NOT NULL DEFAULT '',
+                    serial TEXT NOT NULL DEFAULT '',
+                    serial_lower TEXT NOT NULL DEFAULT '',
+                    work TEXT NOT NULL DEFAULT '',
+                    work_lower TEXT NOT NULL DEFAULT '',
+                    date_str TEXT NOT NULL DEFAULT '',
+                    master TEXT NOT NULL DEFAULT '',
+                    master_lower TEXT NOT NULL DEFAULT '',
+                    ext_master TEXT NOT NULL DEFAULT '',
+                    ext_master_lower TEXT NOT NULL DEFAULT '',
+                    ext_payout INTEGER NOT NULL DEFAULT 0,
+                    cost TEXT NOT NULL DEFAULT '',
+                    total_rub INTEGER NOT NULL DEFAULT 0,
+                    our_revenue INTEGER NOT NULL DEFAULT 0,
+                    comment TEXT NOT NULL DEFAULT '',
+                    billed INTEGER NOT NULL DEFAULT 0,
+                    pending INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_computers_serial ON computer_records(serial_lower);
+                CREATE INDEX IF NOT EXISTS idx_computers_client ON computer_records(client_lower);
+                CREATE INDEX IF NOT EXISTS idx_computers_receipt ON computer_records(receipt_lower);
+                CREATE INDEX IF NOT EXISTS idx_computers_device ON computer_records(device_lower);
+                CREATE INDEX IF NOT EXISTS idx_computers_file_sheet ON computer_records(file_id, sheet_name);
 
                 CREATE TABLE IF NOT EXISTS work_buffer_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1076,6 +1116,10 @@ class CacheDB:
                 )
                 conn.execute(
                     f"UPDATE printer_records SET client = ?, client_lower = ? WHERE client_lower IN ({ph})",
+                    [target, target.lower()] + src_lows,
+                )
+                conn.execute(
+                    f"UPDATE computer_records SET client = ?, client_lower = ? WHERE client_lower IN ({ph})",
                     [target, target.lower()] + src_lows,
                 )
                 conn.execute(
@@ -2603,9 +2647,9 @@ class CacheDB:
         conn.execute(
             """
             UPDATE catalog_devices
-            SET usage_count = COALESCE(
-                (SELECT COUNT(*) FROM printer_records WHERE printer_records.device_lower = catalog_devices.device_lower),
-                1
+            SET usage_count = MAX(1,
+                COALESCE((SELECT COUNT(*) FROM printer_records WHERE printer_records.device_lower = catalog_devices.device_lower), 0)
+                + COALESCE((SELECT COUNT(*) FROM computer_records WHERE computer_records.device_lower = catalog_devices.device_lower), 0)
             )
             """
         )
@@ -3347,6 +3391,8 @@ class CacheDB:
             conn.execute("UPDATE records SET pending = 0 WHERE pending != 0")
             conn.execute("DELETE FROM printer_records WHERE pending = 1 AND row_num <= 0")
             conn.execute("UPDATE printer_records SET pending = 0 WHERE pending != 0")
+            conn.execute("DELETE FROM computer_records WHERE pending = 1 AND row_num <= 0")
+            conn.execute("UPDATE computer_records SET pending = 0 WHERE pending != 0")
 
         return {
             "chat_messages": chat_cnt,
@@ -3561,16 +3607,25 @@ class CacheDB:
             cnt = conn.execute("SELECT COUNT(*) FROM pending_ops WHERE op_type = 'sync_catalogs'").fetchone()[0]
             return int(cnt) > 0
 
-    def purge_disconnected_tables(self, active_cartridge_ids: List[str], printers_file_id: str = "") -> Dict[str, int]:
+    def purge_disconnected_tables(
+        self,
+        active_cartridge_ids: List[str],
+        printers_file_id: str = "",
+        computers_file_id: Optional[str] = None,
+    ) -> Dict[str, int]:
         """Removes cached records/sync_meta/pending_ops of tables disconnected in Settings (e.g. old Test sheets)."""
         keep_cart = {str(fid or "").strip() for fid in (active_cartridge_ids or []) if str(fid or "").strip()}
         keep_prn = str(printers_file_id or "").strip()
+        keep_comp = str(computers_file_id or "").strip() if computers_file_id is not None else None
         keep_all = set(keep_cart)
         if keep_prn:
             keep_all.add(keep_prn)
+        if keep_comp:
+            keep_all.add(keep_comp)
 
         removed_cart = 0
         removed_prn = 0
+        removed_comp = 0
         with self._connect() as conn:
             if keep_cart:
                 ph = ",".join("?" for _ in keep_cart)
@@ -3587,12 +3642,20 @@ class CacheDB:
                 cur2 = conn.execute("DELETE FROM printer_records")
                 removed_prn = int(cur2.rowcount or 0)
 
+            if keep_comp is not None:
+                if keep_comp:
+                    cur3 = conn.execute("DELETE FROM computer_records WHERE file_id != ?", (keep_comp,))
+                    removed_comp = int(cur3.rowcount or 0)
+                else:
+                    cur3 = conn.execute("DELETE FROM computer_records")
+                    removed_comp = int(cur3.rowcount or 0)
+
             if keep_all:
                 ph_all = ",".join("?" for _ in keep_all)
                 conn.execute(f"DELETE FROM sync_meta WHERE file_id NOT IN ({ph_all})", tuple(keep_all))
                 conn.execute(
                     f"DELETE FROM pending_ops WHERE file_id NOT IN ({ph_all}) "
-                    "AND op_type NOT IN ('sync_price', 'sync_catalogs', 'sync_typo_orders', 'sync_typo_services', 'upsert_profile')",
+                    "AND op_type NOT IN ('sync_price', 'sync_catalogs', 'sync_typo_orders', 'sync_typo_services', 'upsert_profile', 'sync_tables_registry', 'sync_workload')",
                     tuple(keep_all),
                 )
             else:
@@ -3600,10 +3663,10 @@ class CacheDB:
 
             if removed_cart > 0:
                 self._recalculate_catalog_counts(conn)
-            if removed_prn > 0:
+            if removed_prn > 0 or removed_comp > 0:
                 self._recalculate_device_counts(conn)
 
-        return {"cartridges": removed_cart, "printers": removed_prn}
+        return {"cartridges": removed_cart, "printers": removed_prn, "computers": removed_comp}
 
     def get_active_year_printer_records(self, active_year: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
@@ -3614,5 +3677,512 @@ class CacheDB:
                 ORDER BY row_num ASC, id ASC
                 """,
                 (str(active_year or "2027"),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ==================== COMPUTERS & ELECTRONICS RECORDS ====================
+    @staticmethod
+    def _parse_money_int_safe(raw: Any) -> int:
+        s = str(raw or "").strip()
+        if not s:
+            return 0
+        tot = 0
+        for part in s.replace(",", ".").split("+"):
+            m = re.search(r"\d+(?:\.\d+)?", part)
+            if m:
+                try:
+                    tot += int(round(float(m.group(0))))
+                except ValueError:
+                    pass
+        return max(0, tot)
+
+    def replace_computer_sheet_records(
+        self,
+        file_id: str,
+        file_name: str,
+        sheet_name: str,
+        is_archive: bool,
+        records: List[Dict[str, Any]],
+    ) -> int:
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        rows_to_insert = []
+        org_counts: Counter = Counter()
+        dev_counts: Counter = Counter()
+
+        for r in records:
+            client = str(r.get("client") or "").strip()
+            receipt = str(r.get("receipt") or "").strip()
+            dev_type = str(r.get("dev_type") or "").strip()
+            device = str(r.get("device") or "").strip()
+            serial = str(r.get("serial") or "").strip()
+            work = str(r.get("work") or "").strip()
+            date_str = normalize_date_str(str(r.get("date_str") or ""))
+            master = str(r.get("master") or "").strip()
+            ext_master = str(r.get("ext_master") or "").strip()
+            ext_payout = max(0, int(r.get("ext_payout") or 0))
+            cost = str(r.get("cost") or "").strip()
+            total_rub = int(r.get("total_rub") or 0)
+            if total_rub <= 0 and cost:
+                total_rub = self._parse_money_int_safe(cost)
+            our_rev = int(r.get("our_revenue") or 0)
+            if our_rev <= 0 and total_rub > 0:
+                our_rev = max(0, total_rub - ext_payout)
+            comment = str(r.get("comment") or "").strip()
+            row_num = int(r.get("row_num") or 0)
+            billed = 1 if r.get("billed") else 0
+
+            rows_to_insert.append(
+                (
+                    file_id, file_name, sheet_name, row_num, 1 if is_archive else 0,
+                    client, client.lower(), receipt, receipt.lower(),
+                    dev_type, dev_type.lower(), device, device.lower(),
+                    serial, serial.lower(), work, work.lower(),
+                    date_str, master, master.lower(),
+                    ext_master, ext_master.lower(), ext_payout,
+                    cost, total_rub, our_rev, comment, billed, 0,
+                )
+            )
+            if client and not is_individual_client(client) and not client.lower().startswith("а00"):
+                org_counts[client] += 1
+            if device:
+                dev_counts[device] += 1
+
+        with self._connect() as conn:
+            pending_rows = set()
+            if not is_archive:
+                p_cur = conn.execute(
+                    "SELECT row_num FROM computer_records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2",
+                    (file_id, sheet_name),
+                ).fetchall()
+                pending_rows = {int(r["row_num"]) for r in p_cur}
+
+            if pending_rows:
+                rows_to_insert = [t for t in rows_to_insert if int(t[3]) not in pending_rows]
+
+            conn.execute(
+                "DELETE FROM computer_records WHERE file_id = ? AND sheet_name = ? AND pending = 0",
+                (file_id, sheet_name),
+            )
+            if rows_to_insert:
+                conn.executemany(
+                    """
+                    INSERT INTO computer_records (
+                        file_id, file_name, sheet_name, row_num, is_archive,
+                        client, client_lower, receipt, receipt_lower,
+                        dev_type, dev_type_lower, device, device_lower,
+                        serial, serial_lower, work, work_lower,
+                        date_str, master, master_lower,
+                        ext_master, ext_master_lower, ext_payout,
+                        cost, total_rub, our_revenue, comment, billed, pending
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+
+            conn.execute(
+                """
+                INSERT INTO sync_meta (file_id, sheet_name, is_archive, row_count, synced_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(file_id, sheet_name) DO UPDATE SET
+                    is_archive = excluded.is_archive,
+                    row_count = excluded.row_count,
+                    synced_at = excluded.synced_at
+                """,
+                (file_id, sheet_name, 1 if is_archive else 0, len(rows_to_insert), now_str),
+            )
+
+            rules = self._load_catalog_rules_locked(conn)
+            del_orgs = set(rules.get("deleted_orgs") or [])
+            for org_nm, cnt in org_counts.items():
+                if org_nm.lower() in del_orgs:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(org) DO UPDATE SET usage_count = usage_count + excluded.usage_count
+                    """,
+                    (org_nm, org_nm.lower(), int(cnt)),
+                )
+            for dev_nm, cnt in dev_counts.items():
+                conn.execute(
+                    """
+                    INSERT INTO catalog_devices (device, device_lower, usage_count)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(device) DO UPDATE SET usage_count = usage_count + excluded.usage_count
+                    """,
+                    (dev_nm, dev_nm.lower(), int(cnt)),
+                )
+            self._recalculate_device_counts(conn)
+        return len(rows_to_insert)
+
+    def insert_local_computer_record(self, rec: Dict[str, Any], pending: bool = True) -> int:
+        client = str(rec.get("client") or "").strip()
+        receipt = str(rec.get("receipt") or "").strip()
+        dev_type = str(rec.get("dev_type") or "").strip()
+        device = str(rec.get("device") or "").strip()
+        serial = str(rec.get("serial") or "").strip()
+        work = str(rec.get("work") or "").strip()
+        date_str = normalize_date_str(str(rec.get("date_str") or ""))
+        master = str(rec.get("master") or "").strip()
+        ext_master = str(rec.get("ext_master") or "").strip()
+        ext_payout = max(0, int(rec.get("ext_payout") or 0))
+        cost = str(rec.get("cost") or "").strip()
+        total_rub = int(rec.get("total_rub") or 0) or self._parse_money_int_safe(cost)
+        our_rev = max(0, total_rub - ext_payout) if total_rub > 0 else 0
+        comment = str(rec.get("comment") or "").strip()
+        billed = 1 if rec.get("billed") else 0
+
+        with self._connect() as conn:
+            row_num = int(rec.get("row_num") or 0)
+            if row_num <= 0:
+                mx = conn.execute(
+                    "SELECT COALESCE(MAX(row_num), 1) FROM computer_records WHERE file_id = ? AND sheet_name = ?",
+                    (rec["file_id"], rec["sheet_name"]),
+                ).fetchone()[0]
+                row_num = int(mx) + 1
+            cur = conn.execute(
+                """
+                INSERT INTO computer_records (
+                    file_id, file_name, sheet_name, row_num, is_archive,
+                    client, client_lower, receipt, receipt_lower,
+                    dev_type, dev_type_lower, device, device_lower,
+                    serial, serial_lower, work, work_lower,
+                    date_str, master, master_lower,
+                    ext_master, ext_master_lower, ext_payout,
+                    cost, total_rub, our_revenue, comment, billed, pending
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["file_id"], rec["file_name"], rec["sheet_name"], row_num,
+                    client, client.lower(), receipt, receipt.lower(),
+                    dev_type, dev_type.lower(), device, device.lower(),
+                    serial, serial.lower(), work, work.lower(),
+                    date_str, master, master.lower(),
+                    ext_master, ext_master.lower(), ext_payout,
+                    cost, total_rub, our_rev, comment, billed, 1 if pending else 0,
+                ),
+            )
+            if client and not is_individual_client(client) and not client.lower().startswith("а00"):
+                conn.execute(
+                    """
+                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(org) DO UPDATE SET usage_count = usage_count + 1
+                    """,
+                    (client, client.lower()),
+                )
+            if device:
+                conn.execute(
+                    """
+                    INSERT INTO catalog_devices (device, device_lower, usage_count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(device) DO UPDATE SET usage_count = usage_count + 1
+                    """,
+                    (device, device.lower()),
+                )
+            return int(cur.lastrowid)
+
+    def mark_computer_record_synced(
+        self, local_id: int, row_num: int, file_id: str = "", sheet_name: str = ""
+    ) -> None:
+        with self._connect() as conn:
+            updated = 0
+            if int(local_id or 0) > 0:
+                if int(row_num or 0) >= 2:
+                    cur = conn.execute(
+                        "UPDATE computer_records SET row_num = ?, pending = 0 WHERE id = ?",
+                        (int(row_num), int(local_id)),
+                    )
+                else:
+                    cur = conn.execute("UPDATE computer_records SET pending = 0 WHERE id = ?", (int(local_id),))
+                updated = int(cur.rowcount or 0)
+            if updated == 0 and file_id and sheet_name and int(row_num or 0) >= 2:
+                conn.execute(
+                    "UPDATE computer_records SET pending = 0 WHERE file_id = ? AND sheet_name = ? AND row_num = ?",
+                    (file_id, sheet_name, int(row_num)),
+                )
+
+    def resolve_computer_record(
+        self, record_id: int = 0, file_id: str = "", sheet_name: str = "", row_num: int = 0
+    ) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            if int(record_id or 0) > 0:
+                row = conn.execute("SELECT * FROM computer_records WHERE id = ?", (int(record_id),)).fetchone()
+                if row:
+                    return dict(row)
+            if file_id and sheet_name and int(row_num or 0) >= 2:
+                row = conn.execute(
+                    """
+                    SELECT * FROM computer_records
+                    WHERE file_id = ? AND sheet_name = ? AND row_num = ?
+                    ORDER BY pending DESC, id DESC LIMIT 1
+                    """,
+                    (file_id, sheet_name, int(row_num)),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
+    def update_computer_record_local(self, record_id: int, updates: Dict[str, Any]) -> int:
+        client = str(updates.get("client") or "").strip()
+        receipt = str(updates.get("receipt") or "").strip()
+        dev_type = str(updates.get("dev_type") or "").strip()
+        device = str(updates.get("device") or "").strip()
+        serial = str(updates.get("serial") or "").strip()
+        work = str(updates.get("work") or "").strip()
+        date_str = normalize_date_str(str(updates.get("date_str") or ""))
+        master = str(updates.get("master") or "").strip()
+        ext_master = str(updates.get("ext_master") or "").strip()
+        ext_payout = max(0, int(updates.get("ext_payout") or 0))
+        cost = str(updates.get("cost") or "").strip()
+        total_rub = int(updates.get("total_rub") or 0) or self._parse_money_int_safe(cost)
+        our_rev = max(0, total_rub - ext_payout) if total_rub > 0 else 0
+        comment = str(updates.get("comment") or "").strip()
+        pending_val = 1 if updates.get("pending", True) else 0
+        file_id = str(updates.get("file_id") or "")
+        sheet_name = str(updates.get("sheet_name") or "")
+        row_num = int(updates.get("row_num") or 0)
+
+        sql_set = """
+            UPDATE computer_records SET
+                client = ?, client_lower = ?, receipt = ?, receipt_lower = ?,
+                dev_type = ?, dev_type_lower = ?, device = ?, device_lower = ?,
+                serial = ?, serial_lower = ?, work = ?, work_lower = ?,
+                date_str = ?, master = ?, master_lower = ?,
+                ext_master = ?, ext_master_lower = ?, ext_payout = ?,
+                cost = ?, total_rub = ?, our_revenue = ?, comment = ?, pending = ?
+            WHERE id = ?
+        """
+        vals = (
+            client, client.lower(), receipt, receipt.lower(),
+            dev_type, dev_type.lower(), device, device.lower(),
+            serial, serial.lower(), work, work.lower(),
+            date_str, master, master.lower(),
+            ext_master, ext_master.lower(), ext_payout,
+            cost, total_rub, our_rev, comment, pending_val,
+        )
+        with self._connect() as conn:
+            target_id = int(record_id or 0)
+            cur = conn.execute(sql_set, vals + (target_id,)) if target_id > 0 else None
+            if (cur is None or cur.rowcount == 0) and file_id and sheet_name and row_num >= 2:
+                found = conn.execute(
+                    """
+                    SELECT id FROM computer_records
+                    WHERE file_id = ? AND sheet_name = ? AND row_num = ?
+                    ORDER BY pending DESC, id DESC LIMIT 1
+                    """,
+                    (file_id, sheet_name, row_num),
+                ).fetchone()
+                if found:
+                    target_id = int(found["id"])
+                    conn.execute(sql_set, vals + (target_id,))
+            if device:
+                conn.execute(
+                    """
+                    INSERT INTO catalog_devices (device, device_lower, usage_count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(device) DO UPDATE SET usage_count = usage_count + 1
+                    """,
+                    (device, device.lower()),
+                )
+            return target_id
+
+    def get_computer_record_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM computer_records WHERE id = ?", (int(record_id),)).fetchone()
+            return dict(row) if row else None
+
+    def set_computer_records_billed_local(self, record_ids: List[int], billed: bool) -> None:
+        if not record_ids:
+            return
+        placeholders = ",".join("?" for _ in record_ids)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE computer_records SET billed = ? WHERE id IN ({placeholders})",
+                [1 if billed else 0] + [int(x) for x in record_ids],
+            )
+
+    def delete_local_computer_record(self, record_id: int) -> Optional[Dict[str, Any]]:
+        rec = self.get_computer_record_by_id(record_id)
+        if not rec:
+            return None
+        with self._connect() as conn:
+            conn.execute("DELETE FROM computer_records WHERE id = ?", (int(rec["id"]),))
+        return rec
+
+    def update_pending_add_computer_payload(self, local_record_id: int, new_payload: Dict[str, Any]) -> bool:
+        if int(local_record_id or 0) <= 0:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE pending_ops
+                SET payload_json = ?
+                WHERE local_record_id = ? AND op_type = 'add_computer_record'
+                """,
+                (json.dumps(new_payload, ensure_ascii=False), int(local_record_id)),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def get_computer_distinct_sheets(self, file_id: str = "") -> List[str]:
+        with self._connect() as conn:
+            if file_id:
+                rows = conn.execute(
+                    "SELECT DISTINCT sheet_name FROM computer_records WHERE file_id = ? ORDER BY is_archive ASC, sheet_name DESC",
+                    (file_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT sheet_name FROM computer_records ORDER BY is_archive ASC, sheet_name DESC"
+                ).fetchall()
+            return [r["sheet_name"] for r in rows]
+
+    def get_computer_sheet_records(
+        self,
+        file_id: str,
+        sheet_name: str,
+        query: str = "",
+        chronological: bool = True,
+        limit: int = 0,
+    ) -> List[Dict[str, Any]]:
+        q = (query or "").strip().lower()
+        clauses = ["file_id = ?", "sheet_name = ?"]
+        params: List[Any] = [file_id, sheet_name]
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(client_lower LIKE ? OR receipt_lower LIKE ? OR dev_type_lower LIKE ? "
+                "OR device_lower LIKE ? OR serial_lower LIKE ? OR work_lower LIKE ? "
+                "OR master_lower LIKE ? OR ext_master_lower LIKE ? OR date_str LIKE ? "
+                "OR cost LIKE ? OR LOWER(comment) LIKE ?)"
+            )
+            params.extend([like] * 11)
+        where = " AND ".join(clauses)
+        order_sql = "ORDER BY row_num ASC, id ASC" if chronological else "ORDER BY row_num DESC, id DESC"
+        with self._connect() as conn:
+            if limit and int(limit) > 0:
+                sql = f"SELECT * FROM computer_records WHERE {where} ORDER BY row_num DESC, id DESC LIMIT ?"
+                rows = [dict(r) for r in conn.execute(sql, params + [int(limit)]).fetchall()]
+                if chronological:
+                    rows.reverse()
+                return rows
+            sql = f"SELECT * FROM computer_records WHERE {where} {order_sql}"
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def count_computer_sheet_records(self, file_id: str, sheet_name: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM computer_records WHERE file_id = ? AND sheet_name = ?",
+                (file_id, sheet_name),
+            ).fetchone()
+            return int(row[0] if row else 0)
+
+    def search_computer_records(
+        self,
+        query: str = "",
+        sheet_name: str = "",
+        master_filter: str = "",
+        only_comments: bool = False,
+        limit: int = 1500,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        q = (query or "").strip().lower()
+        mf = (master_filter or "").strip().lower()
+        clauses = []
+        params: List[Any] = []
+
+        if sheet_name:
+            clauses.append("sheet_name = ?")
+            params.append(sheet_name)
+        if mf:
+            clauses.append("(master_lower LIKE ? OR ext_master_lower LIKE ?)")
+            params.extend([f"%{mf}%", f"%{mf}%"])
+        if only_comments:
+            clauses.append("TRIM(COALESCE(comment, '')) != ''")
+
+        order_prefix = ""
+        order_params: List[Any] = []
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(serial_lower = ? OR serial_lower LIKE ? OR receipt_lower LIKE ? OR client_lower LIKE ? "
+                "OR dev_type_lower LIKE ? OR device_lower LIKE ? OR work_lower LIKE ? OR master_lower LIKE ? "
+                "OR ext_master_lower LIKE ? OR date_str LIKE ? OR cost LIKE ? OR LOWER(comment) LIKE ?)"
+            )
+            params.extend([q, like, like, like, like, like, like, like, like, like, like, like])
+            order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
+            order_params = [q, f"{q}%"]
+
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM computer_records {where_sql}", params
+            ).fetchone()["cnt"]
+            sql = (
+                f"SELECT * FROM computer_records {where_sql} "
+                f"ORDER BY {order_prefix}is_archive ASC, sheet_name DESC, row_num DESC, id DESC "
+                f"LIMIT ?"
+            )
+            rows = [dict(r) for r in conn.execute(sql, params + order_params + [int(limit)]).fetchall()]
+            rows.reverse()
+            return rows, int(total)
+
+    def find_computer_history_by_serial(self, serial: str, limit: int = 25) -> List[Dict[str, Any]]:
+        s = (serial or "").strip().lower()
+        if not s:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM computer_records
+                WHERE serial_lower = ?
+                ORDER BY is_archive ASC, sheet_name DESC, row_num DESC, id DESC
+                LIMIT ?
+                """,
+                (s, int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_computer_stats(self) -> Dict[str, int]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM computer_records").fetchone()[0]
+            active = conn.execute("SELECT COUNT(*) FROM computer_records WHERE is_archive = 0").fetchone()[0]
+            archive = conn.execute("SELECT COUNT(*) FROM computer_records WHERE is_archive = 1").fetchone()[0]
+            return {"total": int(total), "active": int(active), "archive": int(archive)}
+
+    def get_computer_records_for_reports(self, file_id: str = "") -> List[Dict[str, Any]]:
+        fid = (file_id or "").strip()
+        with self._connect() as conn:
+            if fid:
+                rows = conn.execute(
+                    """
+                    SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
+                           client, receipt, dev_type, device, serial, work, date_str,
+                           master, ext_master, ext_payout, cost, total_rub, our_revenue, comment, billed, pending
+                    FROM computer_records
+                    WHERE file_id = ?
+                    """,
+                    (fid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, file_id, file_name, sheet_name, row_num, is_archive,
+                           client, receipt, dev_type, device, serial, work, date_str,
+                           master, ext_master, ext_payout, cost, total_rub, our_revenue, comment, billed, pending
+                    FROM computer_records
+                    """
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_active_year_computer_records(self, active_sheet: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM computer_records
+                WHERE sheet_name = ?
+                ORDER BY row_num ASC, id ASC
+                """,
+                (str(active_sheet or "Компьютеры"),),
             ).fetchall()
             return [dict(r) for r in rows]
