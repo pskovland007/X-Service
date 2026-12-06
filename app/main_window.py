@@ -1147,6 +1147,7 @@ class MainWindow(QMainWindow):
                 pass
         self._rollover_2027_triggered: bool = self.config.apply_auto_rollover_2027()
         self.employee_tabs: Dict[str, EmployeeTab] = {}
+        self.local_tabs: Dict[str, Any] = {}
         self.printers_tab: Optional[PrintersTab] = None
         self._workers: List[QThread] = []
         self._sync_busy: bool = False
@@ -1985,6 +1986,9 @@ class MainWindow(QMainWindow):
         if w is self.printers_tab and self.printers_tab is not None:
             p = getattr(self.printers_tab, "palette_cfg", {}) or {}
             return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#2874A6")
+        if w in self.local_tabs.values():
+            p = getattr(w, "palette_cfg", {}) or {}
+            return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#198744")
         if w is self.printers_search_tab:
             p = getattr(self.printers_search_tab, "_palette_cfg", {}) or {}
             return str(p.get("bg") or "#EEF4F8"), str(p.get("accent") or "#2874A6")
@@ -2122,12 +2126,18 @@ class MainWindow(QMainWindow):
             self.printers_tab.deleteLater()
             self.printers_tab = None
 
+        for old_loc in self.local_tabs.values():
+            old_loc.deleteLater()
+        self.local_tabs.clear()
+
         tables = self.config.get_tables()
         prn_tbl = self.config.get_printers_table()
         sys_tbl = self.config.get_system_table()
+        local_files = self.config.get_local_files()
+        has_any_online = bool(tables or prn_tbl or sys_tbl)
         self.setup_banner.setVisible(
-            (len(tables) == 0 and prn_tbl is None and sys_tbl is None)
-            or (not self.config.resolve_credentials_path().exists())
+            (not has_any_online and not local_files)
+            or (has_any_online and not self.config.resolve_credentials_path().exists())
         )
 
         # Always keep EmployeeTab / PrintersTab instances ready if visible
@@ -2197,6 +2207,20 @@ class MainWindow(QMainWindow):
             self.printers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
             _add_left(self.printers_tab, prn_tbl["name"], icon=make_color_dot_icon(p_pal["dot"], size=11))
 
+        if local_files:
+            from app.local_excel_tab import LocalExcelTab
+            for lf in local_files:
+                luid = str(lf.get("uid") or "")
+                lkey = f"local:{luid}"
+                if not luid or not self.config.is_tab_visible(lkey):
+                    continue
+                l_pal = get_theme_palette(lf.get("theme", "mint"), lf.get("custom_color", ""))
+                ltab = LocalExcelTab(lf, self.config, self.cache_db)
+                ltab.status_message.connect(lambda m: self.statusBar().showMessage(m, 6500))
+                ltab.selection_summary_changed.connect(self._on_tab_selection_summary)
+                self.local_tabs[luid] = ltab
+                _add_left(ltab, str(lf.get("name") or "Файл"), icon=make_color_dot_icon(l_pal["dot"], size=11))
+
         # Right side: Typography, Price List, Reports (all toggleable + custom tab colors!)
         if self.config.is_tab_visible("typo"):
             t_ic, t_pal = _tab_dot("typo", "peach")
@@ -2261,6 +2285,9 @@ class MainWindow(QMainWindow):
             return "reports"
         if isinstance(w, EmployeeTab):
             return str(w.table_cfg.get("spreadsheet_id") or "")
+        for luid, ltab in self.local_tabs.items():
+            if w is ltab:
+                return f"local:{luid}"
         return ""
 
     def _on_tab_moved(self, from_idx: int, to_idx: int) -> None:
@@ -2441,6 +2468,8 @@ class MainWindow(QMainWindow):
             parts.append("Локальный прайс")
         elif key == "printers" and self.printers_tab is not None and self.printers_tab._is_local_test():
             parts.append("Локальный тест (Excel)")
+        elif key.startswith("local:"):
+            parts.append("Локальный файл (.xlsx)")
         elif key:
             tab_ts = self.cache_db.get_tab_last_sync(key)
             if not tab_ts and key in ("search_cartridges", "search_printers", "reports"):

@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import datetime
 import os
+import uuid
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
@@ -52,6 +53,12 @@ from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palett
 from app.updater import UpdateCheckerThread
 from app.ui_scale import clamp_ui_scale_pct, fit_dialog_to_screen, relaunch_application
 from app.version import APP_VERSION
+from app.local_excel_tab import (
+    LOCAL_TEMPLATE_META,
+    create_local_excel_workbook,
+    resolve_local_excel_path,
+)
+from app.setup_guide_pdf import make_info_circle_icon, open_setup_guide_pdf
 from app.widgets import FlowLayout, make_color_dot_icon, make_palette_icon
 
 
@@ -212,6 +219,164 @@ class TableEditDialog(QDialog):
         }
 
 
+class LocalFileEditDialog(QDialog):
+    """Add/Edit/Create dialog for Block 2 local Excel (.xlsx) files (Variant 1: template + auto-header)."""
+
+    def __init__(
+        self,
+        uid: str = "",
+        name: str = "",
+        file_path: str = "",
+        template: str = "custom",
+        theme: str = "mint",
+        custom_color: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Подключение локального файла Excel (.xlsx)")
+        self.resize(560, 290)
+        self._uid = str(uid or "").strip() or f"loc_{uuid.uuid4().hex[:8]}"
+        self._custom_hex = custom_color or "#58D68D"
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.name_edit = QLineEdit(name)
+        self.name_edit.setPlaceholderText("Например: Заявки, Склад или Прайс (локально)")
+
+        self.tpl_combo = QComboBox()
+        for tkey in ("custom", "cartridges", "printers", "price"):
+            self.tpl_combo.addItem(LOCAL_TEMPLATE_META[tkey]["label"], tkey)
+        t_idx = self.tpl_combo.findData(template)
+        self.tpl_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+        self.tpl_combo.currentIndexChanged.connect(self._on_template_changed)
+
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        self.path_edit = QLineEdit(file_path)
+        self.path_edit.setPlaceholderText("Выберите существующий .xlsx или нажмите «Создать новый...»")
+        btn_pick = QPushButton("Выбрать .xlsx...")
+        btn_pick.clicked.connect(self._browse_existing)
+        btn_create = QPushButton("Создать новый...")
+        btn_create.setToolTip("Создать чистый файл .xlsx с выбранным шаблоном заголовков")
+        btn_create.clicked.connect(self._create_new_file)
+        path_row.addWidget(self.path_edit, 1)
+        path_row.addWidget(btn_pick)
+        path_row.addWidget(btn_create)
+
+        self.cols_edit = QLineEdit(", ".join(LOCAL_TEMPLATE_META["custom"]["default_headers"]))
+        self.cols_edit.setPlaceholderText("Заголовки через запятую (только при создании нового файла)...")
+
+        theme_row = QHBoxLayout()
+        self.theme_combo = QComboBox()
+        for preset in PASTEL_PRESETS:
+            self.theme_combo.addItem(make_color_dot_icon(preset["dot"]), preset["name"], preset["id"])
+        self.theme_combo.addItem(make_color_dot_icon(self._custom_hex), "Свой цвет...", "custom")
+        c_idx = self.theme_combo.findData(theme)
+        self.theme_combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+
+        self.btn_pick_color = QPushButton("Выбрать цвет")
+        self.btn_pick_color.clicked.connect(self._pick_custom_color)
+        self.btn_pick_color.setEnabled(self.theme_combo.currentData() == "custom")
+        self.theme_combo.currentIndexChanged.connect(
+            lambda _: self.btn_pick_color.setEnabled(self.theme_combo.currentData() == "custom")
+        )
+        theme_row.addWidget(self.theme_combo, 1)
+        theme_row.addWidget(self.btn_pick_color)
+
+        form.addRow("Название вкладки:", self.name_edit)
+        form.addRow("Шаблон / шапка:", self.tpl_combo)
+        form.addRow("Файл Excel (.xlsx):", path_row)
+        form.addRow("Колонки (для нового):", self.cols_edit)
+        form.addRow("Цветовая схема:", theme_row)
+        root.addLayout(form)
+
+        hint = QLabel(
+            "Если выбран существующий .xlsx, программа сама прочитает 1-ю строку заголовков и построит шапку ввода "
+            "(для «Дата» — календарь, для «Клиент» — живой поиск клиентов, для «Цена/Сумма» — автоитог)."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("QLabel { color: #566573; font-size: 8.4pt; background: transparent; border: none; }")
+        root.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._validate)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self._on_template_changed()
+
+    def _on_template_changed(self) -> None:
+        tkey = str(self.tpl_combo.currentData() or "custom")
+        defs = LOCAL_TEMPLATE_META.get(tkey, LOCAL_TEMPLATE_META["custom"])["default_headers"]
+        self.cols_edit.setText(", ".join(defs))
+
+    def _browse_existing(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите файл Excel (.xlsx)", str(get_app_dir()), "Excel (*.xlsx)"
+        )
+        if not path:
+            return
+        self.path_edit.setText(make_portable_path(path))
+        if not self.name_edit.text().strip():
+            self.name_edit.setText(Path(path).stem)
+
+    def _create_new_file(self) -> None:
+        tkey = str(self.tpl_combo.currentData() or "custom")
+        def_name = (self.name_edit.text().strip() or LOCAL_TEMPLATE_META[tkey]["default_sheet"]) + ".xlsx"
+        default_dir = get_app_dir() / "local_tables"
+        default_dir.mkdir(parents=True, exist_ok=True)
+        path_str, _ = QFileDialog.getSaveFileName(
+            self, "Создать новый локальный Excel (.xlsx)", str(default_dir / def_name), "Excel (*.xlsx)"
+        )
+        if not path_str:
+            return
+        if not path_str.lower().endswith(".xlsx"):
+            path_str += ".xlsx"
+        cols = [c.strip() for c in self.cols_edit.text().split(",") if c.strip()]
+        try:
+            create_local_excel_workbook(Path(path_str), template=tkey, custom_headers=cols)
+            self.path_edit.setText(make_portable_path(path_str))
+            if not self.name_edit.text().strip():
+                self.name_edit.setText(Path(path_str).stem)
+            QMessageBox.information(self, "Файл создан", f"Создан новый Excel-файл:\n{path_str}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка создания файла", str(exc))
+
+    def _pick_custom_color(self) -> None:
+        col = QColorDialog.getColor(QColor(self._custom_hex), self, "Выберите базовый цвет вкладки")
+        if col.isValid():
+            self._custom_hex = col.name()
+            idx = self.theme_combo.findData("custom")
+            if idx >= 0:
+                self.theme_combo.setItemIcon(idx, make_color_dot_icon(self._custom_hex))
+
+    def _validate(self) -> None:
+        raw_p = self.path_edit.text().strip()
+        if not raw_p:
+            QMessageBox.warning(self, "Проверка", "Выберите существующий файл .xlsx или нажмите «Создать новый...».")
+            return
+        resolved = resolve_local_excel_path(raw_p)
+        if not resolved.exists():
+            QMessageBox.warning(self, "Файл не найден", f"Файл не найден на диске:\n{resolved}")
+            return
+        if not self.name_edit.text().strip():
+            self.name_edit.setText(resolved.stem)
+        self.accept()
+
+    def get_result(self) -> Dict[str, Any]:
+        theme_id = str(self.theme_combo.currentData() or "mint")
+        return {
+            "uid": self._uid,
+            "name": self.name_edit.text().strip(),
+            "file_path": make_portable_path(self.path_edit.text().strip()),
+            "template": str(self.tpl_combo.currentData() or "custom"),
+            "theme": theme_id,
+            "custom_color": self._custom_hex if theme_id == "custom" else "",
+        }
+
+
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
@@ -231,6 +396,7 @@ class SettingsDialog(QDialog):
         self.system_table_draft: Optional[Dict[str, Any]] = config.get_system_table()
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
         self.printers_draft: Optional[Dict[str, Any]] = config.get_printers_table()
+        self.local_files_draft: List[Dict[str, Any]] = config.get_local_files()
         self._master_admin_unlocked: bool = False
         self._hidden_tabs_draft: set = set(config.get_hidden_tabs())
         self._tab_colors_draft: Dict[str, Dict[str, str]] = {
@@ -612,6 +778,35 @@ class SettingsDialog(QDialog):
         t1_layout.setContentsMargins(8, 6, 8, 6)
         t1_layout.setSpacing(9)
 
+        # ---- БЛОК 1: Онлайн-таблицы (Google Диск) + кнопка i (PDF-инструкция) ----
+        b1_hdr_frame = QFrame()
+        b1_hdr_frame.setObjectName("TablesBlock1Hdr")
+        b1_hdr_frame.setStyleSheet(
+            "QFrame#TablesBlock1Hdr { background: #EAFAF1; border: 1px solid #A9DFBF; border-radius: 7px; }"
+        )
+        b1_hl = QHBoxLayout(b1_hdr_frame)
+        b1_hl.setContentsMargins(10, 6, 10, 6)
+        b1_hl.setSpacing(8)
+        b1_lbl = QLabel("<b>БЛОК 1 · Онлайн-таблицы (Google Диск)</b>")
+        b1_lbl.setStyleSheet("QLabel { color: #145A32; font-size: 9.8pt; background: transparent; border: none; }")
+        self.btn_google_guide_pdf = QPushButton("  Инструкция (PDF)")
+        self.btn_google_guide_pdf.setIcon(make_info_circle_icon(17, bg_hex="#198744"))
+        self.btn_google_guide_pdf.setIconSize(QSize(17, 17))
+        self.btn_google_guide_pdf.setFixedHeight(28)
+        self.btn_google_guide_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_google_guide_pdf.setToolTip(
+            "Открыть подробную пошаговую PDF-инструкцию: как загрузить таблицы на Google Диск и подключить их в программу"
+        )
+        self.btn_google_guide_pdf.setStyleSheet(
+            "QPushButton { background: #FFFFFF; color: #145A32; border: 1.5px solid #82E0AA; "
+            "border-radius: 14px; padding: 0 12px 0 8px; font-weight: 700; font-size: 8.8pt; }"
+            "QPushButton:hover { background: #D4EFDF; border-color: #198744; }"
+        )
+        self.btn_google_guide_pdf.clicked.connect(self._open_google_setup_guide_pdf)
+        b1_hl.addWidget(b1_lbl, 1)
+        b1_hl.addWidget(self.btn_google_guide_pdf)
+        t1_layout.addWidget(b1_hdr_frame)
+
         cred_box = QGroupBox("Ключ доступа Google (credentials.json)")
         cred_lay = QVBoxLayout(cred_box)
         cred_lay.setSpacing(6)
@@ -797,6 +992,93 @@ class SettingsDialog(QDialog):
         self._update_arch_stats_label()
         arch_lay.addWidget(self.arch_status_lbl)
         t1_layout.addWidget(arch_box)
+
+        # ---- БЛОК 2: Локальные файлы (Excel .xlsx, Вариант 1: выбор шаблона + авто-шапка) ----
+        b2_hdr_frame = QFrame()
+        b2_hdr_frame.setObjectName("TablesBlock2Hdr")
+        b2_hdr_frame.setStyleSheet(
+            "QFrame#TablesBlock2Hdr { background: #EBF5FB; border: 1px solid #AED6F1; border-radius: 7px; }"
+        )
+        b2_hl = QHBoxLayout(b2_hdr_frame)
+        b2_hl.setContentsMargins(10, 6, 10, 6)
+        b2_lbl = QLabel("<b>БЛОК 2 · Локальные файлы (Excel .xlsx на этом ПК)</b>")
+        b2_lbl.setStyleSheet("QLabel { color: #1B4F72; font-size: 9.8pt; background: transparent; border: none; }")
+        b2_sub = QLabel("Авто-шапка по 1-й строке файла · сохранение прямо в .xlsx")
+        b2_sub.setStyleSheet("QLabel { color: #566573; font-size: 8.4pt; background: transparent; border: none; }")
+        b2_hl.addWidget(b2_lbl)
+        b2_hl.addStretch(1)
+        b2_hl.addWidget(b2_sub)
+        t1_layout.addWidget(b2_hdr_frame)
+
+        loc_box = QGroupBox("Подключённые локальные файлы (Картриджи / Принтеры / Прайс / Свой журнал)")
+        loc_lay = QVBoxLayout(loc_box)
+        loc_lay.setSpacing(7)
+
+        self.local_tbl_widget = QTableWidget(0, 4)
+        self.local_tbl_widget.setHorizontalHeaderLabels(["Вкладка", "Шаблон", "Файл (.xlsx)", "Цвет"])
+        self.local_tbl_widget.verticalHeader().setVisible(False)
+        self.local_tbl_widget.verticalHeader().setDefaultSectionSize(32)
+        self.local_tbl_widget.setAlternatingRowColors(True)
+        self.local_tbl_widget.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.local_tbl_widget.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.local_tbl_widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.local_tbl_widget.setMinimumHeight(112)
+        hdr_loc = self.local_tbl_widget.horizontalHeader()
+        hdr_loc.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hdr_loc.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_loc.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_loc.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr_loc.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.local_tbl_widget.setStyleSheet(
+            """
+            QTableWidget {
+                background-color: #FFFFFF;
+                alternate-background-color: #F5FAFD;
+                border: 1px solid #CFD8DC;
+                border-radius: 6px;
+                gridline-color: #E3EAE6;
+                selection-background-color: #D6EAF8;
+                selection-color: #1B4F72;
+                outline: 0;
+            }
+            QTableWidget::item {
+                padding: 4px 8px;
+                border: none;
+            }
+            QTableWidget QHeaderView::section {
+                background-color: #1B4F72;
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 6px 10px;
+                border: none;
+                border-right: 1px solid #2874A6;
+                border-bottom: 2px solid #CFD8DC;
+            }
+            QTableWidget QHeaderView::section:last {
+                border-right: none;
+            }
+            """
+        )
+        loc_lay.addWidget(self.local_tbl_widget)
+
+        loc_btns = QHBoxLayout()
+        loc_btns.setSpacing(6)
+        btn_loc_add = QPushButton("+ Добавить файл...")
+        btn_loc_edit = QPushButton("Изменить / Цвет")
+        btn_loc_del = QPushButton("Удалить")
+        btn_loc_open = QPushButton("Открыть в Excel")
+        btn_loc_add.clicked.connect(self._add_local_file)
+        btn_loc_edit.clicked.connect(self._edit_local_file)
+        btn_loc_del.clicked.connect(self._del_local_file)
+        btn_loc_open.clicked.connect(self._open_local_file_in_excel)
+        loc_btns.addWidget(btn_loc_add)
+        loc_btns.addWidget(btn_loc_edit)
+        loc_btns.addWidget(btn_loc_del)
+        loc_btns.addStretch(1)
+        loc_btns.addWidget(btn_loc_open)
+        loc_lay.addLayout(loc_btns)
+        t1_layout.addWidget(loc_box)
+
         t1_layout.addStretch(1)
 
         self._pages.addWidget(_wrap_scroll(tab_google))
@@ -879,6 +1161,7 @@ class SettingsDialog(QDialog):
         self._refresh_system_table_label()
         self._refresh_table_list(rebuild_colors=False)
         self._refresh_printers_label()
+        self._refresh_local_files_list(rebuild_colors=False)
         self._rebuild_tabs_and_colors_table()
         self._switch_nav_page(0)
         fit_dialog_to_screen(self, 920, 650, parent=parent, min_w=680, min_h=480)
@@ -1274,6 +1557,80 @@ class SettingsDialog(QDialog):
         self.sheets.reset_client()
         self.broadcast_tables_requested.emit()
 
+    def _open_google_setup_guide_pdf(self) -> None:
+        self.config.set("credentials_path", self.cred_edit.text().strip(), autosave=False)
+        email = self.config.read_service_account_email()
+        open_setup_guide_pdf(parent=self, robot_email=email)
+
+    def _refresh_local_files_list(self, rebuild_colors: bool = True) -> None:
+        self.local_tbl_widget.setRowCount(len(self.local_files_draft))
+        for i, item in enumerate(self.local_files_draft):
+            pal = get_theme_palette(item.get("theme", "mint"), item.get("custom_color", ""))
+            tpl_lbl = LOCAL_TEMPLATE_META.get(str(item.get("template") or "custom"), LOCAL_TEMPLATE_META["custom"])["label"]
+            self.local_tbl_widget.setItem(i, 0, QTableWidgetItem(str(item.get("name") or "")))
+            self.local_tbl_widget.setItem(i, 1, QTableWidgetItem(tpl_lbl))
+            self.local_tbl_widget.setItem(i, 2, QTableWidgetItem(str(item.get("file_path") or "")))
+            self.local_tbl_widget.setItem(i, 3, QTableWidgetItem(make_color_dot_icon(pal["dot"]), pal["name"]))
+        if rebuild_colors and hasattr(self, "tabs_colors_table"):
+            self._rebuild_tabs_and_colors_table()
+
+    def _add_local_file(self) -> None:
+        if not self._ensure_master_admin_unlocked("добавления локального файла"):
+            return
+        next_theme = default_theme_for_index(len(self.tables_draft) + len(self.local_files_draft) + 1)
+        dlg = LocalFileEditDialog(theme=next_theme, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.local_files_draft.append(dlg.get_result())
+            self._refresh_local_files_list()
+
+    def _edit_local_file(self) -> None:
+        row = self.local_tbl_widget.currentRow()
+        if row < 0 or row >= len(self.local_files_draft):
+            return
+        if not self._ensure_master_admin_unlocked("изменения локального файла"):
+            return
+        cur = self.local_files_draft[row]
+        dlg = LocalFileEditDialog(
+            uid=cur.get("uid", ""),
+            name=cur.get("name", ""),
+            file_path=cur.get("file_path", ""),
+            template=cur.get("template", "custom"),
+            theme=cur.get("theme", "mint"),
+            custom_color=cur.get("custom_color", ""),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.local_files_draft[row] = dlg.get_result()
+            self._refresh_local_files_list()
+
+    def _del_local_file(self) -> None:
+        row = self.local_tbl_widget.currentRow()
+        if row < 0 or row >= len(self.local_files_draft):
+            return
+        if not self._ensure_master_admin_unlocked("удаления локального файла из списка"):
+            return
+        nm = self.local_files_draft[row].get("name", "")
+        ans = QMessageBox.question(
+            self,
+            "Отключить локальный файл",
+            f"Убрать вкладку «{nm}» из программы?\n(Сам файл .xlsx на диске останется нетронутым.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.local_files_draft.pop(row)
+            self._refresh_local_files_list()
+
+    def _open_local_file_in_excel(self) -> None:
+        row = self.local_tbl_widget.currentRow()
+        if row < 0 or row >= len(self.local_files_draft):
+            QMessageBox.information(self, "Открыть в Excel", "Выберите файл в списке локальных файлов.")
+            return
+        fpath = resolve_local_excel_path(str(self.local_files_draft[row].get("file_path") or ""))
+        if not fpath.exists():
+            QMessageBox.warning(self, "Файл не найден", f"Файл не найден на диске:\n{fpath}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(fpath.resolve())))
+
     def _browse_cred(self) -> None:
         if not self._ensure_master_admin_unlocked("смены файла ключа credentials.json"):
             return
@@ -1610,6 +1967,14 @@ class SettingsDialog(QDialog):
                 self.printers_draft["theme"] = theme_id
                 self.printers_draft["custom_color"] = custom_hex
                 applied = True
+            if not applied and key.startswith("local:"):
+                luid = key.split(":", 1)[1]
+                for lf in self.local_files_draft:
+                    if str(lf.get("uid") or "") == luid:
+                        lf["theme"] = theme_id
+                        lf["custom_color"] = custom_hex
+                        applied = True
+                        break
             if not applied:
                 self._tab_colors_draft[key] = {"theme": theme_id, "custom_color": custom_hex}
 
@@ -1680,6 +2045,17 @@ class SettingsDialog(QDialog):
                 "custom_color": str((self.printers_draft or {}).get("custom_color") or ""),
             }
         )
+        for l_idx, lf in enumerate(self.local_files_draft):
+            luid = str(lf.get("uid") or "")
+            if luid:
+                entries.append(
+                    {
+                        "key": f"local:{luid}",
+                        "label": f"Локальный: {lf.get('name', 'Файл')}",
+                        "theme": str(lf.get("theme") or default_theme_for_index(l_idx + 2)),
+                        "custom_color": str(lf.get("custom_color") or ""),
+                    }
+                )
         entries.extend(
             [
                 {"key": "typo", "label": "Типография", "default_theme": "peach"},
@@ -1769,6 +2145,7 @@ class SettingsDialog(QDialog):
         self.config.set_system_table(self.system_table_draft, autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
         self.config.set_printers_table(self.printers_draft, autosave=False)
+        self.config.set_local_files(self.local_files_draft, autosave=False)
         self.config.set("tab_colors", self._tab_colors_draft, autosave=False)
         self.config.set_hidden_tabs(sorted(self._hidden_tabs_draft), autosave=False)
         new_yr = self.year_edit.text().strip() or "2027"

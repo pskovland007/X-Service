@@ -73,6 +73,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "system_table": {},
     "tables": [],
     "printers_table": {},
+    "local_files": [],
     "hidden_tabs": [],
     "column_widths": {},
     "table_prefs": {},
@@ -694,6 +695,65 @@ class AppConfig:
             "custom_color": str(raw.get("custom_color") or "").strip(),
         }
 
+    def get_local_files(self) -> List[Dict[str, Any]]:
+        raw = self.data.get("local_files") or []
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                continue
+            fpath = make_portable_path(str(item.get("file_path") or "").strip())
+            if not fpath:
+                continue
+            uid = str(item.get("uid") or "").strip() or f"loc_{idx + 1}"
+            if uid in seen:
+                uid = f"loc_{uuid.uuid4().hex[:8]}"
+            seen.add(uid)
+            tpl = str(item.get("template") or "custom").strip().lower()
+            if tpl not in ("custom", "cartridges", "printers", "price"):
+                tpl = "custom"
+            out.append(
+                {
+                    "uid": uid,
+                    "name": str(item.get("name") or Path(fpath).stem or "Локальный файл").strip(),
+                    "file_path": fpath,
+                    "template": tpl,
+                    "theme": str(item.get("theme") or default_theme_for_index(idx + 2)),
+                    "custom_color": str(item.get("custom_color") or "").strip(),
+                }
+            )
+        return out
+
+    def set_local_files(self, files: List[Dict[str, Any]], autosave: bool = True) -> None:
+        cleaned: List[Dict[str, Any]] = []
+        seen = set()
+        for idx, item in enumerate(files or []):
+            if not isinstance(item, dict):
+                continue
+            fpath = make_portable_path(str(item.get("file_path") or "").strip())
+            if not fpath:
+                continue
+            uid = str(item.get("uid") or "").strip() or f"loc_{uuid.uuid4().hex[:8]}"
+            if uid in seen:
+                uid = f"loc_{uuid.uuid4().hex[:8]}"
+            seen.add(uid)
+            tpl = str(item.get("template") or "custom").strip().lower()
+            if tpl not in ("custom", "cartridges", "printers", "price"):
+                tpl = "custom"
+            cleaned.append(
+                {
+                    "uid": uid,
+                    "name": str(item.get("name") or Path(fpath).stem or "Локальный файл").strip(),
+                    "file_path": fpath,
+                    "template": tpl,
+                    "theme": str(item.get("theme") or default_theme_for_index(idx + 2)),
+                    "custom_color": str(item.get("custom_color") or "").strip(),
+                }
+            )
+        self.data["local_files"] = cleaned
+        if autosave:
+            self.save()
+
     def set_printers_table(self, tbl: Optional[Dict[str, Any]], autosave: bool = True) -> None:
         if not tbl or not str(tbl.get("spreadsheet_id") or "").strip():
             self.data["printers_table"] = {}
@@ -751,6 +811,14 @@ class AppConfig:
                     "theme": str(pt.get("theme") or default_theme),
                     "custom_color": str(pt.get("custom_color") or ""),
                 }
+        if key.startswith("local:"):
+            luid = key.split(":", 1)[1]
+            for lf in self.get_local_files():
+                if lf["uid"] == luid:
+                    return {
+                        "theme": str(lf.get("theme") or default_theme),
+                        "custom_color": str(lf.get("custom_color") or ""),
+                    }
         tc = self.data.get("tab_colors") or {}
         entry = tc.get(key)
         if isinstance(entry, dict):
