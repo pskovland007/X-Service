@@ -795,10 +795,24 @@ class PrintersTableModel(QAbstractTableModel):
             if bcol == 5:
                 w_str = str(rec.get("work") or "").strip()
                 if w_str and comment:
-                    return f"{w_str}\n\nКомментарий: {comment}"
-                return w_str or (f"Комментарий: {comment}" if comment else None)
+                    return (
+                        f"<div style='color:#1C2833;'>{escape(w_str)}</div>"
+                        "<div style='color:#B9770E;font-weight:700;margin-top:4px;'>Комментарий:</div>"
+                        f"<div style='color:#1C2833;'>{escape(comment)}</div>"
+                    )
+                if w_str:
+                    return w_str
+                if comment:
+                    return (
+                        "<div style='color:#B9770E;font-weight:700;margin-bottom:2px;'>Комментарий:</div>"
+                        f"<div style='color:#1C2833;'>{escape(comment)}</div>"
+                    )
+                return None
             if comment:
-                return f"Комментарий: {comment}"
+                return (
+                    "<div style='color:#B9770E;font-weight:700;margin-bottom:2px;'>Комментарий:</div>"
+                    f"<div style='color:#1C2833;'>{escape(comment)}</div>"
+                )
         return None
 
 
@@ -831,7 +845,7 @@ class PrintersTab(QWidget):
         self.table_cfg = table_cfg
         self.config = config
         self.cache_db = cache_db
-        self.active_year = str(config.get("active_year", "2027"))
+        self.active_year = config.get_printers_active_sheet()
         self.palette_cfg = get_theme_palette(
             table_cfg.get("theme", "sky"),
             table_cfg.get("custom_color", ""),
@@ -1414,7 +1428,8 @@ class PrintersTab(QWidget):
     def reload_table(self, scroll_to_bottom: bool = False) -> None:
         sheet = self.sheet_combo.currentText() or self.active_year
         q = self.filter_edit.text().strip()
-        limit = 0 if (q or sheet == self.active_year) else self.ARCHIVE_VIEW_LIMIT
+        total_in_sheet = self.cache_db.count_printer_sheet_records(self.table_cfg["spreadsheet_id"], sheet)
+        limit = 0 if (q or (sheet == self.active_year and total_in_sheet <= 3000)) else self.ARCHIVE_VIEW_LIMIT
 
         prev_scroll = self.table_view.verticalScrollBar().value()
         prev_sel_ids = set()
@@ -1440,7 +1455,6 @@ class PrintersTab(QWidget):
             chronological=True,
             limit=limit,
         )
-        total_in_sheet = self.cache_db.count_printer_sheet_records(self.table_cfg["spreadsheet_id"], sheet)
         self._custom_gap_rows.clear()
         self.table_model.set_rows(rows)
         self._apply_row_heights()

@@ -68,6 +68,7 @@ class ArchiveLoadWorker(QThread):
         active_year: str,
         force: bool = False,
         printers_table: Optional[Dict[str, Any]] = None,
+        printers_active_sheet: str = "Принтеры",
     ):
         super().__init__()
         self.sheets = sheets
@@ -76,6 +77,7 @@ class ArchiveLoadWorker(QThread):
         self.active_year = active_year
         self.force = force
         self.printers_table = printers_table
+        self.printers_active_sheet = str(printers_active_sheet or "Принтеры").strip() or "Принтеры"
 
     def run(self) -> None:
         try:
@@ -98,7 +100,7 @@ class ArchiveLoadWorker(QThread):
                 p_loaded, p_lines = self.sheets.sync_printer_archives(
                     ptbl,
                     self.cache_db,
-                    active_year=self.active_year,
+                    active_year=self.printers_active_sheet,
                     force=self.force,
                     progress_cb=self.progress.emit,
                 )
@@ -118,6 +120,7 @@ class TableEditDialog(QDialog):
         theme: str = "mint",
         custom_color: str = "",
         show_main_checkbox: bool = True,
+        show_theme_picker: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -158,9 +161,13 @@ class TableEditDialog(QDialog):
         self.main_chk.setChecked(is_main)
         self.main_chk.setVisible(show_main_checkbox)
 
-        form.addRow("Название вкладки:", self.name_edit)
+        form.addRow("Название:" if not show_theme_picker else "Название вкладки:", self.name_edit)
         form.addRow("Ссылка / ID:", self.url_edit)
-        form.addRow("Цветовая схема:", theme_row)
+        if show_theme_picker:
+            form.addRow("Цветовая схема:", theme_row)
+        else:
+            self.theme_combo.setVisible(False)
+            self.btn_pick_color.setVisible(False)
         if show_main_checkbox:
             form.addRow("", self.main_chk)
         layout.addLayout(form)
@@ -214,14 +221,17 @@ class SettingsDialog(QDialog):
     update_install_requested = Signal(str)
     ui_scale_changed = Signal(int)
     update_downloaded = Signal(str, str)
+    broadcast_tables_requested = Signal()
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
         super().__init__(parent)
         self.config = config
         self.cache_db = cache_db
         self.sheets = sheets_client
+        self.system_table_draft: Optional[Dict[str, Any]] = config.get_system_table()
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
         self.printers_draft: Optional[Dict[str, Any]] = config.get_printers_table()
+        self._master_admin_unlocked: bool = False
         self._hidden_tabs_draft: set = set(config.get_hidden_tabs())
         self._tab_colors_draft: Dict[str, Dict[str, str]] = {
             k: dict(v) for k, v in (config.get("tab_colors") or {}).items() if isinstance(v, dict)
@@ -251,7 +261,7 @@ class SettingsDialog(QDialog):
         nav_titles = [
             "Рабочее место",
             "Вкладки и цвета",
-            "Google Таблицы",
+            "Таблицы",
             "Справочники",
             "Бэкап",
         ]
@@ -333,9 +343,35 @@ class SettingsDialog(QDialog):
         masters_quick_row.addWidget(btn_edit_masters_jump)
         form.addRow("Список мастеров:", masters_quick_row)
 
+        sheets_row = QHBoxLayout()
+        sheets_row.setSpacing(8)
         self.year_edit = QLineEdit(str(config.get("active_year", "2027")))
-        self.year_edit.setMaximumWidth(120)
-        form.addRow("Активный лист (год):", self.year_edit)
+        self.year_edit.setFixedWidth(96)
+        self.year_edit.setPlaceholderText("2023")
+        self.printers_sheet_edit = QLineEdit(config.get_printers_active_sheet())
+        self.printers_sheet_edit.setFixedWidth(120)
+        self.printers_sheet_edit.setPlaceholderText("Принтеры")
+        lbl_c_sh = QLabel("Картриджи:")
+        lbl_c_sh.setStyleSheet("QLabel { color: #34495E; background: transparent; border: none; }")
+        lbl_p_sh = QLabel("Принтеры:")
+        lbl_p_sh.setStyleSheet("QLabel { color: #34495E; background: transparent; border: none; }")
+        sheets_row.addWidget(lbl_c_sh)
+        sheets_row.addWidget(self.year_edit)
+        sheets_row.addSpacing(8)
+        sheets_row.addWidget(lbl_p_sh)
+        sheets_row.addWidget(self.printers_sheet_edit)
+        sheets_row.addStretch(1)
+        form.addRow("Активные листы:", sheets_row)
+
+        self.chk_auto_2027 = QCheckBox(
+            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи и принтеры)"
+        )
+        self.chk_auto_2027.setToolTip(
+            "До Нового года записи идут в указанные выше листы (например, 2023 и Принтеры), "
+            "а 1 января 2027 программа сама создаст лист «2027» в обеих таблицах и переведёт прежние листы в архив."
+        )
+        self.chk_auto_2027.setChecked(bool(config.get("auto_rollover_2027", True)))
+        form.addRow("Автопереход года:", self.chk_auto_2027)
 
         sync_row = QHBoxLayout()
         sync_row.setSpacing(8)
@@ -568,20 +604,22 @@ class SettingsDialog(QDialog):
 
         self._pages.addWidget(tab_colors_page)
 
-        # ==================== Page 2: Google Таблицы и архивы ====================
+        # ==================== Page 2: Таблицы (Системная база + Онлайн-таблицы + Рассылка) ====================
         tab_google = QWidget()
         tab_google.setObjectName("SetPageGoogle")
         tab_google.setStyleSheet("QWidget#SetPageGoogle { background: transparent; }")
         t1_layout = QVBoxLayout(tab_google)
         t1_layout.setContentsMargins(8, 6, 8, 6)
-        t1_layout.setSpacing(8)
+        t1_layout.setSpacing(9)
 
         cred_box = QGroupBox("Ключ доступа Google (credentials.json)")
         cred_lay = QVBoxLayout(cred_box)
+        cred_lay.setSpacing(6)
 
         row_cred = QHBoxLayout()
         self.cred_edit = QLineEdit(str(config.get("credentials_path", "credentials.json")))
-        btn_browse = QPushButton("Выбрать файл...")
+        self.cred_edit.setReadOnly(True)
+        btn_browse = QPushButton("Выбрать файл... (пароль)")
         btn_browse.clicked.connect(self._browse_cred)
         row_cred.addWidget(self.cred_edit)
         row_cred.addWidget(btn_browse)
@@ -597,21 +635,85 @@ class SettingsDialog(QDialog):
         cred_lay.addLayout(row_email)
         t1_layout.addWidget(cred_box)
 
-        tbl_box = QGroupBox("Подключённые Google Таблицы сотрудников (картриджи)")
+        # ---- Dedicated System Table (База X-Сервис) ----
+        sys_box = QGroupBox("Системная таблица — База X-Сервис (служебные листы отдельно от журналов)")
+        sys_lay = QVBoxLayout(sys_box)
+        sys_lay.setSpacing(6)
+        self.sys_status_lbl = QLabel("")
+        self.sys_status_lbl.setWordWrap(True)
+        sys_lay.addWidget(self.sys_status_lbl)
+
+        sys_btns = QHBoxLayout()
+        sys_btns.setSpacing(6)
+        btn_sys_cfg = QPushButton("Подключить Базу...")
+        btn_sys_cfg.setObjectName("PrimaryBtn")
+        btn_sys_cfg.clicked.connect(self._edit_system_table)
+        btn_sys_clear = QPushButton("Отключить")
+        btn_sys_clear.clicked.connect(self._clear_system_table)
+        btn_sys_test = QPushButton("Проверить связь")
+        btn_sys_test.clicked.connect(self._test_system_connection)
+        sys_btns.addWidget(btn_sys_cfg)
+        sys_btns.addWidget(btn_sys_clear)
+        sys_btns.addStretch()
+        sys_btns.addWidget(btn_sys_test)
+        sys_lay.addLayout(sys_btns)
+        t1_layout.addWidget(sys_box)
+
+        # ---- Cartridge Online Tables (Modern X-Service table style, no boxy vertical header!) ----
+        tbl_box = QGroupBox("Онлайн-таблицы сотрудников (картриджи)")
         tbl_lay = QVBoxLayout(tbl_box)
+        tbl_lay.setSpacing(7)
 
         self.tbl_widget = QTableWidget(0, 4)
         self.tbl_widget.setHorizontalHeaderLabels(["Вкладка", "Цветовая схема", "ID таблицы", "Главная"])
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.tbl_widget.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.verticalHeader().setVisible(False)
+        self.tbl_widget.verticalHeader().setDefaultSectionSize(34)
+        self.tbl_widget.setAlternatingRowColors(True)
         self.tbl_widget.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_widget.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.tbl_widget.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.tbl_widget.setMinimumHeight(140)
+        self.tbl_widget.setShowGrid(True)
+        self.tbl_widget.setMinimumHeight(132)
+        hdr_tbl = self.tbl_widget.horizontalHeader()
+        hdr_tbl.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hdr_tbl.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_tbl.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_tbl.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr_tbl.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_widget.setStyleSheet(
+            """
+            QTableWidget {
+                background-color: #FFFFFF;
+                alternate-background-color: #F7FAF8;
+                border: 1px solid #CFD8DC;
+                border-radius: 6px;
+                gridline-color: #E3EAE6;
+                selection-background-color: #D4EFDF;
+                selection-color: #145A32;
+                outline: 0;
+            }
+            QTableWidget::item {
+                padding: 4px 8px;
+                border: none;
+            }
+            QTableWidget QHeaderView::section {
+                background-color: #145A32;
+                color: #FFFFFF;
+                font-weight: 600;
+                padding: 6px 10px;
+                border: none;
+                border-right: 1px solid #1E8449;
+                border-bottom: 2px solid #CFD8DC;
+            }
+            QTableWidget QHeaderView::section:last {
+                border-right: none;
+            }
+            """
+        )
         tbl_lay.addWidget(self.tbl_widget)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
         btn_add = QPushButton("+ Добавить таблицу")
         btn_edit = QPushButton("Изменить / Цвет")
         btn_del = QPushButton("Удалить")
@@ -653,6 +755,24 @@ class SettingsDialog(QDialog):
         prn_btns.addWidget(btn_prn_test)
         prn_lay.addLayout(prn_btns)
         t1_layout.addWidget(prn_box)
+
+        # ---- Auto-propagate Tables Config to all office PCs (LAN + Cloud Registry, zero profile reset!) ----
+        lan_box = QGroupBox("Автоперенос таблиц на все ПК офиса (без сброса профилей и чатов)")
+        lan_lay = QHBoxLayout(lan_box)
+        lan_lay.setSpacing(10)
+        lan_info = QLabel(
+            "Передаст всем открытым ПК офиса ссылки на Системную базу, таблицы картриджей, Принтеры, "
+            "активные листы и ключ доступа, а также сохранит реестр в облаке для выключенных ПК."
+        )
+        lan_info.setWordWrap(True)
+        lan_info.setStyleSheet("QLabel { color: #566573; font-size: 8.6pt; background: transparent; border: none; }")
+        self.btn_bcast_tables = QPushButton("Разослать коллегам (LAN + облако)")
+        self.btn_bcast_tables.setObjectName("PrimaryBtn")
+        self.btn_bcast_tables.setFixedHeight(30)
+        self.btn_bcast_tables.clicked.connect(self._broadcast_tables_to_office)
+        lan_lay.addWidget(lan_info, 1)
+        lan_lay.addWidget(self.btn_bcast_tables)
+        t1_layout.addWidget(lan_box)
 
         arch_box = QGroupBox("Архивы прошлых лет (только чтение + зелёные счета + подсказки)")
         arch_lay = QVBoxLayout(arch_box)
@@ -726,7 +846,7 @@ class SettingsDialog(QDialog):
         price_bkp_box = QGroupBox("Резервная копия прайса (локально в папке программы)")
         bl2 = QVBoxLayout(price_bkp_box)
         bl2.setSpacing(8)
-        price_bkp_file = get_app_dir() / "backup" / "Прайс_Экселент-Псков_резерв.xlsx"
+        price_bkp_file = get_app_dir() / "backup" / "Прайс_резерв.xlsx"
         self.price_bkp_lbl = QLabel(
             f"Файл резервной копии прайса обновляется автоматически после каждой правки цен:<br>"
             f"<code>{price_bkp_file}</code>"
@@ -756,6 +876,7 @@ class SettingsDialog(QDialog):
         root.addWidget(buttons)
 
         self._refresh_email_label()
+        self._refresh_system_table_label()
         self._refresh_table_list(rebuild_colors=False)
         self._refresh_printers_label()
         self._rebuild_tabs_and_colors_table()
@@ -867,7 +988,7 @@ class SettingsDialog(QDialog):
     def _run_price_backup_now(self) -> None:
         try:
             from app.price_data import export_price_backup_xlsx
-            out = get_app_dir() / "backup" / "Прайс_Экселент-Псков_резерв.xlsx"
+            out = get_app_dir() / "backup" / "Прайс_резерв.xlsx"
             path = export_price_backup_xlsx(self.cache_db.get_price_items(), out)
             QMessageBox.information(self, "Резервная копия прайса", f"Таблица прайса сохранена:\n{path}")
         except Exception as exc:
@@ -906,6 +1027,7 @@ class SettingsDialog(QDialog):
         self.arch_status_lbl.setText("Запуск загрузки архивов...")
 
         active_year = self.year_edit.text().strip() or "2027"
+        prn_active_sheet = self.printers_sheet_edit.text().strip() or "Принтеры"
         self._archive_worker = ArchiveLoadWorker(
             self.sheets,
             self.tables_draft,
@@ -913,6 +1035,7 @@ class SettingsDialog(QDialog):
             active_year=active_year,
             force=self.chk_force_arch.isChecked(),
             printers_table=self.printers_draft,
+            printers_active_sheet=prn_active_sheet,
         )
         self._archive_worker.progress.connect(self.arch_status_lbl.setText)
         self._archive_worker.finished_ok.connect(self._on_archive_done)
@@ -1070,7 +1193,90 @@ class SettingsDialog(QDialog):
             self.email_label.setText("Файл credentials.json пока не найден или повреждён.")
             self.email_label.setStyleSheet("color: #B03A2E;")
 
+    def _ensure_master_admin_unlocked(self, action_label: str = "изменения настроек таблиц") -> bool:
+        if self._master_admin_unlocked:
+            return True
+        pwd, ok = QInputDialog.getText(
+            self,
+            "Доступ главного администратора",
+            f"Для {action_label} введите пароль главного администратора:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return False
+        if str(pwd or "").strip() != "55555":
+            QMessageBox.warning(self, "Доступ запрещён", "Неверный пароль главного администратора.")
+            return False
+        self._master_admin_unlocked = True
+        return True
+
+    def _refresh_system_table_label(self) -> None:
+        if self.system_table_draft and self.system_table_draft.get("spreadsheet_id"):
+            sid = str(self.system_table_draft.get("spreadsheet_id") or "")
+            nm = str(self.system_table_draft.get("name") or "База X-Сервис")
+            self.sys_status_lbl.setText(
+                f"Подключена отдельная База: <b>«{nm}»</b> (ID: <code>{sid[:24]}...</code>). "
+                f"Все служебные листы (Прайс, Справочники, Загруженность, Типография, Профили, Счётчик) "
+                f"хранятся только здесь — рабочие файлы картриджей и принтеров остаются чистыми."
+            )
+            self.sys_status_lbl.setStyleSheet("color: #145A32;")
+        else:
+            self.sys_status_lbl.setText(
+                "Не задана (служебные листы хранятся в главной ★ таблице картриджей). "
+                "Рекомендуем создать пустую Google Таблицу «База X-Сервис» и подключить её сюда."
+            )
+            self.sys_status_lbl.setStyleSheet("color: #566573;")
+
+    def _edit_system_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("подключения Системной таблицы"):
+            return
+        cur = self.system_table_draft or {"name": "База X-Сервис", "url": ""}
+        dlg = TableEditDialog(
+            name=cur.get("name", "База X-Сервис"),
+            url=cur.get("url", ""),
+            is_main=False,
+            show_main_checkbox=False,
+            show_theme_picker=False,
+            parent=self,
+        )
+        dlg.setWindowTitle("Подключение Системной таблицы (База X-Сервис)")
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            res = dlg.get_result()
+            self.system_table_draft = {
+                "name": res["name"],
+                "url": res["url"],
+                "spreadsheet_id": res["spreadsheet_id"],
+            }
+            self._refresh_system_table_label()
+
+    def _clear_system_table(self) -> None:
+        if not self.system_table_draft:
+            return
+        if not self._ensure_master_admin_unlocked("отключения Системной таблицы"):
+            return
+        self.system_table_draft = None
+        self._refresh_system_table_label()
+
+    def _test_system_connection(self) -> None:
+        if not self.system_table_draft or not self.system_table_draft.get("spreadsheet_id"):
+            QMessageBox.information(self, "Проверка", "Системная таблица не подключена.")
+            return
+        self._apply_draft_to_config(save=False)
+        self.sheets.reset_client()
+        ok, msg = self.sheets.test_connection(self.system_table_draft)
+        prefix = "✅" if ok else "❌"
+        QMessageBox.information(self, "Проверка связи (База X-Сервис)", f"{prefix} {self.system_table_draft['name']}: {msg}")
+
+    def _broadcast_tables_to_office(self) -> None:
+        if not self._ensure_master_admin_unlocked("рассылки настроек таблиц коллегам"):
+            return
+        self._apply_draft_to_config(save=True)
+        self.sheets.reset_client()
+        self.broadcast_tables_requested.emit()
+
     def _browse_cred(self) -> None:
+        if not self._ensure_master_admin_unlocked("смены файла ключа credentials.json"):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Выберите credentials.json", "", "JSON файлы (*.json);;Все файлы (*.*)"
         )
@@ -1104,6 +1310,8 @@ class SettingsDialog(QDialog):
             item["is_main"] = i == main_index
 
     def _add_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("добавления таблицы"):
+            return
         next_theme = default_theme_for_index(len(self.tables_draft))
         dlg = TableEditDialog(is_main=(len(self.tables_draft) == 0), theme=next_theme, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -1114,6 +1322,8 @@ class SettingsDialog(QDialog):
             self._refresh_table_list()
 
     def _edit_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("изменения таблицы"):
+            return
         row = self.tbl_widget.currentRow()
         if row < 0 or row >= len(self.tables_draft):
             return
@@ -1134,6 +1344,8 @@ class SettingsDialog(QDialog):
             self._refresh_table_list()
 
     def _del_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("удаления таблицы"):
+            return
         row = self.tbl_widget.currentRow()
         if row < 0 or row >= len(self.tables_draft):
             return
@@ -1200,6 +1412,8 @@ class SettingsDialog(QDialog):
             self.prn_status_lbl.setStyleSheet("color: #566573;")
 
     def _import_local_printers_excel(self) -> None:
+        if not self._ensure_master_admin_unlocked("импорта локального Excel"):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Выберите файл Excel с ремонтами техники (Принтеры.xlsx)",
@@ -1332,6 +1546,8 @@ class SettingsDialog(QDialog):
             QMessageBox.critical(self, "Ошибка импорта Excel", f"Не удалось прочитать Excel-файл:\n{exc}")
 
     def _edit_printers_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("изменения таблицы Принтеров"):
+            return
         cur = self.printers_draft or {"name": "Принтеры", "url": "", "theme": "sky", "custom_color": ""}
         dlg = TableEditDialog(
             name=cur.get("name", "Принтеры"),
@@ -1351,6 +1567,8 @@ class SettingsDialog(QDialog):
             self._rebuild_tabs_and_colors_table()
 
     def _clear_printers_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("отключения таблицы Принтеров"):
+            return
         if not self.printers_draft:
             return
         self.printers_draft = None
@@ -1548,11 +1766,18 @@ class SettingsDialog(QDialog):
     def _apply_draft_to_config(self, save: bool = True) -> None:
         self._sync_tabs_and_colors_draft()
         self.config.set("credentials_path", self.cred_edit.text().strip() or "credentials.json", autosave=False)
+        self.config.set_system_table(self.system_table_draft, autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
         self.config.set_printers_table(self.printers_draft, autosave=False)
         self.config.set("tab_colors", self._tab_colors_draft, autosave=False)
         self.config.set_hidden_tabs(sorted(self._hidden_tabs_draft), autosave=False)
-        self.config.set("active_year", self.year_edit.text().strip() or "2027", autosave=False)
+        new_yr = self.year_edit.text().strip() or "2027"
+        new_prn_sh = self.printers_sheet_edit.text().strip() or "Принтеры"
+        self.config.set("active_year", new_yr, autosave=False)
+        self.config.set("printers_active_sheet", new_prn_sh, autosave=False)
+        self.config.set("auto_rollover_2027", bool(self.chk_auto_2027.isChecked()), autosave=False)
+        if new_yr != "2027" or new_prn_sh != "2027":
+            self.config.set("rollover_2027_done", False, autosave=False)
         self.config.set("sync_mode", str(self.sync_mode_combo.currentData() or "lazy"), autosave=False)
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)
         self.config.set("ui_scale_pct", clamp_ui_scale_pct(int(self.ui_scale_spin.value())), autosave=False)

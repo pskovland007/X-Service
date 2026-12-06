@@ -1,3 +1,4 @@
+from html import escape
 import json
 import os
 import threading
@@ -305,7 +306,6 @@ class GlobalSearchModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == 7:
-                wear = int(rec.get("wear") or 0)
                 rec_parts: List[str] = []
                 if rec.get("details_json"):
                     try:
@@ -314,14 +314,19 @@ class GlobalSearchModel(QAbstractTableModel):
                             rec_parts = [str(x).strip() for x in (d_obj.get("recommended_parts") or []) if str(x).strip()]
                     except Exception:
                         rec_parts = []
-                lines: List[str] = []
-                if wear in (1, 2, 3):
-                    lines.append(f"Износ: {WEAR_LABELS.get(wear, '')} ({'★' * wear})")
-                if rec_parts:
-                    lines.append(f"Рекомендуется заменить: {', '.join(rec_parts)}")
-                return "\n".join(lines) if lines else None
+                if not rec_parts:
+                    return None
+                return (
+                    "<div style='color:#9A5B06;font-weight:700;margin-bottom:2px;'>Рекомендуется заменить:</div>"
+                    f"<div style='color:#1C2833;'>{escape(', '.join(rec_parts))}</div>"
+                )
             comment = str(rec.get("comment") or "").strip()
-            return comment if comment else None
+            if not comment:
+                return None
+            return (
+                "<div style='color:#B9770E;font-weight:700;margin-bottom:2px;'>Комментарий:</div>"
+                f"<div style='color:#1C2833;'>{escape(comment)}</div>"
+            )
 
         return None
 
@@ -353,10 +358,11 @@ class SyncWorker(QThread):
             self.sheets.last_flushed_file_ids = set()
 
             tables = self.config.get_tables()
+            sys_tbl = self.config.get_system_table()
             prn_tbl = self.config.get_printers_table()
             if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
                 prn_tbl = None
-            if not tables and not prn_tbl:
+            if not tables and not prn_tbl and not sys_tbl:
                 self.finished_ok.emit("Подключите Google Таблицу в Настройках", True, {"changed": set(), "flushed": set(), "synced": set(), "typo": False})
                 return
 
@@ -372,12 +378,25 @@ class SyncWorker(QThread):
                 return
 
             active_year = str(self.config.get("active_year", "2027"))
+            prn_active_sheet = self.config.get_printers_active_sheet()
             main_tbl = self.config.get_main_table()
             typo_synced = False
             price_synced = False
             catalogs_synced = False
+            registry_updated = False
             if main_tbl and self.include_shared:
                 self.progress.emit("Синхронизация справочников и прайса...")
+                try:
+                    if self.sheets.sync_tables_registry(main_tbl):
+                        registry_updated = True
+                        tables = self.config.get_tables()
+                        prn_tbl = self.config.get_printers_table()
+                        if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
+                            prn_tbl = None
+                        active_year = str(self.config.get("active_year", "2027"))
+                        prn_active_sheet = self.config.get_printers_active_sheet()
+                except Exception:
+                    pass
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
                 try:
                     catalogs_synced = bool(self.sheets.sync_catalogs_sheet(main_tbl, self.cache_db))
@@ -435,8 +454,8 @@ class SyncWorker(QThread):
 
             prn_total = 0
             if prn_tbl and (not self.target_file_id or self.target_file_id == prn_tbl["spreadsheet_id"]):
-                self.progress.emit(f"Проверка техники «{prn_tbl['name']}» ({active_year})...")
-                prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, active_year)
+                self.progress.emit(f"Проверка техники «{prn_tbl['name']}» ({prn_active_sheet})...")
+                prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, prn_active_sheet)
                 synced_ids.add(prn_tbl["spreadsheet_id"])
 
             changed_ids = set(self.sheets.last_changed_file_ids)
@@ -451,7 +470,7 @@ class SyncWorker(QThread):
             self.finished_ok.emit(
                 msg,
                 True,
-                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced, "price": price_synced, "catalogs": catalogs_synced},
+                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced, "price": price_synced, "catalogs": catalogs_synced, "registry_updated": registry_updated},
             )
         except Exception as exc:
             self.failed.emit(str(exc), True)
@@ -495,6 +514,15 @@ class PushListsWorker(QThread):
 
 
 GLOBAL_ROUNDED_SCROLLBAR_QSS = """
+QToolTip {
+    background-color: #FFFFFF;
+    color: #1C2833;
+    border: 1.5px solid #A9D4BA;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 9pt;
+}
 QScrollBar:vertical {
     background: transparent;
     width: 10px;
@@ -1117,6 +1145,7 @@ class MainWindow(QMainWindow):
                 self.cache_db.purge_workstation_private_data(get_app_dir())
             except Exception:
                 pass
+        self._rollover_2027_triggered: bool = self.config.apply_auto_rollover_2027()
         self.employee_tabs: Dict[str, EmployeeTab] = {}
         self.printers_tab: Optional[PrintersTab] = None
         self._workers: List[QThread] = []
@@ -1223,6 +1252,11 @@ class MainWindow(QMainWindow):
         self._motivation_timer.timeout.connect(self._check_motivation_tick)
         self._motivation_timer.start()
 
+        self._rollover_timer = QTimer(self)
+        self._rollover_timer.setInterval(60 * 60 * 1000)
+        self._rollover_timer.timeout.connect(self._check_auto_rollover_2027)
+        self._rollover_timer.start()
+
         prof = self.config.get_user_profile()
         self._online_peers: List[Dict[str, Any]] = []
         self._chat_windows: Dict[str, Any] = {}
@@ -1240,6 +1274,7 @@ class MainWindow(QMainWindow):
         self._lan_chat.admin_profile_command.connect(self._on_admin_profile_command)
         self._lan_chat.arcade_score_received.connect(self._on_remote_arcade_score)
         self._lan_chat.workload_event_received.connect(self._on_remote_workload_event)
+        self._lan_chat.tables_config_received.connect(self._on_remote_tables_config)
         self._lan_chat.send_finished.connect(self._on_chat_send_finished)
         self._lan_chat.set_typo_file_resolver(self.typo_tab.resolve_local_file_for_peer)
         self._lan_chat.typo_event_received.connect(self._on_typo_remote_event)
@@ -1271,7 +1306,7 @@ class MainWindow(QMainWindow):
             # Brief delay so initial LAN beacons & Google profile sync can populate taken names/avatars
             QTimer.singleShot(650, self._prompt_first_run_profile)
 
-        if (self.config.get_tables() or self.config.get_printers_table()) and self.config.resolve_credentials_path().exists():
+        if self._has_google_connection_configured():
             QTimer.singleShot(500, self._startup_lazy_sync)
 
     @staticmethod
@@ -1872,7 +1907,8 @@ class MainWindow(QMainWindow):
     def _has_google_connection_configured(self) -> bool:
         prn = self.config.get_printers_table()
         has_prn_cloud = bool(prn and str(prn.get("spreadsheet_id") or "") != "LOCAL_PRINTERS_TEST")
-        return bool((self.config.get_tables() or has_prn_cloud) and self.config.resolve_credentials_path().exists())
+        has_sys = bool(self.config.get_system_table())
+        return bool((self.config.get_tables() or has_prn_cloud or has_sys) and self.config.resolve_credentials_path().exists())
 
     def _startup_lazy_sync(self) -> None:
         if not self._has_google_connection_configured():
@@ -2088,8 +2124,10 @@ class MainWindow(QMainWindow):
 
         tables = self.config.get_tables()
         prn_tbl = self.config.get_printers_table()
+        sys_tbl = self.config.get_system_table()
         self.setup_banner.setVisible(
-            (len(tables) == 0 and prn_tbl is None) or (not self.config.resolve_credentials_path().exists())
+            (len(tables) == 0 and prn_tbl is None and sys_tbl is None)
+            or (not self.config.resolve_credentials_path().exists())
         )
 
         # Always keep EmployeeTab / PrintersTab instances ready if visible
@@ -3571,6 +3609,77 @@ class MainWindow(QMainWindow):
             if self._workload_window is not None and self._workload_window.isVisible():
                 self._workload_window.refresh_board()
 
+    def _check_auto_rollover_2027(self) -> None:
+        if self.config.apply_auto_rollover_2027():
+            self._rebuild_tabs()
+            self._update_status_indicators()
+            self.statusBar().showMessage(
+                "С Новым 2027 годом! Автоматически открыт лист «2027» для картриджей и принтеров.",
+                10000,
+            )
+            if self._has_google_connection_configured():
+                self._start_sync(silent=True)
+
+    def _on_broadcast_tables_config(self, parent_dlg: Optional[QWidget] = None) -> None:
+        host = parent_dlg if isinstance(parent_dlg, QWidget) else self
+        payload_lan = self.config.export_tables_registry(include_credentials=True)
+        sent_peers = self._lan_chat.broadcast_tables_config_async(self._online_peers, payload_lan)
+
+        cloud_queued = False
+        main_tbl = self.config.get_main_table()
+        if main_tbl:
+            payload_cloud = {
+                k: v
+                for k, v in payload_lan.items()
+                if k not in ("credentials_json_text", "credentials_filename")
+            }
+            self.cache_db.enqueue_op(
+                op_type="sync_tables_registry",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="Настройки",
+                local_record_id=0,
+                payload=payload_cloud,
+            )
+            cloud_queued = True
+            self._start_sync(only_flush_queue=True, silent=True)
+
+        msg_parts = [f"Отправлено по локальной сети (включая ключ доступа): {sent_peers} ПК."]
+        if cloud_queued:
+            msg_parts.append("Реестр таблиц также поставлен на сохранение в облако (выключенные ПК подхватят при запуске).")
+        msg_parts.append("Профили коллег, аватарки, чаты и масштаб экрана не затрагиваются.")
+        QMessageBox.information(host, "Рассылка настроек таблиц", "\n\n".join(msg_parts))
+
+    def _on_remote_tables_config(self, data: Dict[str, Any]) -> None:
+        sender_uid = str(data.get("sender_uid") or "").strip()
+        if sender_uid and sender_uid == str(self.config.get_user_id() or ""):
+            return
+        reg = data.get("registry")
+        if not isinstance(reg, dict):
+            return
+        if not self.config.apply_tables_registry(reg, force=True):
+            return
+        self.sheets.reset_client()
+        try:
+            active_cart_ids = [str(t.get("spreadsheet_id") or "") for t in self.config.get_tables() if t.get("spreadsheet_id")]
+            prn_t = self.config.get_printers_table()
+            prn_id = str(prn_t.get("spreadsheet_id") or "") if prn_t else ""
+            self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id)
+        except Exception:
+            pass
+        self._rebuild_tabs()
+        self._dirty_tabs.update({"search_cartridges", "search_printers", "reports", "price", "typo"})
+        self._refresh_widget_from_cache(self.pages_stack.currentWidget())
+        self._refresh_workload_indicator()
+        self._update_status_indicators()
+        sender_nm = str(data.get("sender_name") or "Администратор")
+        self.statusBar().showMessage(
+            f"{sender_nm} обновил настройки таблиц — ваш ПК переключён автоматически (профиль и чаты сохранены).",
+            9000,
+        )
+        if self._has_google_connection_configured():
+            self._start_sync(silent=True)
+
     def _open_settings(self) -> None:
         from app.settings_dialog import SettingsDialog
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
@@ -3581,6 +3690,7 @@ class MainWindow(QMainWindow):
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
         dlg.open_user_admin_requested.connect(lambda d=dlg: self._open_user_admin_dialog(parent_widget=d))
+        dlg.broadcast_tables_requested.connect(lambda d=dlg: self._on_broadcast_tables_config(parent_dlg=d))
         res = dlg.exec()
         if getattr(dlg, "restart_requested", False):
             self._restart_for_ui_scale()
@@ -3725,6 +3835,12 @@ class MainWindow(QMainWindow):
             self.cache_db.set_tab_last_sync("reports", ts_label)
 
         touched_ids = changed_ids | flushed_ids
+        if bool(info.get("registry_updated")):
+            self.sheets.reset_client()
+            self._rebuild_tabs()
+            self._dirty_tabs.update({"search_cartridges", "search_printers", "reports", "price", "typo"})
+            self.statusBar().showMessage("Настройки таблиц автоматически обновлены из облачного реестра.", 7000)
+
         if was_full_sync and (changed_ids or typo_synced):
             self._populate_masters()
 
@@ -3918,7 +4034,7 @@ class MainWindow(QMainWindow):
             op_type="edit_printer_record",
             file_id=str(updated.get("file_id") or ""),
             file_name=str(updated.get("file_name") or "Принтеры"),
-            sheet_name=str(updated.get("sheet_name") or self.config.get("active_year", "2027")),
+            sheet_name=str(updated.get("sheet_name") or self.config.get_printers_active_sheet()),
             local_record_id=rec_id,
             payload=updated,
         )
@@ -3941,7 +4057,7 @@ class MainWindow(QMainWindow):
                     op_type="delete_printer_record",
                     file_id=str(snap.get("file_id") or ""),
                     file_name=str(snap.get("file_name") or "Принтеры"),
-                    sheet_name=str(snap.get("sheet_name") or self.config.get("active_year", "2027")),
+                    sheet_name=str(snap.get("sheet_name") or self.config.get_printers_active_sheet()),
                     local_record_id=rec_id,
                     payload={"row_num": int(snap["row_num"])},
                 )

@@ -5,7 +5,9 @@ import re
 import socket
 import sys
 import threading
+import time
 import uuid
+from datetime import date
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -64,6 +66,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "model_part_prices": {},
     "printer_work_prices": {},
     "active_year": "2027",
+    "printers_active_sheet": "Принтеры",
+    "auto_rollover_2027": True,
+    "rollover_2027_done": False,
+    "tables_registry_ts": 0.0,
+    "system_table": {},
     "tables": [],
     "printers_table": {},
     "hidden_tabs": [],
@@ -353,7 +360,36 @@ class AppConfig:
                 reordered.append(t)
         self.set("tables", reordered)
 
+    def get_system_table(self) -> Optional[Dict[str, Any]]:
+        raw = self.data.get("system_table")
+        if not isinstance(raw, dict):
+            return None
+        sid = str(raw.get("spreadsheet_id") or extract_spreadsheet_id(str(raw.get("url") or ""))).strip()
+        if not sid:
+            return None
+        return {
+            "name": str(raw.get("name") or "База X-Сервис").strip() or "База X-Сервис",
+            "url": str(raw.get("url") or sid).strip(),
+            "spreadsheet_id": sid,
+        }
+
+    def set_system_table(self, tbl: Optional[Dict[str, Any]], autosave: bool = True) -> None:
+        if not tbl or not str(tbl.get("spreadsheet_id") or "").strip():
+            self.data["system_table"] = {}
+        else:
+            self.data["system_table"] = {
+                "name": str(tbl.get("name") or "База X-Сервис").strip() or "База X-Сервис",
+                "url": str(tbl.get("url") or tbl["spreadsheet_id"]).strip(),
+                "spreadsheet_id": str(tbl["spreadsheet_id"]).strip(),
+            }
+        if autosave:
+            self.save()
+
     def get_main_table(self) -> Optional[Dict[str, Any]]:
+        """Returns dedicated System Table (База X-Сервис) if configured, otherwise falls back to main cartridge table."""
+        sys_tbl = self.get_system_table()
+        if sys_tbl is not None:
+            return sys_tbl
         tables = self.get_tables()
         if not tables:
             return None
@@ -361,6 +397,144 @@ class AppConfig:
             if t.get("is_main"):
                 return t
         return tables[0]
+
+    def get_printers_active_sheet(self) -> str:
+        val = str(self.data.get("printers_active_sheet") or "").strip()
+        return val or "Принтеры"
+
+    def apply_auto_rollover_2027(self, today_dt: Optional[date] = None) -> bool:
+        """
+        Automatically switches both Cartridges and Printers active sheets to '2027' starting 2027-01-01
+        (leaving previous sheets like '2023' and 'Принтеры' as read-only archives).
+        """
+        with self._lock:
+            if not bool(self.data.get("auto_rollover_2027", True)):
+                return False
+            if bool(self.data.get("rollover_2027_done", False)):
+                return False
+            cur_d = today_dt or date.today()
+            if cur_d < date(2027, 1, 1):
+                return False
+            changed = False
+            if str(self.data.get("active_year") or "").strip() != "2027":
+                self.data["active_year"] = "2027"
+                changed = True
+            if str(self.data.get("printers_active_sheet") or "").strip() != "2027":
+                self.data["printers_active_sheet"] = "2027"
+                changed = True
+            self.data["rollover_2027_done"] = True
+            self.save()
+            return changed
+
+    def export_tables_registry(self, include_credentials: bool = False) -> Dict[str, Any]:
+        """
+        Exports ONLY shared table connections & active sheet settings (never personal profile,
+        chats, reserved numbers, UI scale, or hidden tabs) for LAN/cloud propagation across office PCs.
+        """
+        with self._lock:
+            ts_val = time.time()
+            self.data["tables_registry_ts"] = ts_val
+            self.save()
+            prn = self.get_printers_table()
+            if prn and str(prn.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
+                prn = None
+            payload: Dict[str, Any] = {
+                "tables_registry_ts": ts_val,
+                "system_table": self.get_system_table() or {},
+                "tables": self.get_tables(),
+                "printers_table": prn or {},
+                "active_year": str(self.data.get("active_year") or "2027").strip() or "2027",
+                "printers_active_sheet": self.get_printers_active_sheet(),
+                "auto_rollover_2027": bool(self.data.get("auto_rollover_2027", True)),
+                "rollover_2027_done": bool(self.data.get("rollover_2027_done", False)),
+            }
+            if include_credentials:
+                cred_p = self.resolve_credentials_path()
+                if cred_p.exists() and cred_p.is_file():
+                    try:
+                        raw_txt = cred_p.read_text(encoding="utf-8")
+                        parsed = json.loads(raw_txt)
+                        if isinstance(parsed, dict) and parsed.get("type") == "service_account":
+                            payload["credentials_filename"] = cred_p.name
+                            payload["credentials_json_text"] = raw_txt
+                    except Exception:
+                        pass
+            return payload
+
+    def apply_tables_registry(self, payload: Dict[str, Any], force: bool = False) -> bool:
+        """
+        Applies received shared tables config without touching user_id, user_name, avatar,
+        chats, reserved_numbers, hidden_tabs, or UI scale!
+        """
+        if not isinstance(payload, dict):
+            return False
+        with self._lock:
+            remote_ts = float(payload.get("tables_registry_ts") or 0.0)
+            local_ts = float(self.data.get("tables_registry_ts") or 0.0)
+            if not force and remote_ts > 0.0 and remote_ts <= local_ts + 1e-6:
+                return False
+
+            changed = False
+            if "system_table" in payload:
+                st = payload.get("system_table")
+                self.set_system_table(st if isinstance(st, dict) else None, autosave=False)
+                changed = True
+            if "tables" in payload and isinstance(payload.get("tables"), list):
+                clean_tbls = []
+                for idx, item in enumerate(payload["tables"]):
+                    if not isinstance(item, dict):
+                        continue
+                    sid = str(item.get("spreadsheet_id") or extract_spreadsheet_id(str(item.get("url") or ""))).strip()
+                    if sid:
+                        clean_tbls.append(
+                            {
+                                "name": str(item.get("name") or "Таблица").strip(),
+                                "url": str(item.get("url") or sid).strip(),
+                                "spreadsheet_id": sid,
+                                "is_main": bool(item.get("is_main", False)),
+                                "theme": str(item.get("theme") or default_theme_for_index(idx)),
+                                "custom_color": str(item.get("custom_color") or ""),
+                            }
+                        )
+                self.data["tables"] = clean_tbls
+                changed = True
+            if "printers_table" in payload:
+                pt = payload.get("printers_table")
+                self.set_printers_table(pt if isinstance(pt, dict) else None, autosave=False)
+                changed = True
+            if payload.get("active_year"):
+                self.data["active_year"] = str(payload["active_year"]).strip()
+                changed = True
+            if payload.get("printers_active_sheet"):
+                self.data["printers_active_sheet"] = str(payload["printers_active_sheet"]).strip()
+                changed = True
+            if "auto_rollover_2027" in payload:
+                self.data["auto_rollover_2027"] = bool(payload["auto_rollover_2027"])
+                changed = True
+            if "rollover_2027_done" in payload:
+                self.data["rollover_2027_done"] = bool(payload["rollover_2027_done"])
+                changed = True
+
+            cred_txt = str(payload.get("credentials_json_text") or "").strip()
+            if cred_txt:
+                try:
+                    parsed_c = json.loads(cred_txt)
+                    if isinstance(parsed_c, dict) and parsed_c.get("type") == "service_account":
+                        fname = os.path.basename(str(payload.get("credentials_filename") or "credentials.json")).strip()
+                        if not fname.lower().endswith(".json") or fname.lower() == "config.json":
+                            fname = "credentials.json"
+                        dest = get_app_dir() / fname
+                        dest.write_text(cred_txt, encoding="utf-8")
+                        self.data["credentials_path"] = fname
+                        changed = True
+                except Exception:
+                    pass
+
+            if remote_ts > 0.0:
+                self.data["tables_registry_ts"] = remote_ts
+            if changed:
+                self.save()
+            return changed
 
     def add_unique_list_item(self, key: str, value: str) -> bool:
         val = (value or "").strip()

@@ -101,7 +101,7 @@ PRICE_HEADERS = [
 SERVICE_SHEETS = {
     "Настройки", "Справочники", "Прайс", "Отчёты",
     DETAILS_SHEET_NAME, COUNTER_SHEET_NAME,
-    "_История", "_Профили", "_Рекорды", "_Загруженность", "Типография", "Типография_Услуги",
+    "_История", "_Профили", "_Рекорды", "_Загруженность", "_Справочники", "Типография", "Типография_Услуги",
 }
 
 WEAR_TEXT_MAP = {
@@ -910,6 +910,45 @@ class SheetsClient:
                     _retry_on_quota(lambda r_i=smap[key][0], pl=payload: ws.update_cell(r_i, 2, pl))
                 else:
                     _retry_on_quota(lambda k=key, pl=payload: ws.append_row([k, pl], value_input_option="USER_ENTERED"))
+
+    def push_tables_registry(self, main_table: Dict[str, Any], registry_payload: Dict[str, Any]) -> None:
+        """Stores shared Google tables registry (STRICTLY without credentials.json) in Settings sheet for offline PCs."""
+        if not main_table or not isinstance(registry_payload, dict):
+            return
+        safe_payload = {
+            k: v
+            for k, v in registry_payload.items()
+            if k not in ("credentials_json_text", "credentials_filename")
+        }
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        ws = self._ensure_settings_sheet(sh)
+        smap = self._read_settings_map(ws)
+        encoded = json.dumps(safe_payload, ensure_ascii=False)
+        if "tables_registry" in smap:
+            _retry_on_quota(lambda r_i=smap["tables_registry"][0], pl=encoded: ws.update_cell(r_i, 2, pl))
+        else:
+            _retry_on_quota(lambda pl=encoded: ws.append_row(["tables_registry", pl], value_input_option="RAW"))
+
+    def sync_tables_registry(self, main_table: Dict[str, Any]) -> bool:
+        """Pulls newer shared tables registry from cloud Settings sheet (returns True if local tables config changed)."""
+        if not main_table:
+            return False
+        sh = self.open_spreadsheet(main_table["spreadsheet_id"])
+        try:
+            ws = _retry_on_quota(lambda: sh.worksheet("Настройки"))
+        except _get_gspread().WorksheetNotFound:
+            return False
+        smap = self._read_settings_map(ws)
+        if "tables_registry" not in smap or not smap["tables_registry"][1]:
+            return False
+        try:
+            parsed = json.loads(smap["tables_registry"][1])
+            if isinstance(parsed, dict):
+                parsed.pop("credentials_json_text", None)
+                return self.config.apply_tables_registry(parsed, force=False)
+        except Exception:
+            pass
+        return False
 
     def _find_last_effective_org_and_date(self, ws: Any) -> Tuple[str, str]:
         values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
@@ -2529,6 +2568,9 @@ class SheetsClient:
             return 0, 0, ""
 
         tables_by_id = {t["spreadsheet_id"]: t for t in self.config.get_tables()}
+        sys_tbl = self.config.get_system_table()
+        if sys_tbl:
+            tables_by_id.setdefault(sys_tbl["spreadsheet_id"], sys_tbl)
         prn_tbl = self.config.get_printers_table()
         if prn_tbl:
             tables_by_id.setdefault(prn_tbl["spreadsheet_id"], prn_tbl)
@@ -2616,6 +2658,9 @@ class SheetsClient:
                 elif op_type == "sync_workload":
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_workload_sheet(main_tbl, cache_db)
+                elif op_type == "sync_tables_registry":
+                    main_tbl = self.config.get_main_table() or tbl
+                    self.push_tables_registry(main_tbl, payload)
                 elif op_type == "sync_typo_orders":
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_typo_orders_sheet(main_tbl, cache_db)

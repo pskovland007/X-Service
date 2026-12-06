@@ -71,6 +71,7 @@ class LanChatService(QObject):
     admin_profile_command = Signal(dict)
     arcade_score_received = Signal(dict)
     workload_event_received = Signal(dict)
+    tables_config_received = Signal(dict)
     send_finished = Signal(str, bool, str)  # msg_uid, ok, error_msg
     typo_event_received = Signal(dict)
     typo_file_downloaded = Signal(str, str, str, bool, str)  # order_uid, file_uid, local_path, ok, error
@@ -179,6 +180,15 @@ class LanChatService(QObject):
             if not isinstance(hdr, dict):
                 return
             app_tag = hdr.get("app")
+
+            # ---- Master-Admin Tables & Google Drive config broadcast ----
+            if app_tag == "xservice_tables_config":
+                try:
+                    conn.sendall(b'{"ok":true}')
+                except Exception:
+                    pass
+                self.tables_config_received.emit(dict(hdr))
+                return
 
             # ---- Workshop Workload live office sync broadcast ----
             if app_tag == "xservice_workload_event":
@@ -522,6 +532,53 @@ class LanChatService(QObject):
                     conn.sendall(chunk)
         except Exception:
             pass
+
+    def broadcast_tables_config_async(
+        self,
+        peers: List[Dict[str, Any]],
+        registry_payload: Dict[str, Any],
+    ) -> int:
+        """Pushes shared Google tables config & credentials.json to all online LAN peers without resetting profiles."""
+        if not peers or not isinstance(registry_payload, dict):
+            return 0
+        targets = []
+        for p in peers:
+            ip = str(p.get("ip") or "").strip()
+            port = int(p.get("chat_port") or DEFAULT_CHAT_PORT)
+            if ip and port > 0:
+                targets.append((ip, port))
+        if not targets:
+            return 0
+        packet = {
+            "app": "xservice_tables_config",
+            "sender_uid": self._uid,
+            "sender_name": self._name,
+            "registry": dict(registry_payload),
+        }
+        hdr_bytes = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+
+        def _send_one(ip: str, port: int) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(4.0)
+                sock.connect((ip, port))
+                sock.sendall(struct.pack("!I", len(hdr_bytes)))
+                sock.sendall(hdr_bytes)
+                try:
+                    sock.recv(64)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        for ip, port in targets:
+            threading.Thread(target=_send_one, args=(ip, port), name="LanTablesConfig", daemon=True).start()
+        return len(targets)
 
     def broadcast_workload_event_async(
         self,

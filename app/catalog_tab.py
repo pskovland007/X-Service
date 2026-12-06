@@ -515,6 +515,7 @@ class CatalogTab(QWidget):
         self._current_rows: List[Dict[str, Any]] = []
         self._initialized_data: bool = False
         self._show_all_rows: bool = False
+        self._master_admin_unlocked: bool = False
 
         self._build_ui()
 
@@ -525,6 +526,23 @@ class CatalogTab(QWidget):
 
     def _is_admin(self) -> bool:
         return bool(self.config.get("user_is_admin", False))
+
+    def _require_master_admin_password(self, action_label: str = "этого действия") -> bool:
+        if self._master_admin_unlocked:
+            return True
+        pwd, ok = QInputDialog.getText(
+            self,
+            "Пароль главного администратора",
+            f"Для {action_label} в справочнике введите пароль главного администратора:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return False
+        if str(pwd or "").strip() != "55555":
+            QMessageBox.warning(self, "Доступ запрещён", "Неверный пароль главного администратора.")
+            return False
+        self._master_admin_unlocked = True
+        return True
 
     def _get_price_links(self) -> Dict[str, str]:
         raw = self.config.get("model_price_links")
@@ -1724,6 +1742,8 @@ class CatalogTab(QWidget):
         sel = self._selected_row_dicts()
         if not sel:
             return
+        if not self._require_master_admin_password("удаления записей"):
+            return
         cnt = len(sel)
         msg = (
             f"Удалить «{sel[0]['name']}» из справочника?"
@@ -1788,6 +1808,8 @@ class CatalogTab(QWidget):
     def _merge_selected_duplicates(self) -> None:
         sel = self._selected_row_dicts()
         if len(sel) < 2:
+            return
+        if not self._require_master_admin_password("объединения дубликатов"):
             return
         sec = self._active_section
         names = [r["name"] for r in sel]

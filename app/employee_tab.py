@@ -1,4 +1,5 @@
 from datetime import datetime
+from html import escape
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -338,7 +339,6 @@ class EmployeeTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == 5:
-                wear = int(rec.get("wear") or 0)
                 rec_parts: List[str] = []
                 if rec.get("details_json"):
                     try:
@@ -347,14 +347,19 @@ class EmployeeTableModel(QAbstractTableModel):
                             rec_parts = [str(x).strip() for x in (d_obj.get("recommended_parts") or []) if str(x).strip()]
                     except Exception:
                         rec_parts = []
-                lines: List[str] = []
-                if wear in (1, 2, 3):
-                    lines.append(f"Износ: {WEAR_LABELS.get(wear, '')} ({'★' * wear})")
-                if rec_parts:
-                    lines.append(f"Рекомендуется заменить: {', '.join(rec_parts)}")
-                return "\n".join(lines) if lines else None
+                if not rec_parts:
+                    return None
+                return (
+                    "<div style='color:#9A5B06;font-weight:700;margin-bottom:2px;'>Рекомендуется заменить:</div>"
+                    f"<div style='color:#1C2833;'>{escape(', '.join(rec_parts))}</div>"
+                )
             comment = str(rec.get("comment") or "").strip()
-            return comment if comment else None
+            if not comment:
+                return None
+            return (
+                "<div style='color:#B9770E;font-weight:700;margin-bottom:2px;'>Комментарий:</div>"
+                f"<div style='color:#1C2833;'>{escape(comment)}</div>"
+            )
 
         return None
 
