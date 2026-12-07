@@ -808,7 +808,7 @@ class PriceTab(QWidget):
         self.config = config
         self.cache_db = cache_db
 
-        valid_cats = {c for c, _ in PRICE_CATEGORIES}
+        valid_cats = {"all_cartridges"} | {c for c, _ in PRICE_CATEGORIES}
         saved_cat = str(config.get("price_last_category", "laser_mono") or "laser_mono")
         self._active_category: str = saved_cat if saved_cat in valid_cats else "laser_mono"
         self._active_brand: str = str(config.get("price_last_brand", "") or "")
@@ -907,12 +907,15 @@ class PriceTab(QWidget):
         self.cat_group = QButtonGroup(self)
         self.cat_group.setExclusive(True)
         self._cat_btns: Dict[str, QPushButton] = {}
-        for code, lbl in PRICE_CATEGORIES:
+        cat_buttons_spec = [("all_cartridges", "Все")] + list(PRICE_CATEGORIES)
+        for code, lbl in cat_buttons_spec:
             btn = QPushButton(lbl)
             btn.setCheckable(True)
             btn.setProperty("catSeg", True)
             btn.setFixedHeight(28)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if code == "all_cartridges":
+                btn.setToolTip("Все картриджи: лазерные Ч/Б, цветные и струйные")
             btn.clicked.connect(lambda _=False, c=code: self._select_category(c))
             self.cat_group.addButton(btn)
             self._cat_btns[code] = btn
@@ -1376,11 +1379,12 @@ class PriceTab(QWidget):
     def _add_new_item(self) -> None:
         if not self._edit_unlocked:
             return
-        brands = self.cache_db.get_price_brands(self._active_category)
+        add_def_cat = "laser_mono" if self._active_category == "all_cartridges" else self._active_category
+        brands = self.cache_db.get_price_brands(add_def_cat)
         dlg = PriceItemEditDialog(
             item=None,
             existing_brands=brands,
-            default_category=self._active_category,
+            default_category=add_def_cat,
             default_brand=self._active_brand,
             parent=self,
         )
@@ -1456,7 +1460,7 @@ class PriceTab(QWidget):
         dlg = PricePrintDialog(
             all_items=all_items,
             config=self.config,
-            initial_category=self._active_category,
+            initial_category=("laser_mono" if self._active_category == "all_cartridges" else self._active_category),
             parent=self,
         )
         dlg.exec()

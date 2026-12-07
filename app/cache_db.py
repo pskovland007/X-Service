@@ -19,6 +19,28 @@ def is_individual_client(name: str) -> bool:
     return (name or "").strip().lower() in FL_SYNONYMS
 
 
+def _resolve_canonical_name(raw: str, rename_map: Dict[str, str]) -> str:
+    """Resolves a name through chained rename_map rules (case-insensitive keys) with cycle protection."""
+    val = str(raw or "").strip()
+    if not val or not rename_map:
+        return val
+    seen = set()
+    cur = val
+    for _ in range(12):
+        low = cur.lower()
+        if low in seen:
+            break
+        seen.add(low)
+        nxt = rename_map.get(low)
+        if not nxt:
+            break
+        nxt_clean = str(nxt).strip()
+        if not nxt_clean or nxt_clean.lower() == low:
+            break
+        cur = nxt_clean
+    return cur
+
+
 
 def make_audit_record_key(rec: Dict[str, Any]) -> str:
     """Stable key matching a cartridge record across row shifts and offline->online sync."""
@@ -393,6 +415,95 @@ class CacheDB:
             if updates:
                 conn.executemany("UPDATE records SET date_str = ? WHERE date_str = ?", updates)
 
+    def _apply_catalog_renames_to_records_locked(
+        self,
+        conn: sqlite3.Connection,
+        org_ren: Dict[str, str],
+        mod_ren: Dict[str, str],
+    ) -> None:
+        """
+        Retroactively normalizes merged client & cartridge names in local cache tables
+        (without touching Google Sheets!) so search and reports unify all merged records.
+        """
+        if org_ren:
+            by_target: Dict[str, List[str]] = {}
+            for old_l in list(org_ren.keys()):
+                tgt = _resolve_canonical_name(old_l, org_ren)
+                if tgt and old_l != tgt.lower():
+                    by_target.setdefault(tgt, []).append(old_l)
+            for tgt, src_lows in by_target.items():
+                tgt_low = tgt.lower()
+                for i in range(0, len(src_lows), 200):
+                    chunk = src_lows[i : i + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE records SET org = ?, org_lower = ? WHERE org_lower IN ({ph})",
+                        [tgt, tgt_low] + chunk,
+                    )
+                    conn.execute(
+                        f"UPDATE printer_records SET client = ?, client_lower = ? WHERE client_lower IN ({ph})",
+                        [tgt, tgt_low] + chunk,
+                    )
+                    conn.execute(
+                        f"UPDATE computer_records SET client = ?, client_lower = ? WHERE client_lower IN ({ph})",
+                        [tgt, tgt_low] + chunk,
+                    )
+                    conn.execute(
+                        f"UPDATE typo_orders SET client = ? WHERE LOWER(client) IN ({ph})",
+                        [tgt] + chunk,
+                    )
+        if mod_ren:
+            by_target_m: Dict[str, List[str]] = {}
+            for old_l in list(mod_ren.keys()):
+                tgt = _resolve_canonical_name(old_l, mod_ren)
+                if tgt and old_l != tgt.lower():
+                    by_target_m.setdefault(tgt, []).append(old_l)
+            for tgt, src_lows in by_target_m.items():
+                tgt_low = tgt.lower()
+                for i in range(0, len(src_lows), 200):
+                    chunk = src_lows[i : i + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE records SET cartridge = ?, cartridge_lower = ? WHERE cartridge_lower IN ({ph})",
+                        [tgt, tgt_low] + chunk,
+                    )
+
+    def _expand_query_aliases_locked(
+        self,
+        conn: sqlite3.Connection,
+        q_lower: str,
+        include_models: bool = True,
+    ) -> List[str]:
+        """
+        Returns [q_lower] plus any canonical target names whose old aliases match `q_lower`
+        (and vice versa), so searching by either canonical or old name finds all linked records.
+        """
+        terms = [q_lower]
+        if not q_lower or len(q_lower) < 2:
+            return terms
+        rules = self._load_catalog_rules_locked(conn)
+        maps_to_check = [rules.get("org_renames") or {}]
+        if include_models:
+            maps_to_check.append(rules.get("model_renames") or {})
+        seen = {q_lower}
+        for rmap in maps_to_check:
+            if not isinstance(rmap, dict):
+                continue
+            for old_l, tgt_raw in rmap.items():
+                ol = str(old_l or "").strip().lower()
+                tgt = _resolve_canonical_name(str(tgt_raw or ""), rmap).lower()
+                if not ol or not tgt:
+                    continue
+                if q_lower in ol and tgt not in seen:
+                    seen.add(tgt)
+                    terms.append(tgt)
+                elif q_lower in tgt and ol not in seen:
+                    seen.add(ol)
+                    terms.append(ol)
+                if len(terms) >= 12:
+                    return terms
+        return terms
+
     def _recalculate_catalog_counts(self, conn: sqlite3.Connection) -> None:
         conn.execute(
             """
@@ -422,20 +533,27 @@ class CacheDB:
         records: List[Dict[str, Any]],
     ) -> int:
         now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        rules = self.get_catalog_rules()
+        org_ren = dict(rules.get("org_renames") or {})
+        mod_ren = dict(rules.get("model_renames") or {})
+        del_orgs = {str(x).strip().lower() for x in (rules.get("deleted_orgs") or []) if str(x).strip()}
+        del_models = {str(x).strip().lower() for x in (rules.get("deleted_models") or []) if str(x).strip()}
+
         rows_to_insert = []
         org_counts: Counter = Counter()
         model_counts: Counter = Counter()
         model_inkjet: Dict[str, int] = {}
 
         for r in records:
-            org = str(r.get("org", "")).strip()
+            org_raw = str(r.get("org", "")).strip()
+            org = org_raw if is_individual_client(org_raw) else _resolve_canonical_name(org_raw, org_ren)
             org_exp = r.get("org_explicit", -1)
             if isinstance(org_exp, bool):
                 org_exp = 1 if org_exp else 0
             else:
                 org_exp = int(org_exp) if org_exp in (-1, 0, 1) else -1
 
-            cart = str(r.get("cartridge", "")).strip()
+            cart = _resolve_canonical_name(str(r.get("cartridge", "")).strip(), mod_ren)
             num = str(r.get("number", "")).strip()
             work = str(r.get("work", "")).strip()
             master = str(r.get("master", "")).strip()
@@ -471,9 +589,9 @@ class CacheDB:
                     0,
                 )
             )
-            if org and not is_individual_client(org):
+            if org and not is_individual_client(org) and org.lower() not in del_orgs:
                 org_counts[org] += 1
-            if cart:
+            if cart and cart.lower() not in del_models:
                 model_counts[cart] += 1
                 if r.get("is_inkjet") is True:
                     model_inkjet[cart] = 1
@@ -987,19 +1105,30 @@ class CacheDB:
 
         order_prefix = ""
         order_params: List[Any] = []
-        if q_lower:
-            like = f"%{q_lower}%"
-            clauses.append(
-                "(number = ? OR number LIKE ? OR org_lower LIKE ? OR cartridge_lower LIKE ? "
-                "OR work_lower LIKE ? OR comment_lower LIKE ? OR date_str LIKE ?)"
-            )
-            params.extend([q, like, like, like, like, like, like])
-            if q.isdigit():
-                order_prefix = "CASE WHEN number = ? THEN 0 WHEN number LIKE ? THEN 1 ELSE 2 END, "
-                order_params = [q, f"{q}%"]
-
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as conn:
+            if q_lower:
+                q_terms = self._expand_query_aliases_locked(conn, q_lower, include_models=True)
+                like = f"%{q_lower}%"
+                or_parts = [
+                    "number = ?",
+                    "number LIKE ?",
+                    "work_lower LIKE ?",
+                    "comment_lower LIKE ?",
+                    "date_str LIKE ?",
+                ]
+                q_params: List[Any] = [q, like, like, like, like]
+                for qt in q_terms:
+                    ql = f"%{qt}%"
+                    or_parts.append("org_lower LIKE ?")
+                    or_parts.append("cartridge_lower LIKE ?")
+                    q_params.extend([ql, ql])
+                clauses.append("(" + " OR ".join(or_parts) + ")")
+                params.extend(q_params)
+                if q.isdigit():
+                    order_prefix = "CASE WHEN number = ? THEN 0 WHEN number LIKE ? THEN 1 ELSE 2 END, "
+                    order_params = [q, f"{q}%"]
+
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM records {where_sql}", params
             ).fetchone()["cnt"]
@@ -1060,6 +1189,8 @@ class CacheDB:
                 """,
                 (new_clean, new_clean.lower(), cnt),
             )
+            if old_org.strip().lower() != new_clean.lower():
+                self._apply_catalog_renames_to_records_locked(conn, {old_org.strip().lower(): new_clean}, {})
         self.record_org_rule(rename_map={old_org: new_clean})
 
     def get_all_orgs_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
@@ -1189,6 +1320,10 @@ class CacheDB:
                 """,
                 (new_clean, new_clean.lower(), 1 if is_inkjet else 0, cnt),
             )
+            if old_model.strip().lower() != new_clean.lower():
+                self._apply_catalog_renames_to_records_locked(conn, {}, {old_model.strip().lower(): new_clean})
+        if old_model.strip().lower() != new_clean.lower():
+            self.record_model_rule(rename_map={old_model: new_clean})
 
     def get_all_models_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int, int]]:
         order = "ORDER BY usage_count DESC, model_lower ASC" if by_frequency else "ORDER BY model_lower ASC"
@@ -1351,7 +1486,9 @@ class CacheDB:
     def get_price_items(self, category: str = "", brand: str = "", query: str = "") -> List[Dict[str, Any]]:
         clauses = []
         params: List[Any] = []
-        if category:
+        if category == "all_cartridges":
+            clauses.append("category IN ('laser_mono', 'laser_color', 'inkjet')")
+        elif category:
             clauses.append("category = ?")
             params.append(category)
         if brand:
@@ -1384,7 +1521,17 @@ class CacheDB:
 
     def get_price_brands(self, category: str = "") -> List[str]:
         with self._connect() as conn:
-            if category:
+            if category == "all_cartridges":
+                rows = conn.execute(
+                    """
+                    SELECT brand, MIN(sort_order) AS ord
+                    FROM price_items
+                    WHERE category IN ('laser_mono', 'laser_color', 'inkjet') AND brand != ''
+                    GROUP BY brand
+                    ORDER BY ord ASC, brand ASC
+                    """
+                ).fetchall()
+            elif category:
                 rows = conn.execute(
                     """
                     SELECT brand, MIN(sort_order) AS ord
@@ -2663,12 +2810,16 @@ class CacheDB:
         records: List[Dict[str, Any]],
     ) -> int:
         now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        rules = self.get_catalog_rules()
+        org_ren = dict(rules.get("org_renames") or {})
+        del_orgs = {str(x).strip().lower() for x in (rules.get("deleted_orgs") or []) if str(x).strip()}
         rows_to_insert = []
         org_counts: Counter = Counter()
         dev_counts: Counter = Counter()
 
         for r in records:
-            client = str(r.get("client") or "").strip()
+            client_raw = str(r.get("client") or "").strip()
+            client = client_raw if is_individual_client(client_raw) else _resolve_canonical_name(client_raw, org_ren)
             receipt = str(r.get("receipt") or "").strip()
             device = str(r.get("device") or "").strip()
             serial = str(r.get("serial") or "").strip()
@@ -3586,6 +3737,7 @@ class CacheDB:
                 "deleted_devices": list(rem_rules.get("deleted_devices") or local_rules.get("deleted_devices") or []),
                 "updated_ts": max(float(local_rules.get("updated_ts") or 0.0), float(rem_rules.get("updated_ts") or 0.0)),
             }
+            self._apply_catalog_renames_to_records_locked(conn, org_ren, mod_ren)
             self._save_catalog_rules_locked(conn, merged_rules)
 
     def replace_pending_catalog_sync(self, main_file_id: str, main_file_name: str) -> None:
@@ -3705,12 +3857,15 @@ class CacheDB:
         records: List[Dict[str, Any]],
     ) -> int:
         now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        rules = self.get_catalog_rules()
+        org_ren = dict(rules.get("org_renames") or {})
         rows_to_insert = []
         org_counts: Counter = Counter()
         dev_counts: Counter = Counter()
 
         for r in records:
-            client = str(r.get("client") or "").strip()
+            client_raw = str(r.get("client") or "").strip()
+            client = client_raw if is_individual_client(client_raw) else _resolve_canonical_name(client_raw, org_ren)
             receipt = str(r.get("receipt") or "").strip()
             dev_type = str(r.get("dev_type") or "").strip()
             device = str(r.get("device") or "").strip()

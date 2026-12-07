@@ -168,6 +168,9 @@ class EmployeeTableModel(QAbstractTableModel):
 
                 if idx_in_day == 0:
                     is_new_client = True
+                elif c_key != "__fl__" and c_key == prev_client:
+                    # Same organization on the same day always stays in one visual block
+                    is_new_client = False
                 elif org_exp == 1:
                     is_new_client = True
                 elif org_exp == 0:

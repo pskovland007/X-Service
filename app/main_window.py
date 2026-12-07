@@ -58,7 +58,7 @@ from app.sheets_api import SheetsClient
 from app.table_prefs import DENSITY_ROW_HEIGHT
 from app.themes import get_theme_palette
 from app.ui_scale import clamp_ui_scale_pct, relaunch_application
-from app.updater import UpdateCheckerThread, apply_update_and_restart, apply_update_silently_on_exit
+from app.updater import UpdateCheckerThread, apply_update_and_restart, apply_update_silently_on_exit, parse_version
 from app.version import APP_NAME, APP_VERSION
 from app.widgets import (
     FL_DISPLAY,
@@ -2857,7 +2857,8 @@ class MainWindow(QMainWindow):
         if action == "remote_update":
             if target_uid in (my_uid, "*", "ALL"):
                 initiator = str(cmd.get("user_name") or "Администратор").strip()
-                self._handle_remote_update_command(initiator)
+                target_ver = str(cmd.get("user_avatar") or "").strip()
+                self._handle_remote_update_command(initiator, target_ver=target_ver)
             return
         if target_uid != my_uid:
             if action == "delete":
@@ -4673,6 +4674,20 @@ class MainWindow(QMainWindow):
     def _on_update_up_to_date(self, _ver: str) -> None:
         self._update_busy = False
         if self._remote_update_requested_by:
+            initiator = self._remote_update_requested_by
+            # If the latest update is already downloaded on disk (banner was hanging), install it now!
+            if (
+                self._pending_update_path
+                and os.path.exists(self._pending_update_path)
+                and self._pending_update_version
+                and parse_version(self._pending_update_version) > parse_version(APP_VERSION)
+            ):
+                self._show_remote_update_countdown(
+                    self._pending_update_version,
+                    self._pending_update_path,
+                    initiator,
+                )
+                return
             self._remote_update_requested_by = ""
             self.statusBar().showMessage(f"У вас уже установлена актуальная версия v{APP_VERSION}.", 6000)
 
@@ -4687,18 +4702,28 @@ class MainWindow(QMainWindow):
         self.btn_apply_upd.setVisible(False)
         self.update_banner.setVisible(True)
 
-    def _handle_remote_update_command(self, initiator: str) -> None:
-        self._log.info("Получена команда удалённого обновления от: %s", initiator)
+    def _handle_remote_update_command(self, initiator: str, target_ver: str = "") -> None:
+        self._log.info("Получена команда удалённого обновления от: %s (целевая версия: %s)", initiator, target_ver or "latest")
         self._remote_update_requested_by = initiator or "Администратор"
         self.statusBar().showMessage(
-            f"{self._remote_update_requested_by} запустил обновление X-Сервис — загрузка новой версии...",
+            f"{self._remote_update_requested_by} запустил обновление X-Сервис — проверка и загрузка последней версии...",
             9000,
         )
-        if self._pending_update_path and os.path.exists(self._pending_update_path):
-            ver = self._pending_update_version or "новую"
-            self._show_remote_update_countdown(ver, self._pending_update_path, self._remote_update_requested_by)
+        # If an update is already downloaded AND is at least as new as the admin's version, install it right away.
+        # Otherwise, force a fresh GitHub check so an older cached banner never blocks a newer release!
+        has_cached = bool(self._pending_update_path and os.path.exists(self._pending_update_path))
+        cached_ver = str(self._pending_update_version or "").strip()
+        if (
+            has_cached
+            and cached_ver
+            and parse_version(cached_ver) > parse_version(APP_VERSION)
+            and (not target_ver or parse_version(cached_ver) >= parse_version(target_ver))
+        ):
+            self._show_remote_update_countdown(cached_ver, self._pending_update_path, self._remote_update_requested_by)
             return
         if not self._update_busy:
+            # Clear stale cached version so UpdateCheckerThread downloads the newest release over the old banner
+            self._pending_update_version = ""
             self._start_update_check(manual=True)
 
     def _show_remote_update_countdown(self, new_ver: str, file_path: str, initiator: str) -> None:

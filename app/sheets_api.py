@@ -30,7 +30,7 @@ def _get_credentials_cls():
         _CREDENTIALS_CLS = _Creds
     return _CREDENTIALS_CLS
 
-from app.cache_db import CacheDB
+from app.cache_db import CacheDB, is_individual_client
 from app.config import AppConfig
 from app.date_utils import detect_slash_date_order, normalize_date_str
 from app.logger import get_logger
@@ -1369,13 +1369,16 @@ class SheetsClient:
         same_day = bool(last_date and rec_date and last_date == rec_date)
         org_explicit_flag = record.get("org_explicit", -1)
 
-        # Honor explicit flag (e.g. re-selected 'Физ. лицо' -> org_explicit=1 -> write client name!)
-        if org_explicit_flag == 1:
+        same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
+        # Honor org_explicit=1 ONLY for separate walk-in 'Физ. лицо' customers;
+        # consecutive entries for the SAME organization on the same day always merge into one block!
+        if same_org_batch and not is_individual_client(rec_org):
+            sheet_org = ""
+        elif org_explicit_flag == 1:
             sheet_org = rec_org
         elif org_explicit_flag == 0 and same_day:
             sheet_org = ""
         else:
-            same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
             sheet_org = "" if same_org_batch else rec_org
 
         sheet_date = "" if same_day else rec_date
