@@ -1133,9 +1133,10 @@ class CacheDB:
                 f"SELECT COUNT(*) AS cnt FROM records {where_sql}", params
             ).fetchone()["cnt"]
 
+            date_sort_sql = "CASE WHEN length(date_str) = 10 AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.' THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2) ELSE date_str END"
             sql = (
                 f"SELECT * FROM records {where_sql} "
-                f"ORDER BY {order_prefix}is_archive ASC, sheet_name DESC, row_num DESC, id DESC "
+                f"ORDER BY {order_prefix}{date_sort_sql} DESC, is_archive ASC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
             rows = [dict(r) for r in conn.execute(sql, params + order_params + [limit]).fetchall()]
@@ -3257,25 +3258,38 @@ class CacheDB:
 
         order_prefix = ""
         order_params: List[Any] = []
-        if q:
-            like = f"%{q}%"
-            clauses.append(
-                "(serial_lower = ? OR serial_lower LIKE ? OR receipt_lower LIKE ? OR client_lower LIKE ? "
-                "OR device_lower LIKE ? OR work_lower LIKE ? OR master_lower LIKE ? "
-                "OR date_str LIKE ? OR cost LIKE ? OR LOWER(comment) LIKE ?)"
-            )
-            params.extend([q, like, like, like, like, like, like, like, like, like])
-            order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
-            order_params = [q, f"{q}%"]
-
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as conn:
+            if q:
+                q_terms = self._expand_query_aliases_locked(conn, q, include_models=False)
+                like = f"%{q}%"
+                or_parts = [
+                    "serial_lower = ?",
+                    "serial_lower LIKE ?",
+                    "receipt_lower LIKE ?",
+                    "device_lower LIKE ?",
+                    "work_lower LIKE ?",
+                    "master_lower LIKE ?",
+                    "date_str LIKE ?",
+                    "cost LIKE ?",
+                    "LOWER(comment) LIKE ?",
+                ]
+                q_params: List[Any] = [q, like, like, like, like, like, like, like, like]
+                for qt in q_terms:
+                    or_parts.append("client_lower LIKE ?")
+                    q_params.append(f"%{qt}%")
+                clauses.append("(" + " OR ".join(or_parts) + ")")
+                params.extend(q_params)
+                order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
+                order_params = [q, f"{q}%"]
+
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM printer_records {where_sql}", params
             ).fetchone()["cnt"]
+            date_sort_sql = "CASE WHEN length(date_str) = 10 AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.' THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2) ELSE date_str END"
             sql = (
                 f"SELECT * FROM printer_records {where_sql} "
-                f"ORDER BY {order_prefix}is_archive ASC, sheet_name DESC, row_num DESC, id DESC "
+                f"ORDER BY {order_prefix}{date_sort_sql} DESC, is_archive ASC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
             rows = [dict(r) for r in conn.execute(sql, params + order_params + [int(limit)]).fetchall()]
@@ -3652,23 +3666,31 @@ class CacheDB:
             local_rules = self._load_catalog_rules_locked(conn)
             rem_rules = snap.get("rules") if isinstance(snap.get("rules"), dict) else {}
 
+            local_ts = float(local_rules.get("updated_ts") or 0.0)
+            rem_ts = float(rem_rules.get("updated_ts") or 0.0)
+            local_newer = local_ts > rem_ts
+
             del_orgs = {str(x).strip().lower() for x in (local_rules.get("deleted_orgs") or []) if str(x).strip()}
             del_orgs |= {str(x).strip().lower() for x in (rem_rules.get("deleted_orgs") or []) if str(x).strip()}
-            org_ren = dict(local_rules.get("org_renames") or {})
-            for k, v in (rem_rules.get("org_renames") or {}).items():
-                kl = str(k or "").strip().lower()
-                vc = str(v or "").strip()
-                if kl and vc:
-                    org_ren[kl] = vc
+            org_ren: Dict[str, str] = {}
+            first_o, second_o = (rem_rules.get("org_renames") or {}, local_rules.get("org_renames") or {}) if local_newer else (local_rules.get("org_renames") or {}, rem_rules.get("org_renames") or {})
+            for src_map in (first_o, second_o):
+                for k, v in src_map.items():
+                    kl = str(k or "").strip().lower()
+                    vc = str(v or "").strip()
+                    if kl and vc:
+                        org_ren[kl] = vc
 
             del_models = {str(x).strip().lower() for x in (local_rules.get("deleted_models") or []) if str(x).strip()}
             del_models |= {str(x).strip().lower() for x in (rem_rules.get("deleted_models") or []) if str(x).strip()}
-            mod_ren = dict(local_rules.get("model_renames") or {})
-            for k, v in (rem_rules.get("model_renames") or {}).items():
-                kl = str(k or "").strip().lower()
-                vc = str(v or "").strip()
-                if kl and vc:
-                    mod_ren[kl] = vc
+            mod_ren: Dict[str, str] = {}
+            first_m, second_m = (rem_rules.get("model_renames") or {}, local_rules.get("model_renames") or {}) if local_newer else (local_rules.get("model_renames") or {}, rem_rules.get("model_renames") or {})
+            for src_map in (first_m, second_m):
+                for k, v in src_map.items():
+                    kl = str(k or "").strip().lower()
+                    vc = str(v or "").strip()
+                    if kl and vc:
+                        mod_ren[kl] = vc
 
             for raw_org in snap.get("orgs") or []:
                 o = str(raw_org or "").strip()
@@ -3738,6 +3760,7 @@ class CacheDB:
                 "updated_ts": max(float(local_rules.get("updated_ts") or 0.0), float(rem_rules.get("updated_ts") or 0.0)),
             }
             self._apply_catalog_renames_to_records_locked(conn, org_ren, mod_ren)
+            self._recalculate_catalog_counts(conn)
             self._save_catalog_rules_locked(conn, merged_rules)
 
     def replace_pending_catalog_sync(self, main_file_id: str, main_file_name: str) -> None:
@@ -3819,6 +3842,27 @@ class CacheDB:
                 self._recalculate_device_counts(conn)
 
         return {"cartridges": removed_cart, "printers": removed_prn, "computers": removed_comp}
+
+    def purge_missing_sheets(self, file_id: str, existing_sheet_names: List[str]) -> int:
+        """Removes cached rows of ghost/deleted sheets (e.g. old '2027' test sheet) that no longer exist in Google."""
+        fid = str(file_id or "").strip()
+        keep = {str(s or "").strip() for s in (existing_sheet_names or []) if str(s or "").strip()}
+        if not fid or not keep:
+            return 0
+        ph = ",".join("?" for _ in keep)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM records WHERE file_id = ? AND pending = 0 AND sheet_name NOT IN ({ph})",
+                [fid] + list(keep),
+            )
+            removed = int(cur.rowcount or 0)
+            if removed > 0:
+                conn.execute(
+                    f"DELETE FROM sync_meta WHERE file_id = ? AND sheet_name NOT IN ({ph})",
+                    [fid] + list(keep),
+                )
+                self._recalculate_catalog_counts(conn)
+            return removed
 
     def get_active_year_printer_records(self, active_year: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
@@ -4257,25 +4301,40 @@ class CacheDB:
 
         order_prefix = ""
         order_params: List[Any] = []
-        if q:
-            like = f"%{q}%"
-            clauses.append(
-                "(serial_lower = ? OR serial_lower LIKE ? OR receipt_lower LIKE ? OR client_lower LIKE ? "
-                "OR dev_type_lower LIKE ? OR device_lower LIKE ? OR work_lower LIKE ? OR master_lower LIKE ? "
-                "OR ext_master_lower LIKE ? OR date_str LIKE ? OR cost LIKE ? OR LOWER(comment) LIKE ?)"
-            )
-            params.extend([q, like, like, like, like, like, like, like, like, like, like, like])
-            order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
-            order_params = [q, f"{q}%"]
-
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as conn:
+            if q:
+                q_terms = self._expand_query_aliases_locked(conn, q, include_models=False)
+                like = f"%{q}%"
+                or_parts = [
+                    "serial_lower = ?",
+                    "serial_lower LIKE ?",
+                    "receipt_lower LIKE ?",
+                    "dev_type_lower LIKE ?",
+                    "device_lower LIKE ?",
+                    "work_lower LIKE ?",
+                    "master_lower LIKE ?",
+                    "ext_master_lower LIKE ?",
+                    "date_str LIKE ?",
+                    "cost LIKE ?",
+                    "LOWER(comment) LIKE ?",
+                ]
+                q_params: List[Any] = [q, like, like, like, like, like, like, like, like, like, like]
+                for qt in q_terms:
+                    or_parts.append("client_lower LIKE ?")
+                    q_params.append(f"%{qt}%")
+                clauses.append("(" + " OR ".join(or_parts) + ")")
+                params.extend(q_params)
+                order_prefix = "CASE WHEN serial_lower = ? THEN 0 WHEN serial_lower LIKE ? THEN 1 ELSE 2 END, "
+                order_params = [q, f"{q}%"]
+
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM computer_records {where_sql}", params
             ).fetchone()["cnt"]
+            date_sort_sql = "CASE WHEN length(date_str) = 10 AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.' THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2) ELSE date_str END"
             sql = (
                 f"SELECT * FROM computer_records {where_sql} "
-                f"ORDER BY {order_prefix}is_archive ASC, sheet_name DESC, row_num DESC, id DESC "
+                f"ORDER BY {order_prefix}{date_sort_sql} DESC, is_archive ASC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
             rows = [dict(r) for r in conn.execute(sql, params + order_params + [int(limit)]).fetchall()]

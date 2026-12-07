@@ -405,7 +405,7 @@ class ComputerInfoDialog(QDialog):
         self.ed_ext_payout.setSingleStep(500)
         self.ed_ext_payout.setSuffix(" ₽")
         self.ed_ext_payout.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.ed_ext_payout.setValue(max(0, int(rec.get("ext_payout") or 0)))
+        self.ed_ext_payout.setValue(min(9_999_999, max(0, int(rec.get("ext_payout") or 0))))
 
         self.ed_cost = QLineEdit(str(rec.get("cost") or (rec.get("total_rub") or "")))
         self.ed_our_lbl = QLabel("")
@@ -1354,7 +1354,7 @@ class ComputersTab(QWidget):
         recs = self._selected_records()
         cnt = len(recs)
         total = sum(int(r.get("our_revenue") or 0) or int(r.get("total_rub") or 0) for r in recs)
-        self.selection_summary_changed.emit(cnt, total)
+        self.selection_summary_changed.emit(int(cnt), min(2_000_000_000, max(0, int(total))))
 
     def _on_row_double_click(self, index: QModelIndex) -> None:
         rec = self.model.row_at(index.row())
@@ -1493,7 +1493,7 @@ class ComputersTab(QWidget):
         em = str(r.get("ext_master") or "").strip()
         idx_em = self.master2_box.findText(em) if em else 0
         self.master2_box.setCurrentIndex(idx_em if idx_em >= 0 else 0)
-        self.ext_payout_spin.setValue(max(0, int(r.get("ext_payout") or 0)) if em else 0)
+        self.ext_payout_spin.setValue(min(9_999_999, max(0, int(r.get("ext_payout") or 0))) if em else 0)
         self.comment_edit.setText(str(r.get("comment") or ""))
         self.status_message.emit("Данные скопированы в форму ввода.")
 
@@ -1555,10 +1555,14 @@ class ComputersTab(QWidget):
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.table and event.type() == QEvent.Type.KeyPress:
-            act = resolve_ctrl_shortcut_key(event)
-            if act == "Z":
-                self._undo_last_action()
-                return True
+            mods = event.modifiers()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and not (mods & Qt.KeyboardModifier.AltModifier):
+                act = resolve_ctrl_shortcut_key(
+                    event.nativeVirtualKey(), event.nativeScanCode(), event.key(), event.text()
+                )
+                if act == "z":
+                    self._undo_last_action()
+                    return True
             if event.key() == Qt.Key.Key_Delete and self._is_active_sheet_selected():
                 self._confirm_delete_selected()
                 return True

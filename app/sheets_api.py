@@ -917,6 +917,15 @@ class SheetsClient:
         active_year: str = "2027",
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        try:
+            existing_titles = [w.title.strip() for w in sh.worksheets()]
+            if existing_titles:
+                removed_ghosts = cache_db.purge_missing_sheets(table_cfg["spreadsheet_id"], existing_titles)
+                if removed_ghosts > 0:
+                    _LOG.info("Удалены устаревшие локальные листы (%d строк) для «%s»", removed_ghosts, table_cfg.get("name"))
+                    self.last_changed_file_ids.add(table_cfg["spreadsheet_id"])
+        except Exception:
+            pass
         ws = self.ensure_active_sheet(sh, active_year)
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
         green_rows = self._read_column_a_green_rows(sh, active_year, len(values))
@@ -1861,8 +1870,19 @@ class SheetsClient:
         values = _retry_on_quota(lambda: ws.get("A2:C", value_render_option="FORMATTED_VALUE")) or []
         if not values:
             return False
+        cat_hash_key = f"catalogs_sheet_hash_v2:{main_table['spreadsheet_id']}"
+        new_cat_hash = hashlib.sha256(json.dumps(values, ensure_ascii=False).encode("utf-8")).hexdigest()
+        if cache_db.get_meta(cat_hash_key, "") == new_cat_hash:
+            return False
         snap = self._parse_catalogs_rows(values)
         cache_db.apply_remote_catalog_snapshot(snap)
+        cache_db.set_meta(cat_hash_key, new_cat_hash)
+        _LOG.info(
+            "Синхронизированы единые _Справочники (организаций: %d, моделей: %d, правил склейки: %d)",
+            len(snap.get("orgs") or []),
+            len(snap.get("models") or []),
+            len((snap.get("rules") or {}).get("org_renames") or {}) + len((snap.get("rules") or {}).get("model_renames") or {}),
+        )
         return True
 
     PROFILES_SHEET_NAME = "_Профили"
@@ -2581,10 +2601,25 @@ class SheetsClient:
                 )
             )
         else:
-            if ws.col_count < len(PRINTER_ACTIVE_HEADERS):
-                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(PRINTER_ACTIVE_HEADERS)))
-            if len(first_row) < 10 or not str(first_row[9] or "").strip():
-                _retry_on_quota(lambda: ws.update_cell(1, 10, "Комментарий"))
+            has_b_receipt = self._sheet_has_receipt_col(first_row)
+            min_cols = 10 if has_b_receipt else 11
+            if ws.col_count < min_cols:
+                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=min_cols))
+            # For legacy layout (A:J without B=Квитанция), store Receipt in Column K (index 10)
+            if not has_b_receipt:
+                try:
+                    r1_k = str(first_row[10] or "").strip() if len(first_row) > 10 else ""
+                    if not r1_k:
+                        row2 = _retry_on_quota(lambda: ws.row_values(2)) or []
+                        r2_k = str(row2[10] or "").strip() if len(row2) > 10 else ""
+                        r2_j = str(row2[9] or "").strip().lower() if len(row2) > 9 else ""
+                        if not r2_k:
+                            if "коммен" in r2_j:
+                                _retry_on_quota(lambda: ws.update_cell(2, 11, "Квитанция"))
+                            elif len(first_row) >= 10 and "коммен" in str(first_row[9] or "").strip().lower():
+                                _retry_on_quota(lambda: ws.update_cell(1, 11, "Квитанция"))
+                except Exception:
+                    pass
         return ws
 
     @staticmethod
@@ -2593,15 +2628,22 @@ class SheetsClient:
             return True
         return False
 
-    def _find_last_printer_date(self, ws: Any, date_col_idx: int) -> str:
-        col_letter = chr(ord("A") + date_col_idx)
-        vals = _retry_on_quota(lambda: ws.get(f"{col_letter}2:{col_letter}", value_render_option="FORMATTED_VALUE")) or []
+    def _find_last_printer_row_and_date(self, ws: Any, date_col_idx: int) -> Tuple[int, str]:
+        """Reads A2:G once to locate BOTH the true last non-empty row and the last valid date (prevents writing into blank row 3!)."""
+        vals = _retry_on_quota(lambda: ws.get("A2:G", value_render_option="FORMATTED_VALUE")) or []
+        last_row = 1
         last_d = ""
-        for r in vals:
-            if r and str(r[0] or "").strip():
-                d = normalize_date_str(r[0])
+        for idx, r in enumerate(vals, start=2):
+            if any(str(c or "").strip() for c in r):
+                last_row = idx
+            if len(r) > date_col_idx and str(r[date_col_idx] or "").strip():
+                d = normalize_date_str(r[date_col_idx])
                 if d:
                     last_d = d
+        return last_row, last_d
+
+    def _find_last_printer_date(self, ws: Any, date_col_idx: int) -> str:
+        _last_row, last_d = self._find_last_printer_row_and_date(ws, date_col_idx)
         return last_d
 
     def sync_printer_active_sheet(
@@ -2614,7 +2656,7 @@ class SheetsClient:
         ws = self.ensure_printer_active_sheet(sh, active_year)
         first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
         has_receipt = self._sheet_has_receipt_col(first_row)
-        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+        values = _retry_on_quota(lambda: ws.get("A2:K", value_render_option="FORMATTED_VALUE")) or []
         green_rows: set = set()
         if values:
             try:
@@ -2632,7 +2674,7 @@ class SheetsClient:
         records: List[Dict[str, Any]] = []
         last_date = ""
         for idx, row in enumerate(values, start=2):
-            padded = list(row) + [""] * max(0, 10 - len(row))
+            padded = list(row) + [""] * max(0, 11 - len(row))
             if idx <= 5 and self._is_printer_header_or_title_row(padded):
                 if self._sheet_has_receipt_col(padded):
                     has_receipt = True
@@ -2651,7 +2693,7 @@ class SheetsClient:
                 comment = padded[9].strip()
             else:
                 client = padded[0].strip()
-                receipt = ""
+                receipt = _clean_num_str(padded[10])
                 device = padded[1].strip()
                 serial = _clean_num_str(padded[2])
                 counter = _clean_num_str(padded[3])
@@ -2842,7 +2884,7 @@ class SheetsClient:
         has_receipt = self._sheet_has_receipt_col(first_row)
 
         rec_date = normalize_date_str(str(record.get("date_str") or ""))
-        last_date = self._find_last_printer_date(ws, date_col_idx=6 if has_receipt else 5)
+        last_row, last_date = self._find_last_printer_row_and_date(ws, date_col_idx=6 if has_receipt else 5)
         sheet_date = "" if (last_date and rec_date and last_date == rec_date) else rec_date
 
         cost_val = str(record.get("cost") or "").strip()
@@ -2850,12 +2892,20 @@ class SheetsClient:
             cost_val = "'" + cost_val
 
         comment_val = str(record.get("comment") or "").strip()
-        if ws.col_count < 10:
-            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=10))
+        receipt_val = str(record.get("receipt") or "").strip()
+        target_row = max(last_row + 1, 2)
+        need_cols = 10 if has_receipt else 11
+        if ws.row_count < target_row or ws.col_count < need_cols:
+            _retry_on_quota(
+                lambda: ws.resize(
+                    rows=max(ws.row_count, target_row + 200),
+                    cols=max(ws.col_count, need_cols),
+                )
+            )
         if has_receipt:
             row_values = [
                 str(record.get("client") or "").strip(),
-                str(record.get("receipt") or "").strip(),
+                receipt_val,
                 str(record.get("device") or "").strip(),
                 str(record.get("serial") or "").strip(),
                 str(record.get("counter") or "").strip(),
@@ -2865,6 +2915,7 @@ class SheetsClient:
                 cost_val,
                 comment_val,
             ]
+            end_col = "J"
         else:
             row_values = [
                 str(record.get("client") or "").strip(),
@@ -2877,19 +2928,17 @@ class SheetsClient:
                 str(record.get("work_time") or "").strip(),
                 cost_val,
                 comment_val,
+                receipt_val,
             ]
-        resp = _retry_on_quota(
-            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:J1")
+            end_col = "K"
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A{target_row}:{end_col}{target_row}",
+                values=[row_values],
+                value_input_option="USER_ENTERED",
+            )
         )
-        row_num = 0
-        try:
-            updated_range = resp.get("updates", {}).get("updatedRange", "")
-            m = re.search(r"![A-Z]+(\d+)", updated_range)
-            if m:
-                row_num = int(m.group(1))
-        except Exception:
-            row_num = 0
-        return row_num
+        return target_row
 
     def update_printer_record(
         self,
@@ -2922,12 +2971,14 @@ class SheetsClient:
             cost_val = "'" + cost_val
 
         comment_val = str(record.get("comment") or "").strip()
-        if ws.col_count < 10:
-            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=10))
+        receipt_val = str(record.get("receipt") or "").strip()
+        need_cols = 10 if has_receipt else 11
+        if ws.col_count < need_cols:
+            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=need_cols))
         if has_receipt:
             row_values = [
                 str(record.get("client") or "").strip(),
-                str(record.get("receipt") or "").strip(),
+                receipt_val,
                 str(record.get("device") or "").strip(),
                 str(record.get("serial") or "").strip(),
                 str(record.get("counter") or "").strip(),
@@ -2937,6 +2988,7 @@ class SheetsClient:
                 cost_val,
                 comment_val,
             ]
+            end_col = "J"
         else:
             row_values = [
                 str(record.get("client") or "").strip(),
@@ -2949,10 +3001,12 @@ class SheetsClient:
                 str(record.get("work_time") or "").strip(),
                 cost_val,
                 comment_val,
+                receipt_val,
             ]
+            end_col = "K"
         _retry_on_quota(
             lambda: ws.update(
-                range_name=f"A{row_num}:J{row_num}",
+                range_name=f"A{row_num}:{end_col}{row_num}",
                 values=[row_values],
                 value_input_option="USER_ENTERED",
             )
@@ -3305,6 +3359,7 @@ class SheetsClient:
             sheet_name = op.get("sheet_name") or str(self.config.get("active_year", "2027"))
             local_id = int(op.get("local_record_id") or 0)
 
+            t_op0 = time.monotonic()
             try:
                 if op_type == "add_record":
                     row_num = self.append_work_record(tbl, payload, active_year=sheet_name)
@@ -3458,6 +3513,7 @@ class SheetsClient:
                     self.last_flushed_file_ids.add(str(op["file_id"]))
                 cache_db.delete_pending_op(op["id"])
                 flushed += 1
+                _LOG.info("Отправлено pending_op #%s (%s) за %d мс", op["id"], op_type, int((time.monotonic() - t_op0) * 1000))
             except Exception as exc:
                 err_txt = str(exc)
                 status = _extract_api_status(exc)

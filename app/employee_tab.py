@@ -577,7 +577,6 @@ class EmployeeTab(QWidget):
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.installEventFilter(self)
-            self.destroyed.connect(lambda _obj=None, a=app_inst: a.removeEventFilter(self))
 
     def _is_active_sheet_selected(self) -> bool:
         return (self.sheet_combo.currentText() or self.active_year) == self.active_year
@@ -1591,15 +1590,19 @@ class EmployeeTab(QWidget):
                 details["extra"] = extra
         else:
             if self.chk_ink_refill.isChecked():
-                ink_type = "оригинал" if self.rb_ink_orig.isChecked() else "совместимые"
+                is_orig = self.rb_ink_orig.isChecked()
+                ink_type = "оригинал" if is_orig else "совместимые"
                 details["refill"] = True
                 details["ink_type"] = ink_type
                 if self.chk_ink_ml.isChecked():
                     ml = int(self.ink_ml_spin.value())
                     details["ink_ml"] = ml
-                    work_parts.append(f"Заправка ({ink_type}, {ml} мл)")
+                    if is_orig:
+                        work_parts.append(f"Заправка (оригинал, {ml} мл)")
+                    else:
+                        work_parts.append(f"Заправка ({ml} мл)")
                 else:
-                    work_parts.append(f"Заправка ({ink_type})")
+                    work_parts.append("Заправка (оригинал)" if is_orig else "Заправка")
 
             selected_parts = self.inkjet_works_btn.selected_parts()
             work_parts.extend(selected_parts)

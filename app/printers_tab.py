@@ -89,8 +89,12 @@ PRINTER_SEARCH_PALETTE = {
 }
 
 
+MAX_REASONABLE_PRICE_RUB = 10_000_000
+MAX_QT_SIGNAL_INT = 2_000_000_000
+
+
 def evaluate_cost_sum(cost_raw: str) -> int:
-    """Safely sums cost expressions like '1200+1500+300' or '800+' -> int rubles."""
+    """Safely sums cost expressions like '1200+1500+300' or '800+' -> int rubles (clamped against overflow)."""
     s = str(cost_raw or "").strip()
     if not s:
         return 0
@@ -99,8 +103,10 @@ def evaluate_cost_sum(cost_raw: str) -> int:
         m = re.search(r"\d+(?:\.\d+)?", part)
         if m:
             try:
-                total += int(round(float(m.group(0))))
-            except ValueError:
+                val = int(round(float(m.group(0))))
+                if 0 < val <= MAX_QT_SIGNAL_INT:
+                    total = min(MAX_QT_SIGNAL_INT, total + val)
+            except (ValueError, OverflowError):
                 pass
     return total
 
@@ -114,7 +120,10 @@ _WORK_PAREN_PRICE_RE = re.compile(r"\(\s*(\d[\d\s]*|\?)\s*\)")
 
 
 def extract_prices_from_work_text(work_text: str) -> Tuple[int, bool, int]:
-    """Extracts sum of '(1200)' tags in work_text -> (total_rub, has_unknown_qmark, count_tags)."""
+    """
+    Extracts sum of '(1200)' price tags in work_text -> (total_rub, has_unknown_qmark, count_tags).
+    Ignores numbers > 10 000 000 (e.g. phone numbers, serials, or typos in parens) to prevent UI overflow.
+    """
     s = str(work_text or "")
     total = 0
     has_unk = False
@@ -128,8 +137,8 @@ def extract_prices_from_work_text(work_text: str) -> Tuple[int, bool, int]:
         digits = re.sub(r"\s+", "", tok)
         if digits.isdigit():
             val = int(digits)
-            if val > 0:
-                total += val
+            if 0 < val <= MAX_REASONABLE_PRICE_RUB:
+                total = min(MAX_QT_SIGNAL_INT, total + val)
                 cnt += 1
     return total, has_unk, cnt
 
@@ -876,7 +885,6 @@ class PrintersTab(QWidget):
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.installEventFilter(self)
-            self.destroyed.connect(lambda _obj=None, a=app_inst: a.removeEventFilter(self))
 
     def _is_local_test(self) -> bool:
         return (
@@ -1275,7 +1283,7 @@ class PrintersTab(QWidget):
         recs = self._selected_records()
         cnt = len(recs)
         total = sum(compute_printer_row_total(str(r.get("work") or ""), str(r.get("cost") or ""))[0] for r in recs)
-        self.selection_summary_changed.emit(cnt, total)
+        self.selection_summary_changed.emit(int(cnt), min(MAX_QT_SIGNAL_INT, max(0, int(total))))
 
     def _add_printer_work_inline(self) -> None:
         name, ok = QInputDialog.getText(self, "Новая типовая работа", "Название работы по технике:")
@@ -2296,7 +2304,7 @@ class PrintersSearchTab(QWidget):
         recs = self._selected_records()
         cnt = len(recs)
         total = sum(compute_printer_row_total(str(r.get("work") or ""), str(r.get("cost") or ""))[0] for r in recs)
-        self.selection_summary_changed.emit(cnt, total)
+        self.selection_summary_changed.emit(int(cnt), min(MAX_QT_SIGNAL_INT, max(0, int(total))))
 
     def apply_palette(self, palette_cfg: Dict[str, str]) -> None:
         self._palette_cfg = dict(palette_cfg)

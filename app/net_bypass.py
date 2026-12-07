@@ -212,11 +212,13 @@ class GoogleBypassProxy:
         self._port: int = 0
         # host -> (ip, ts)
         self._good_ip_cache: Dict[str, Tuple[str, float]] = {}
+        # ip -> fail_ts (10-minute penalty for ISP-blocked IPs like 172.217.x.x)
+        self._bad_ip_cache: Dict[str, float] = {}
         # host -> (ips, ts)
         self._dns_cache: Dict[str, Tuple[List[str], float]] = {}
         self._events: Deque[Dict[str, Any]] = deque(maxlen=40)
-        self._connect_timeout: float = 3.5
-        self._tls_hello_timeout: float = 4.5
+        self._connect_timeout: float = 2.0
+        self._tls_hello_timeout: float = 2.2
         # Hookable resolver for unit testing
         self._resolver_fn = _resolve_ipv4_list
 
@@ -269,6 +271,7 @@ class GoogleBypassProxy:
     def clear_route_cache(self) -> None:
         with self._lock:
             self._good_ip_cache.clear()
+            self._bad_ip_cache.clear()
             self._dns_cache.clear()
 
     def _record_event(self, host: str, ip: str, ok: bool, ms: int, mode: str, detail: str = "") -> None:
@@ -321,31 +324,35 @@ class GoogleBypassProxy:
                 seen.add(ip)
                 out.append((ip, label))
 
-        # 1. Previously proven fast IPv4 for this host (valid for 20 minutes)
         now = time.monotonic()
         with self._lock:
             cached = self._good_ip_cache.get(host.lower())
             if cached is not None and (now - cached[1]) < 1200.0:
                 _add(cached[0], "cached")
-
-        # 2. Direct IPv4 addresses of the host itself
-        for ip in self._get_cached_dns(host)[:3]:
-            _add(ip, "direct")
-
-        # 3. Google GFE fallback IPv4s (e.g. oauth2.googleapis.com -> 74.125.131.95)
-        if _is_google_api_host(host):
-            # Also reuse any already-proven IPv4 from another *.googleapis.com host!
-            with self._lock:
+            # For *.googleapis.com, immediately reuse any already-proven healthy GFE IPv4
+            # (e.g. oauth2.googleapis.com -> 64.233.165.95) BEFORE trying ISP-blocked direct IPs!
+            if _is_google_api_host(host):
                 for other_h, (other_ip, other_ts) in self._good_ip_cache.items():
                     if _is_google_api_host(other_h) and (now - other_ts) < 1200.0:
                         _add(other_ip, f"gfe:{other_h}")
+            bad_ips = {ip for ip, ts in self._bad_ip_cache.items() if (now - ts) < 600.0}
+
+        # Direct IPv4 addresses of the host itself
+        for ip in self._get_cached_dns(host)[:3]:
+            _add(ip, "direct")
+
+        # Google GFE fallback IPv4s from healthy sibling hosts
+        if _is_google_api_host(host):
             for fb_host in GOOGLE_GFE_FALLBACK_HOSTS:
                 if fb_host.lower() == host.lower():
                     continue
                 for ip in self._get_cached_dns(fb_host)[:2]:
                     _add(ip, f"gfe:{fb_host}")
 
-        return out[:8]
+        # Move recently-failed IPs (e.g. blackholed 172.217.x.x) to the end of the candidate list
+        healthy = [pair for pair in out if pair[0] not in bad_ips]
+        penalized = [pair for pair in out if pair[0] in bad_ips]
+        return (healthy + penalized)[:8]
 
     def _accept_loop(self) -> None:
         while True:
@@ -410,6 +417,8 @@ class GoogleBypassProxy:
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
             err = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                self._bad_ip_cache[ip] = time.monotonic()
             self._record_event(host, ip, False, ms, f"tls-frag/{src_label}", err)
             _log_warn("TLS FAIL %s -> %s (%s, %d мс): %s", host, ip, src_label, ms, err)
             if up is not None:
@@ -475,6 +484,7 @@ class GoogleBypassProxy:
 
             with self._lock:
                 self._good_ip_cache[host.lower()] = (chosen_ip, time.monotonic())
+                self._bad_ip_cache.pop(chosen_ip, None)
 
             if initial_reply:
                 client_sock.settimeout(20.0)

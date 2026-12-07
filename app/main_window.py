@@ -1273,6 +1273,20 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_tray_icon()
         self._apply_search_prefs(self._search_prefs)
+        try:
+            _init_cart_ids = [str(t.get("spreadsheet_id") or "") for t in self.config.get_tables() if t.get("spreadsheet_id")]
+            _init_prn = self.config.get_printers_table()
+            _init_prn_id = str(_init_prn.get("spreadsheet_id") or "") if _init_prn else ""
+            _init_comp = self.config.get_computers_table()
+            _init_comp_id = str(_init_comp.get("spreadsheet_id") or "") if _init_comp else ""
+            if _init_cart_ids or _init_prn_id or _init_comp_id:
+                self.cache_db.purge_disconnected_tables(
+                    _init_cart_ids,
+                    printers_file_id=_init_prn_id,
+                    computers_file_id=_init_comp_id,
+                )
+        except Exception:
+            pass
         self._rebuild_tabs()
         if self.pages_stack.currentWidget() is self.search_page:
             self._refresh_filter_combos()
@@ -2003,8 +2017,12 @@ class MainWindow(QMainWindow):
                 self._start_sync(target_file_id=sid, silent=True, include_shared=True)
             elif self.cache_db.count_pending_ops() > 0:
                 self._start_sync(only_flush_queue=True, silent=True)
-        elif self.cache_db.count_pending_ops() > 0:
-            self._start_sync(only_flush_queue=True, silent=True)
+        else:
+            main_tbl = self.config.get_main_table()
+            if main_tbl and main_tbl.get("spreadsheet_id"):
+                self._start_sync(target_file_id=str(main_tbl["spreadsheet_id"]), silent=True, include_shared=True)
+            elif self.cache_db.count_pending_ops() > 0:
+                self._start_sync(only_flush_queue=True, silent=True)
 
     def _refresh_widget_from_cache(self, w: Optional[QWidget]) -> None:
         if w is None:
@@ -4111,23 +4129,27 @@ class MainWindow(QMainWindow):
             for sid_k, tab in self.employee_tabs.items():
                 if tab is cur_w_now:
                     tab.reload_autocomplete()
+                    tab.reload_table(scroll_to_bottom=False)
                 else:
                     self._catalogs_dirty_tabs.add(sid_k)
                     self._dirty_tabs.add(sid_k)
             if self.printers_tab is not None:
                 if self.printers_tab is cur_w_now:
                     self.printers_tab.reload_autocomplete()
+                    self.printers_tab.reload_table(scroll_to_bottom=False)
                 else:
                     self._catalogs_dirty_tabs.add("printers")
                     self._dirty_tabs.add("printers")
             if self.computers_tab is not None:
                 if self.computers_tab is cur_w_now:
                     self.computers_tab.reload_autocomplete()
+                    self.computers_tab.reload_table(scroll_to_bottom=False)
                 else:
                     self._catalogs_dirty_tabs.add("computers")
                     self._dirty_tabs.add("computers")
             self._dirty_tabs.add("search_cartridges")
             self._dirty_tabs.add("search_printers")
+            self._dirty_tabs.add("reports")
         if typo_synced:
             self._dirty_tabs.add("typo")
             try:
@@ -4537,6 +4559,12 @@ class MainWindow(QMainWindow):
         comp = self.config.get_computers_table()
         if comp and str(comp.get("spreadsheet_id") or "") != "LOCAL_COMPUTERS_TEST":
             known_ids.add(str(comp.get("spreadsheet_id") or ""))
+        sys_t = self.config.get_system_table()
+        if sys_t and str(sys_t.get("spreadsheet_id") or "").strip():
+            known_ids.add(str(sys_t.get("spreadsheet_id") or "").strip())
+        main_t = self.config.get_main_table()
+        if main_t and str(main_t.get("spreadsheet_id") or "").strip():
+            known_ids.add(str(main_t.get("spreadsheet_id") or "").strip())
 
         added = False
         for raw_fid in (event_data.get("file_ids") or []):
