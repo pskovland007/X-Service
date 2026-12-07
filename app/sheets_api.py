@@ -350,8 +350,8 @@ def _extract_api_status(exc: Exception) -> int:
     return 0
 
 
-def _is_transient_net_error(exc: Exception) -> bool:
-    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)):
+def _is_socket_reset_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return True
     s = str(exc).lower()
     return any(
@@ -364,10 +364,15 @@ def _is_transient_net_error(exc: Exception) -> bool:
             "remotedisconnected",
             "remote end closed",
             "eof occurred in violation of protocol",
-            "read timed out",
-            "temporarily unavailable",
         )
     )
+
+
+def _is_transient_net_error(exc: Exception) -> bool:
+    if _is_socket_reset_error(exc) or isinstance(exc, TimeoutError):
+        return True
+    s = str(exc).lower()
+    return any(tok in s for tok in ("read timed out", "connect timed out", "temporarily unavailable"))
 
 
 def _retry_on_quota(
@@ -376,25 +381,24 @@ def _retry_on_quota(
     max_retries: int = 5,
     on_net_reset: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """Automatically retries on Google Sheets API 429/5xx AND transient TCP 10054 / ConnectionReset errors."""
+    """Automatically retries on Google Sheets API 429/5xx, plus at most 1 clean reconnect on socket reset."""
     waits = [32, 45, 62, 65, 65]
-    net_waits = [1, 2]
-    net_attempts = 0
+    net_retried = False
     for attempt in range(max_retries + 1):
         try:
             return fn()
         except Exception as exc:
-            if _is_transient_net_error(exc) and net_attempts < len(net_waits):
-                wait_n = net_waits[net_attempts]
-                net_attempts += 1
+            # Never multiply timeout waits; only do 1 quick reconnect on instant socket reset
+            if _is_socket_reset_error(exc) and not net_retried:
+                net_retried = True
                 if on_net_reset is not None:
                     try:
                         on_net_reset()
                     except Exception:
                         pass
                 if progress_cb:
-                    progress_cb(f"Разрыв связи (10054) — повторное подключение через {wait_n} сек...")
-                time.sleep(wait_n)
+                    progress_cb("Разрыв связи (10054) — повторное подключение...")
+                time.sleep(0.8)
                 continue
             status = _extract_api_status(exc)
             is_quota = (status == 429) or ("quota exceeded" in str(exc).lower()) or (status in (500, 502, 503))
@@ -413,33 +417,61 @@ class SheetsClient:
     def __init__(self, config: AppConfig):
         self.config = config
         self._lock = threading.RLock()
+        self._client_lock = threading.RLock()
         self.last_changed_file_ids = set()
         self.last_flushed_file_ids = set()
         self._gc: Optional[Any] = None
         self._cred_path_used: Optional[str] = None
 
     @staticmethod
-    def _patch_gspread_session(gc: Any) -> None:
+    def _patch_gspread_session(
+        gc: Any,
+        connect_timeout: float = 15.0,
+        read_timeout: float = 60.0,
+        max_reset_retries: int = 2,
+    ) -> None:
         """
         Hardens gspread's underlying requests/AuthorizedSession against Windows 7 / NAT
-        WinError 10054 (stale keep-alive connection resets): closes dead sockets and
-        automatically retries on fresh TCP connections with safe timeouts.
+        WinError 10054 AND ensures slow Google Sheets responses never hit a 10s read timeout.
         """
         http_cli = getattr(gc, "http_client", None)
+        if http_cli is not None and hasattr(http_cli, "set_timeout"):
+            try:
+                http_cli.set_timeout((connect_timeout, read_timeout))
+            except Exception:
+                pass
+        elif hasattr(gc, "set_timeout"):
+            try:
+                gc.set_timeout((connect_timeout, read_timeout))
+            except Exception:
+                pass
+
         sess = getattr(http_cli, "session", None) if http_cli is not None else getattr(gc, "session", None)
         if sess is None or getattr(sess, "_xsvc_patched", False):
             return
         orig_request = sess.request
+        waits = (0.5, 1.2)[: max(0, int(max_reset_retries))]
 
         def _resilient_request(method, url, *args, **kwargs):
-            if "timeout" not in kwargs or kwargs["timeout"] is None:
-                kwargs["timeout"] = (10, 45)
-            waits = (0.6, 1.5, 3.0)
+            # Force healthy connect & read timeouts so no library layer can clamp read timeout to 10s
+            cur_to = kwargs.get("timeout")
+            if cur_to is None:
+                kwargs["timeout"] = (connect_timeout, read_timeout)
+            elif isinstance(cur_to, (int, float)):
+                if float(cur_to) < read_timeout:
+                    kwargs["timeout"] = (max(float(cur_to), connect_timeout), read_timeout)
+            elif isinstance(cur_to, tuple) and len(cur_to) == 2:
+                c_t, r_t = cur_to
+                c_eff = connect_timeout if c_t is None else max(float(c_t), connect_timeout)
+                r_eff = read_timeout if r_t is None else max(float(r_t), read_timeout)
+                kwargs["timeout"] = (c_eff, r_eff)
+
             for attempt in range(len(waits) + 1):
                 try:
                     return orig_request(method, url, *args, **kwargs)
                 except Exception as exc:
-                    if not _is_transient_net_error(exc) or attempt >= len(waits):
+                    # Only retry instant socket resets (10054/10053), NEVER multiply long read timeouts!
+                    if not _is_socket_reset_error(exc) or attempt >= len(waits):
                         raise
                     try:
                         sess.close()
@@ -453,8 +485,30 @@ class SheetsClient:
         sess.request = _resilient_request
         sess._xsvc_patched = True
 
+    def _build_fresh_gspread_client(
+        self,
+        connect_timeout: float = 15.0,
+        read_timeout: float = 60.0,
+        max_reset_retries: int = 2,
+    ) -> Tuple[Any, str]:
+        cred_path = self.config.resolve_credentials_path()
+        if not cred_path.exists():
+            raise FileNotFoundError(
+                f"Файл ключа не найден:\n{cred_path}\n\n"
+                "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
+            )
+        creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
+        gc = _get_gspread().authorize(creds)
+        self._patch_gspread_session(
+            gc,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            max_reset_retries=max_reset_retries,
+        )
+        return gc, str(cred_path)
+
     def _get_client(self) -> Any:
-        with self._lock:
+        with self._client_lock:
             cred_path = self.config.resolve_credentials_path()
             if not cred_path.exists():
                 raise FileNotFoundError(
@@ -462,24 +516,29 @@ class SheetsClient:
                     "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
                 )
             if self._gc is None or self._cred_path_used != str(cred_path):
-                creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
-                self._gc = _get_gspread().authorize(creds)
-                self._patch_gspread_session(self._gc)
-                self._cred_path_used = str(cred_path)
+                gc, path_used = self._build_fresh_gspread_client(
+                    connect_timeout=15.0,
+                    read_timeout=60.0,
+                    max_reset_retries=2,
+                )
+                self._gc = gc
+                self._cred_path_used = path_used
             return self._gc
 
     def reset_client(self) -> None:
-        with self._lock:
-            if self._gc is not None:
-                try:
-                    hc = getattr(self._gc, "http_client", None)
-                    sess = getattr(hc, "session", None) if hc is not None else getattr(self._gc, "session", None)
-                    if sess is not None:
-                        sess.close()
-                except Exception:
-                    pass
+        # Uses _client_lock (never blocked by background flush_pending_ops!) so UI thread never freezes.
+        with self._client_lock:
+            old_gc = self._gc
             self._gc = None
             self._cred_path_used = None
+        if old_gc is not None:
+            try:
+                hc = getattr(old_gc, "http_client", None)
+                sess = getattr(hc, "session", None) if hc is not None else getattr(old_gc, "session", None)
+                if sess is not None:
+                    sess.close()
+            except Exception:
+                pass
 
     def open_spreadsheet(self, spreadsheet_id: str) -> Any:
         try:
@@ -497,22 +556,49 @@ class SheetsClient:
             raise
 
     def test_connection(self, table_cfg: Dict[str, Any]) -> Tuple[bool, str]:
+        """
+        Isolated, fast-failing connection test using its own temporary gspread client
+        (never waits on background SyncWorker locks and never hangs for minutes).
+        """
+        gc = None
         try:
-            sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
-            ws_names = _retry_on_quota(
-                lambda: [ws.title for ws in sh.worksheets()],
-                on_net_reset=self.reset_client,
+            gc, _ = self._build_fresh_gspread_client(
+                connect_timeout=10.0,
+                read_timeout=25.0,
+                max_reset_retries=1,
             )
+            sh = gc.open_by_key(table_cfg["spreadsheet_id"])
+            ws_names = [ws.title for ws in sh.worksheets()]
             return True, f"ОК: «{sh.title}» (листы: {', '.join(ws_names)})"
         except Exception as exc:
+            try:
+                api_err_cls = _get_gspread().exceptions.APIError
+                if isinstance(exc, api_err_cls):
+                    email = self.config.read_service_account_email()
+                    if exc.response is not None and exc.response.status_code in (403, 404):
+                        return (
+                            False,
+                            f"Нет доступа к таблице ({table_cfg.get('spreadsheet_id')}).\n"
+                            f"Откройте таблицу на Google Диске → Настройки доступа → добавьте Редактором:\n{email}",
+                        )
+            except Exception:
+                pass
             msg = str(exc)
             if _is_transient_net_error(exc):
                 msg += (
-                    "\n\nСоединение с Google API разорвано (10054). "
-                    "На Windows 7 это чаще всего вызывает проверка HTTPS в антивирусе, "
-                    "провайдер/DPI (проверьте Zapret/прокси) или сбитая дата/время на ПК."
+                    "\n\nНет стабильного ответа от sheets.googleapis.com (таймаут или разрыв 10054). "
+                    "Проверьте на этом ПК антивирус (проверку HTTPS), Zapret/прокси или интернет на другом ПК в офисе."
                 )
             return False, msg
+        finally:
+            if gc is not None:
+                try:
+                    hc = getattr(gc, "http_client", None)
+                    sess = getattr(hc, "session", None) if hc is not None else getattr(gc, "session", None)
+                    if sess is not None:
+                        sess.close()
+                except Exception:
+                    pass
 
     def ensure_active_sheet(self, sh: Any, active_year: str) -> Any:
         try:

@@ -134,6 +134,39 @@ class ArchiveLoadWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _ConnectionTestWorker(QThread):
+    """Runs Google Sheets connection test(s) off the GUI thread so Settings NEVER freezes."""
+
+    progress = Signal(str)
+    finished_result = Signal(str, str)
+
+    def __init__(self, sheets: SheetsClient, title: str, targets: List[Dict[str, Any]], parent=None):
+        super().__init__(parent)
+        self.sheets = sheets
+        self.title = title
+        self.targets = [dict(t) for t in targets]
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        lines: List[str] = []
+        total = len(self.targets)
+        for idx, t in enumerate(self.targets, start=1):
+            if self._cancelled:
+                return
+            nm = str(t.get("name") or "Таблица")
+            self.progress.emit(f"Проверка связи ({idx}/{total}): «{nm}»...")
+            ok, msg = self.sheets.test_connection(t)
+            if self._cancelled:
+                return
+            prefix = "✅" if ok else "❌"
+            lines.append(f"{prefix} {nm}: {msg}")
+        if not self._cancelled:
+            self.finished_result.emit(self.title, "\n\n".join(lines))
+
+
 class TableEditDialog(QDialog):
     def __init__(
         self,
@@ -423,6 +456,8 @@ class SettingsDialog(QDialog):
         self._tab_color_combos: Dict[str, QComboBox] = {}
         self._tab_custom_hex: Dict[str, str] = {}
         self._archive_worker = None
+        self._conn_test_worker = None
+        self._conn_test_dlg = None
         self._update_worker = None
         self._downloaded_update_path = ""
         self.catalog_was_modified = False
@@ -1596,15 +1631,64 @@ class SettingsDialog(QDialog):
         self.system_table_draft = None
         self._refresh_system_table_label()
 
+    def _run_async_connection_test(self, title: str, targets: List[Dict[str, Any]]) -> None:
+        if not targets:
+            return
+        if self._conn_test_worker is not None and self._conn_test_worker.isRunning():
+            return
+        self._apply_draft_to_config(save=False)
+
+        prog_dlg = QDialog(self)
+        prog_dlg.setWindowTitle(title)
+        prog_dlg.setModal(True)
+        prog_dlg.setFixedWidth(400)
+        pl = QVBoxLayout(prog_dlg)
+        pl.setContentsMargins(16, 14, 16, 14)
+        pl.setSpacing(10)
+        lbl = QLabel(f"Подключение к Google Таблицам ({len(targets)})...")
+        lbl.setWordWrap(True)
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        bar.setFixedHeight(16)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton("Отмена")
+        btn_row.addWidget(btn_cancel)
+        pl.addWidget(lbl)
+        pl.addWidget(bar)
+        pl.addLayout(btn_row)
+
+        worker = _ConnectionTestWorker(self.sheets, title, targets, parent=self)
+        self._conn_test_worker = worker
+        self._conn_test_dlg = prog_dlg
+
+        def _on_cancel() -> None:
+            worker.cancel()
+            try:
+                worker.progress.disconnect()
+                worker.finished_result.disconnect()
+            except Exception:
+                pass
+            prog_dlg.reject()
+
+        def _on_done(res_title: str, res_text: str) -> None:
+            if prog_dlg.isVisible():
+                prog_dlg.accept()
+            self._conn_test_dlg = None
+            QMessageBox.information(self, res_title, res_text)
+
+        btn_cancel.clicked.connect(_on_cancel)
+        prog_dlg.rejected.connect(worker.cancel)
+        worker.progress.connect(lbl.setText)
+        worker.finished_result.connect(_on_done)
+        worker.start()
+        prog_dlg.exec()
+
     def _test_system_connection(self) -> None:
         if not self.system_table_draft or not self.system_table_draft.get("spreadsheet_id"):
             QMessageBox.information(self, "Проверка", "Системная таблица не подключена.")
             return
-        self._apply_draft_to_config(save=False)
-        self.sheets.reset_client()
-        ok, msg = self.sheets.test_connection(self.system_table_draft)
-        prefix = "✅" if ok else "❌"
-        QMessageBox.information(self, "Проверка связи (База X-Сервис)", f"{prefix} {self.system_table_draft['name']}: {msg}")
+        self._run_async_connection_test("Проверка связи (База X-Сервис)", [self.system_table_draft])
 
     def _broadcast_tables_to_office(self) -> None:
         if not self._ensure_master_admin_unlocked("рассылки настроек таблиц коллегам"):
@@ -1768,17 +1852,10 @@ class SettingsDialog(QDialog):
         self._refresh_table_list()
 
     def _test_connections(self) -> None:
-        self._apply_draft_to_config(save=False)
-        self.sheets.reset_client()
         if not self.tables_draft:
             QMessageBox.information(self, "Проверка", "Добавьте хотя бы одну Google Таблицу.")
             return
-        lines = []
-        for t in self.tables_draft:
-            ok, msg = self.sheets.test_connection(t)
-            prefix = "✅" if ok else "❌"
-            lines.append(f"{prefix} {t['name']}: {msg}")
-        QMessageBox.information(self, "Результат проверки", "\n\n".join(lines))
+        self._run_async_connection_test("Результат проверки (Картриджи)", list(self.tables_draft))
 
     def _push_counter(self) -> None:
         self._apply_draft_to_config(save=False)
@@ -1995,16 +2072,7 @@ class SettingsDialog(QDialog):
         if not self.printers_draft or not self.printers_draft.get("spreadsheet_id"):
             QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Принтеры».")
             return
-        self._apply_draft_to_config(save=False)
-        self.sheets.reset_client()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
-        try:
-            ok, msg = self.sheets.test_connection(self.printers_draft)
-        finally:
-            QApplication.restoreOverrideCursor()
-        prefix = "✅" if ok else "❌"
-        QMessageBox.information(self, "Проверка связи (Принтеры)", f"{prefix} {self.printers_draft['name']}: {msg}")
+        self._run_async_connection_test("Проверка связи (Принтеры)", [self.printers_draft])
 
     def _refresh_computers_label(self) -> None:
         if not self.computers_draft or not self.computers_draft.get("spreadsheet_id"):
@@ -2065,16 +2133,7 @@ class SettingsDialog(QDialog):
         if not self.computers_draft or not self.computers_draft.get("spreadsheet_id"):
             QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Компьютеры».")
             return
-        self._apply_draft_to_config(save=False)
-        self.sheets.reset_client()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
-        try:
-            ok, msg = self.sheets.test_connection(self.computers_draft)
-        finally:
-            QApplication.restoreOverrideCursor()
-        prefix = "✅" if ok else "❌"
-        QMessageBox.information(self, "Проверка связи (Компьютеры)", f"{prefix} {self.computers_draft['name']}: {msg}")
+        self._run_async_connection_test("Проверка связи (Компьютеры)", [self.computers_draft])
 
     def _import_local_computers_excel(self) -> None:
         if not self._ensure_master_admin_unlocked("импорта тестового Excel Компьютеров"):
@@ -2397,6 +2456,13 @@ class SettingsDialog(QDialog):
             except Exception:
                 pass
             self._update_worker.wait(1200)
+        if self._conn_test_worker is not None and self._conn_test_worker.isRunning():
+            self._conn_test_worker.cancel()
+            try:
+                self._conn_test_worker.progress.disconnect()
+                self._conn_test_worker.finished_result.disconnect()
+            except Exception:
+                pass
         return True
 
     def reject(self) -> None:
