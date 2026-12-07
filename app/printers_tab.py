@@ -2032,10 +2032,12 @@ class PrintersTab(QWidget):
 
 
 class PrintersSearchTab(QWidget):
-    """Independent Search Tab strictly for Equipment / Printers («Поиск: Принтеры»)."""
+    """Unified Equipment Search Tab («Поиск: Техника»: Принтеры + Компьютеры)."""
 
     record_edited = Signal(dict)
     record_deleted = Signal(dict)
+    computer_record_edited = Signal(dict)
+    computer_record_deleted = Signal(dict)
     status_message = Signal(str)
     selection_summary_changed = Signal(int, int)
 
@@ -2117,9 +2119,15 @@ class PrintersSearchTab(QWidget):
         self.search_edit.setFixedHeight(28)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText(
-            "Поиск по базе принтеров и техники: S/n, клиент, квитанция а00..., модель, работа или дата..."
+            "Поиск по всей технике (Принтеры + Компьютеры): S/n, клиент, квитанция а00..., модель, работа или дата..."
         )
         self.search_edit.textChanged.connect(lambda _: self._debounce.start())
+
+        self.source_combo = UnifiedSelectBox(min_width=116, accent_hex="#2874A6")
+        self.source_combo.addItem("Вся техника", "all")
+        self.source_combo.addItem("Принтеры", "printers")
+        self.source_combo.addItem("Компьютеры", "computers")
+        self.source_combo.currentIndexChanged.connect(self.run_search)
 
         self.sheet_combo = UnifiedSelectBox(min_width=105, accent_hex="#2874A6")
         self.sheet_combo.currentIndexChanged.connect(self.run_search)
@@ -2136,6 +2144,8 @@ class PrintersSearchTab(QWidget):
         btn_print.clicked.connect(self._print_results)
 
         row.addWidget(self.search_edit, 1)
+        row.addWidget(QLabel("Раздел:"))
+        row.addWidget(self.source_combo)
         row.addWidget(QLabel("Лист:"))
         row.addWidget(self.sheet_combo)
         row.addWidget(QLabel("Мастер:"))
@@ -2193,8 +2203,11 @@ class PrintersSearchTab(QWidget):
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         self.sheet_combo.addItem("Все листы", "")
-        for s in self.cache_db.get_printer_distinct_sheets():
-            self.sheet_combo.addItem(s, s)
+        seen_sh = set()
+        for s in list(self.cache_db.get_printer_distinct_sheets()) + list(self.cache_db.get_computer_distinct_sheets()):
+            if s and s not in seen_sh:
+                seen_sh.add(s)
+                self.sheet_combo.addItem(s, s)
         idx = self.sheet_combo.findData(cur_sh)
         self.sheet_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.sheet_combo.blockSignals(False)
@@ -2203,14 +2216,18 @@ class PrintersSearchTab(QWidget):
         self.master_combo.blockSignals(True)
         self.master_combo.clear()
         self.master_combo.addItem("Все мастера", "")
-        for m in list(self.config.get("masters") or []):
-            self.master_combo.addItem(m, m)
+        seen_m = set()
+        for m in list(self.config.get("masters") or []) + list(self.config.get("external_masters") or []):
+            if m and m not in seen_m:
+                seen_m.add(m)
+                self.master_combo.addItem(m, m)
         idx_m = self.master_combo.findData(cur_m)
         self.master_combo.setCurrentIndex(idx_m if idx_m >= 0 else 0)
         self.master_combo.blockSignals(False)
 
     def search_serial(self, serial: str) -> None:
         self.ensure_loaded()
+        self.source_combo.setCurrentIndex(0)
         self.sheet_combo.setCurrentIndex(0)
         self.master_combo.setCurrentIndex(0)
         self.chk_only_comments.setChecked(False)
@@ -2218,24 +2235,63 @@ class PrintersSearchTab(QWidget):
         self.run_search()
 
     def run_search(self) -> None:
-        rows, total = self.cache_db.search_printer_records(
-            query=self.search_edit.text(),
-            sheet_name=str(self.sheet_combo.currentData() or ""),
-            master_filter=str(self.master_combo.currentData() or ""),
-            only_comments=self.chk_only_comments.isChecked(),
-            limit=1500,
-        )
+        src = str(self.source_combo.currentData() or "all")
+        q = self.search_edit.text()
+        sh = str(self.sheet_combo.currentData() or "")
+        mf = str(self.master_combo.currentData() or "")
+        only_c = self.chk_only_comments.isChecked()
+
+        merged: List[Dict[str, Any]] = []
+        total = 0
+
+        if src in ("all", "printers"):
+            p_rows, p_tot = self.cache_db.search_printer_records(
+                query=q, sheet_name=sh, master_filter=mf, only_comments=only_c, limit=1200
+            )
+            total += p_tot
+            for r in p_rows:
+                rr = dict(r)
+                rr["_source"] = "printers"
+                merged.append(rr)
+
+        if src in ("all", "computers"):
+            c_rows, c_tot = self.cache_db.search_computer_records(
+                query=q, sheet_name=sh, master_filter=mf, only_comments=only_c, limit=1200
+            )
+            total += c_tot
+            for r in c_rows:
+                rr = dict(r)
+                rr["_source"] = "computers"
+                rr["_orig_sheet_name"] = str(r.get("sheet_name") or "")
+                rr["sheet_name"] = f"ПК · {r.get('sheet_name') or 'Компьютеры'}"
+                rr["counter"] = str(r.get("dev_type") or "ПК")
+                em = str(r.get("ext_master") or "").strip()
+                ep = max(0, int(r.get("ext_payout") or 0))
+                if em:
+                    m_base = str(r.get("master") or "").strip()
+                    p_tag = f" (−{ep}₽)" if ep > 0 else ""
+                    rr["master"] = f"{m_base} + {em}{p_tag}" if m_base else f"{em}{p_tag}"
+                if not str(rr.get("cost") or "").strip() and int(r.get("total_rub") or 0) > 0:
+                    rr["cost"] = str(int(r["total_rub"]))
+                merged.append(rr)
+
+        if src == "all" and merged:
+            merged.sort(key=lambda x: (date_sort_key(str(x.get("date_str") or "")), int(x.get("row_num") or 0), int(x.get("id") or 0)))
+            if len(merged) > 1500:
+                merged = merged[-1500:]
+
         self._custom_gap_rows.clear()
-        self.model.set_rows(rows)
+        self.model.set_rows(merged)
         self._apply_row_heights()
-        if rows:
+        if merged:
             QTimer.singleShot(25, self.table.scrollToBottom)
-        if total > len(rows):
+        scope_lbl = {"all": "Техника (Принтеры + ПК)", "printers": "Принтеры", "computers": "Компьютеры"}.get(src, "Техника")
+        if total > len(merged):
             self.status_message.emit(
-                f"Принтеры: показано последних {len(rows)} из {total:,} найденных".replace(",", " ")
+                f"{scope_lbl}: показано последних {len(merged)} из {total:,} найденных".replace(",", " ")
             )
         else:
-            self.status_message.emit(f"Принтеры: найдено записей {total:,}".replace(",", " "))
+            self.status_message.emit(f"{scope_lbl}: найдено записей {total:,}".replace(",", " "))
 
     def _emit_selection_summary(self) -> None:
         recs = self._selected_records()
@@ -2291,6 +2347,17 @@ class PrintersSearchTab(QWidget):
 
     def _open_info_for(self, rec: Dict[str, Any]) -> None:
         can_edit = not bool(rec.get("is_archive"))
+        if rec.get("_source") == "computers":
+            from app.computers_tab import ComputerInfoDialog
+            clean_rec = self.cache_db.get_computer_record_by_id(int(rec.get("id") or 0)) or dict(rec)
+            if rec.get("_orig_sheet_name"):
+                clean_rec["sheet_name"] = rec["_orig_sheet_name"]
+            dlg = ComputerInfoDialog(clean_rec, self.config, self.cache_db, can_edit=can_edit, parent=self)
+            dlg.show_serial_history_requested.connect(self.search_serial)
+            dlg.record_edited.connect(self.computer_record_edited.emit)
+            dlg.delete_requested.connect(self.computer_record_deleted.emit)
+            dlg.exec()
+            return
         dlg = PrinterInfoDialog(rec, self.config, self.cache_db, can_edit=can_edit, parent=self)
         dlg.show_serial_history_requested.connect(self.search_serial)
         dlg.record_edited.connect(self.record_edited.emit)

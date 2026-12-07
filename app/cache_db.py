@@ -3781,12 +3781,12 @@ class CacheDB:
 
             conn.execute(
                 """
-                INSERT INTO sync_meta (file_id, sheet_name, is_archive, row_count, synced_at)
+                INSERT INTO sync_meta (file_id, sheet_name, is_archive, row_count, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(file_id, sheet_name) DO UPDATE SET
                     is_archive = excluded.is_archive,
                     row_count = excluded.row_count,
-                    synced_at = excluded.synced_at
+                    updated_at = excluded.updated_at
                 """,
                 (file_id, sheet_name, 1 if is_archive else 0, len(rows_to_insert), now_str),
             )

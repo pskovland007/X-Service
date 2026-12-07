@@ -892,3 +892,319 @@ def build_printer_report_print_html(
   </table>
 </body>
 </html>"""
+
+
+# ==================== COMPUTERS & ELECTRONICS REPORTS + DEDUP ====================
+def _dedup_signature(rec: Dict[str, Any]) -> Tuple[str, str, str]:
+    ymd = extract_record_ymd(rec)
+    d_key = f"{ymd[0]:04d}-{ymd[1]:02d}-{ymd[2]:02d}" if ymd else ""
+    sn = str(rec.get("serial") or "").strip().lower()
+    if sn and len(sn) >= 4:
+        return (d_key, "sn", sn)
+    cl = str(rec.get("client") or "").strip().lower()
+    dev = _normalize_device_name(rec.get("device")).lower()
+    return (d_key, cl, dev)
+
+
+def filter_out_migrated_computer_records(
+    printer_records: List[Dict[str, Any]],
+    computer_records: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not computer_records:
+        return list(printer_records)
+    comp_sigs: Counter = Counter()
+    for cr in computer_records:
+        sig = _dedup_signature(cr)
+        if sig[0] and (sig[2] or sig[1]):
+            comp_sigs[sig] += 1
+    if not comp_sigs:
+        return list(printer_records)
+
+    filtered: List[Dict[str, Any]] = []
+    for pr in printer_records:
+        sig = _dedup_signature(pr)
+        if sig in comp_sigs and comp_sigs[sig] > 0:
+            comp_sigs[sig] -= 1
+            continue
+        filtered.append(pr)
+    return filtered
+
+
+def _parse_comp_money(raw: Any) -> int:
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    tot = 0
+    for part in s.replace(",", ".").split("+"):
+        m = re.search(r"\d+(?:\.\d+)?", part)
+        if m:
+            try:
+                tot += int(round(float(m.group(0))))
+            except ValueError:
+                pass
+    return max(0, tot)
+
+
+def compute_computer_report(
+    records: List[Dict[str, Any]],
+    mode: str = "month",
+    year: int = 2026,
+    month: int = 11,
+) -> Dict[str, Any]:
+    is_year_mode = mode == "year"
+    target_year = int(year)
+    target_month = max(1, min(12, int(month)))
+
+    total_done = 0
+    total_gross_rub = 0
+    total_ext_payout_rub = 0
+    total_our_rev_rub = 0
+    ext_jobs_count = 0
+
+    active_days = set()
+    unique_serials = set()
+    types_counter: Counter = Counter()
+    works_counter: Counter = Counter()
+    clients_counter: Counter = Counter()
+    masters_map: Dict[str, Dict[str, Any]] = {}
+    ext_masters_map: Dict[str, Dict[str, Any]] = {}
+
+    if is_year_mode:
+        timeline = [
+            {
+                "key": m_idx,
+                "label": MONTH_SHORT_RU[m_idx - 1],
+                "full_label": MONTH_NAMES_RU[m_idx - 1],
+                "total": 0,
+                "gross_rub": 0,
+                "payout_rub": 0,
+                "our_rub": 0,
+                "to_count": 0,
+                "repairs": 0,
+            }
+            for m_idx in range(1, 13)
+        ]
+    else:
+        days_in_month = calendar.monthrange(target_year, target_month)[1]
+        timeline = [
+            {
+                "key": d_idx,
+                "label": str(d_idx),
+                "full_label": f"{d_idx:02d}.{target_month:02d}.{target_year}",
+                "total": 0,
+                "gross_rub": 0,
+                "payout_rub": 0,
+                "our_rub": 0,
+                "to_count": 0,
+                "repairs": 0,
+            }
+            for d_idx in range(1, days_in_month + 1)
+        ]
+
+    for rec in records:
+        ymd = extract_record_ymd(rec)
+        if not ymd:
+            continue
+        ry, rm, rd = ymd
+        if ry != target_year:
+            continue
+        if (not is_year_mode) and rm != target_month:
+            continue
+
+        work_str = str(rec.get("work") or "").strip()
+        dev_str = _normalize_device_name(rec.get("device"))
+        dev_type = str(rec.get("dev_type") or "").strip() or "Прочая электроника"
+        if not (work_str or dev_str):
+            continue
+
+        gross = int(rec.get("total_rub") or 0)
+        if gross <= 0:
+            gross = _parse_comp_money(rec.get("cost"))
+        ext_m = str(rec.get("ext_master") or "").strip()
+        ext_pay = max(0, int(rec.get("ext_payout") or 0)) if ext_m else 0
+        our_net = max(0, gross - ext_pay) if gross > 0 else 0
+
+        total_done += 1
+        total_gross_rub += gross
+        total_ext_payout_rub += ext_pay
+        total_our_rev_rub += our_net
+        if ext_m or ext_pay > 0:
+            ext_jobs_count += 1
+
+        active_days.add((ry, rm, rd))
+        sn = str(rec.get("serial") or "").strip().lower()
+        if sn:
+            unique_serials.add(sn)
+
+        types_counter[dev_type] += 1
+        for wt in _extract_work_tokens(work_str):
+            works_counter[wt] += 1
+
+        cl_raw = str(rec.get("client") or "").strip()
+        if cl_raw:
+            clients_counter["Физ. лицо" if is_individual_client(cl_raw) else cl_raw] += 1
+
+        for m_name in normalize_printer_masters(rec.get("master")):
+            m_ent = masters_map.get(m_name)
+            if m_ent is None:
+                m_ent = {"total": 0, "gross_rub": 0, "payout_rub": 0, "our_rub": 0, "days": set()}
+                masters_map[m_name] = m_ent
+            m_ent["total"] += 1
+            m_ent["gross_rub"] += gross
+            m_ent["payout_rub"] += ext_pay
+            m_ent["our_rub"] += our_net
+            m_ent["days"].add((ry, rm, rd))
+
+        if ext_m or ext_pay > 0:
+            ek = ext_m or "Сторонний мастер"
+            em_ent = ext_masters_map.get(ek)
+            if em_ent is None:
+                em_ent = {"master": ek, "jobs": 0, "gross_rub": 0, "payout_rub": 0, "our_rub": 0}
+                ext_masters_map[ek] = em_ent
+            em_ent["jobs"] += 1
+            em_ent["gross_rub"] += gross
+            em_ent["payout_rub"] += ext_pay
+            em_ent["our_rub"] += our_net
+
+        bucket_idx = (rm - 1) if is_year_mode else (rd - 1)
+        if 0 <= bucket_idx < len(timeline):
+            b = timeline[bucket_idx]
+            b["total"] += 1
+            b["gross_rub"] += gross
+            b["payout_rub"] += ext_pay
+            b["our_rub"] += our_net
+
+    by_master = []
+    denom = sum(v["total"] for v in masters_map.values()) or total_done
+    for m_name, vals in masters_map.items():
+        share = round((vals["total"] / denom) * 100.0, 1) if denom > 0 else 0.0
+        m_days = len(vals["days"])
+        m_avg = round(vals["total"] / m_days, 1) if m_days > 0 else 0.0
+        by_master.append(
+            {
+                "master": m_name,
+                "total": vals["total"],
+                "gross_rub": vals["gross_rub"],
+                "payout_rub": vals["payout_rub"],
+                "our_rub": vals["our_rub"],
+                "avg_per_day": m_avg,
+                "share_pct": share,
+            }
+        )
+    by_master.sort(key=lambda x: (-x["total"], x["master"].lower()))
+
+    ext_payouts = sorted(ext_masters_map.values(), key=lambda x: (-x["payout_rub"], -x["jobs"], x["master"].lower()))
+
+    days_cnt = len(active_days)
+    avg_per_day = round(total_done / days_cnt, 1) if days_cnt > 0 else 0.0
+    period_title = (
+        f"Годовой отчёт: Компьютеры и электроника за {target_year} год"
+        if is_year_mode
+        else f"Месячный отчёт: Компьютеры и электроника — {MONTH_NAMES_RU[target_month - 1]} {target_year}"
+    )
+
+    return {
+        "section": "computers",
+        "mode": "year" if is_year_mode else "month",
+        "year": target_year,
+        "month": target_month,
+        "period_title": period_title,
+        "total_done": total_done,
+        "total_gross_rub": total_gross_rub,
+        "total_ext_payout_rub": total_ext_payout_rub,
+        "total_our_rev_rub": total_our_rev_rub,
+        "ext_jobs_count": ext_jobs_count,
+        "unique_serials": len(unique_serials),
+        "unique_clients": len(clients_counter),
+        "active_days": days_cnt,
+        "avg_per_day": avg_per_day,
+        "by_master": by_master,
+        "ext_payouts": ext_payouts,
+        "timeline": timeline,
+        "top_types": [{"name": k, "count": v} for k, v in types_counter.most_common(15)],
+        "top_works": [{"name": k, "count": v} for k, v in works_counter.most_common(15)],
+        "top_clients": [{"name": k, "count": v} for k, v in clients_counter.most_common(15)],
+    }
+
+
+def build_computer_report_print_html(
+    report: Dict[str, Any],
+    org_name: str = "ЭКСЕЛЕНТ-ПСКОВ",
+) -> str:
+    today_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    fmt = lambda n: f"{int(n or 0):,} ₽".replace(",", " ")
+
+    m_rows = []
+    for m in report.get("by_master") or []:
+        m_rows.append(
+            f"<tr><td><b>{escape(str(m['master']))}</b></td>"
+            f"<td style='text-align:center;'><b>{m['total']}</b></td>"
+            f"<td style='text-align:right;'>{fmt(m['gross_rub'])}</td>"
+            f"<td style='text-align:right;color:#B03A2E;'>{fmt(m['payout_rub'])}</td>"
+            f"<td style='text-align:right;color:#145A32;'><b>{fmt(m['our_rub'])}</b></td>"
+            f"<td style='text-align:center;'>{m['share_pct']:.1f}%</td></tr>"
+        )
+
+    ext_rows = []
+    for e in report.get("ext_payouts") or []:
+        ext_rows.append(
+            f"<tr><td><b>{escape(str(e['master']))}</b></td>"
+            f"<td style='text-align:center;'>{e['jobs']}</td>"
+            f"<td style='text-align:right;'>{fmt(e['gross_rub'])}</td>"
+            f"<td style='text-align:right;color:#B03A2E;'><b>{fmt(e['payout_rub'])}</b></td>"
+            f"<td style='text-align:right;color:#145A32;'>{fmt(e['our_rub'])}</td></tr>"
+        )
+    ext_section = ""
+    if ext_rows:
+        ext_section = (
+            "<h3>Сверка к выплате сторонним мастерам (2-й мастер)</h3>"
+            "<table><thead><tr><th>2-й мастер</th><th>Заказов</th><th style='text-align:right;'>Итого клиенту</th>"
+            "<th style='text-align:right;'>К выплате мастеру</th><th style='text-align:right;'>Наша выручка</th></tr></thead>"
+            f"<tbody>{''.join(ext_rows)}</tbody></table>"
+        )
+
+    mo_section = ""
+    if report.get("mode") == "year":
+        tl_rows = []
+        for b in report.get("timeline") or []:
+            tl_rows.append(
+                f"<tr><td>{escape(str(b['full_label']))}</td>"
+                f"<td style='text-align:center;'>{b['total']}</td>"
+                f"<td style='text-align:right;'>{fmt(b['gross_rub'])}</td>"
+                f"<td style='text-align:right;color:#B03A2E;'>{fmt(b['payout_rub'])}</td>"
+                f"<td style='text-align:right;color:#145A32;'><b>{fmt(b['our_rub'])}</b></td></tr>"
+            )
+        mo_section = (
+            "<h3>Разбивка по месяцам</h3>"
+            "<table><thead><tr><th>Месяц</th><th>Ремонтов</th><th style='text-align:right;'>Итого</th>"
+            "<th style='text-align:right;'>2-му мастеру</th><th style='text-align:right;'>Наша выручка</th></tr></thead>"
+            f"<tbody>{''.join(tl_rows)}</tbody></table>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body {{ font-family: 'Segoe UI', Arial, sans-serif; font-size: 9pt; color: #1C2833; }}
+h2 {{ margin: 0 0 4px 0; color: #7E5109; }}
+h3 {{ margin: 14px 0 6px 0; color: #145A32; font-size: 10.5pt; }}
+.sub {{ color: #566573; margin-bottom: 10px; }}
+.kpi {{ width: 100%; border-collapse: separate; border-spacing: 6px; margin-bottom: 10px; }}
+.kpi td {{ background: #FBF7F0; border: 1px solid #E5D4C0; border-radius: 6px; padding: 8px; text-align: center; }}
+table {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; }}
+th {{ background: #935116; color: #FFFFFF; padding: 5px; border: 1px solid #B9770E; text-align: left; }}
+td {{ padding: 5px; border: 1px solid #E5D4C0; }}
+</style></head><body>
+<h2>{escape(org_name)} — {escape(str(report.get('period_title') or ''))}</h2>
+<div class="sub">Сформировано: {today_str}  •  Клиентов: {report.get('unique_clients', 0)}  •  Раб. дней: {report.get('active_days', 0)}</div>
+<table class="kpi"><tr>
+<td><div>Всего ремонтов</div><div style="font-size:14pt;font-weight:700;">{report.get('total_done', 0)}</div></td>
+<td><div>Выручка (Итого)</div><div style="font-size:14pt;font-weight:700;">{fmt(report.get('total_gross_rub', 0))}</div></td>
+<td><div>Выплаты 2-му мастеру</div><div style="font-size:14pt;font-weight:700;color:#B03A2E;">{fmt(report.get('total_ext_payout_rub', 0))}</div></td>
+<td><div>Наша выручка</div><div style="font-size:14pt;font-weight:700;color:#145A32;">{fmt(report.get('total_our_rev_rub', 0))}</div></td>
+</tr></table>
+{ext_section}
+<h3>Итоги по мастерам</h3>
+<table><thead><tr><th>Мастер</th><th>Ремонтов</th><th style='text-align:right;'>Итого</th>
+<th style='text-align:right;'>Отдать 2-му</th><th style='text-align:right;'>Наша выручка</th><th>Доля</th></tr></thead>
+<tbody>{''.join(m_rows)}</tbody></table>
+{mo_section}
+</body></html>"""

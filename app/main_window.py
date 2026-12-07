@@ -47,6 +47,7 @@ from app.employee_tab import EmployeeTab, _norm_org_key
 from app.logger import get_logger
 from app.paths import get_app_dir, get_chat_sound_wav, get_icon_ico, get_icon_png, get_typo_sound_wav
 from app.price_tab import PriceTab
+from app.computers_tab import ComputersTab
 from app.printers_tab import PrintersSearchTab, PrintersTab
 from app.reports_tab import ReportsTab
 from app.typo_data import TYPO_STATUS_LABELS
@@ -362,7 +363,10 @@ class SyncWorker(QThread):
             prn_tbl = self.config.get_printers_table()
             if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
                 prn_tbl = None
-            if not tables and not prn_tbl and not sys_tbl:
+            comp_tbl = self.config.get_computers_table()
+            if comp_tbl and str(comp_tbl.get("spreadsheet_id") or "") == "LOCAL_COMPUTERS_TEST":
+                comp_tbl = None
+            if not tables and not prn_tbl and not comp_tbl and not sys_tbl:
                 self.finished_ok.emit("Подключите Google Таблицу в Настройках", True, {"changed": set(), "flushed": set(), "synced": set(), "typo": False})
                 return
 
@@ -379,6 +383,7 @@ class SyncWorker(QThread):
 
             active_year = str(self.config.get("active_year", "2027"))
             prn_active_sheet = self.config.get_printers_active_sheet()
+            comp_active_sheet = self.config.get_computers_active_sheet()
             main_tbl = self.config.get_main_table()
             typo_synced = False
             price_synced = False
@@ -395,6 +400,10 @@ class SyncWorker(QThread):
                             prn_tbl = None
                         active_year = str(self.config.get("active_year", "2027"))
                         prn_active_sheet = self.config.get_printers_active_sheet()
+                        comp_tbl = self.config.get_computers_table()
+                        if comp_tbl and str(comp_tbl.get("spreadsheet_id") or "") == "LOCAL_COMPUTERS_TEST":
+                            comp_tbl = None
+                        comp_active_sheet = self.config.get_computers_active_sheet()
                 except Exception:
                     pass
                 self.sheets.sync_shared_lists(main_tbl, push_local=False)
@@ -458,11 +467,19 @@ class SyncWorker(QThread):
                 prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, prn_active_sheet)
                 synced_ids.add(prn_tbl["spreadsheet_id"])
 
+            comp_total = 0
+            if comp_tbl and (not self.target_file_id or self.target_file_id == comp_tbl["spreadsheet_id"]):
+                self.progress.emit(f"Проверка ПК «{comp_tbl['name']}» ({comp_active_sheet})...")
+                comp_total = self.sheets.sync_computer_active_sheet(comp_tbl, self.cache_db, comp_active_sheet)
+                synced_ids.add(comp_tbl["spreadsheet_id"])
+
             changed_ids = set(self.sheets.last_changed_file_ids)
             if not changed_ids and flushed == 0:
                 msg = "Актуально — изменений нет"
             else:
-                prn_note = f", техника: {prn_total}" if (prn_tbl and prn_tbl["spreadsheet_id"] in synced_ids) else ""
+                prn_note = f", принтеры: {prn_total}" if (prn_tbl and prn_tbl["spreadsheet_id"] in synced_ids) else ""
+                if comp_tbl and comp_tbl["spreadsheet_id"] in synced_ids:
+                    prn_note += f", ПК: {comp_total}"
                 if flushed > 0:
                     msg = f"Отправлено: {flushed}, обновлено ({active_year}): {active_total}{prn_note}"
                 else:
@@ -1149,6 +1166,7 @@ class MainWindow(QMainWindow):
         self.employee_tabs: Dict[str, EmployeeTab] = {}
         self.local_tabs: Dict[str, Any] = {}
         self.printers_tab: Optional[PrintersTab] = None
+        self.computers_tab: Optional[ComputersTab] = None
         self._workers: List[QThread] = []
         self._sync_busy: bool = False
         self._resync_flush_needed: bool = False
@@ -1536,6 +1554,8 @@ class MainWindow(QMainWindow):
         self.printers_search_tab = PrintersSearchTab(self.config, self.cache_db)
         self.printers_search_tab.record_edited.connect(self._on_printer_search_record_edited)
         self.printers_search_tab.record_deleted.connect(self._on_printer_search_record_deleted)
+        self.printers_search_tab.computer_record_edited.connect(self._on_computer_search_record_edited)
+        self.printers_search_tab.computer_record_deleted.connect(self._on_computer_search_record_deleted)
         self.printers_search_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 6500))
         self.printers_search_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
 
@@ -1908,8 +1928,10 @@ class MainWindow(QMainWindow):
     def _has_google_connection_configured(self) -> bool:
         prn = self.config.get_printers_table()
         has_prn_cloud = bool(prn and str(prn.get("spreadsheet_id") or "") != "LOCAL_PRINTERS_TEST")
+        comp = self.config.get_computers_table()
+        has_comp_cloud = bool(comp and str(comp.get("spreadsheet_id") or "") != "LOCAL_COMPUTERS_TEST")
         has_sys = bool(self.config.get_system_table())
-        return bool((self.config.get_tables() or has_prn_cloud or has_sys) and self.config.resolve_credentials_path().exists())
+        return bool((self.config.get_tables() or has_prn_cloud or has_comp_cloud or has_sys) and self.config.resolve_credentials_path().exists())
 
     def _startup_lazy_sync(self) -> None:
         if not self._has_google_connection_configured():
@@ -1924,6 +1946,12 @@ class MainWindow(QMainWindow):
         elif cur_w is self.printers_tab and self.printers_tab is not None:
             sid = str(self.printers_tab.table_cfg.get("spreadsheet_id") or "")
             if sid and sid != "LOCAL_PRINTERS_TEST":
+                self._start_sync(target_file_id=sid, silent=True, include_shared=True)
+            elif self.cache_db.count_pending_ops() > 0:
+                self._start_sync(only_flush_queue=True, silent=True)
+        elif cur_w is self.computers_tab and self.computers_tab is not None:
+            sid = str(self.computers_tab.table_cfg.get("spreadsheet_id") or "")
+            if sid and sid != "LOCAL_COMPUTERS_TEST":
                 self._start_sync(target_file_id=sid, silent=True, include_shared=True)
             elif self.cache_db.count_pending_ops() > 0:
                 self._start_sync(only_flush_queue=True, silent=True)
@@ -1960,6 +1988,12 @@ class MainWindow(QMainWindow):
                 w.reload_autocomplete()
             w.refresh_sheet_combo()
             w.reload_table(scroll_to_bottom=False)
+        elif w is self.computers_tab and self.computers_tab is not None:
+            if key in self._catalogs_dirty_tabs:
+                self._catalogs_dirty_tabs.discard(key)
+                w.reload_autocomplete()
+            w.refresh_sheet_combo()
+            w.reload_table(scroll_to_bottom=False)
 
     def _maybe_lazy_sync_tab(self, w: Optional[QWidget]) -> None:
         if w is None or str(self.config.get("sync_mode", "lazy") or "lazy") != "lazy":
@@ -1972,6 +2006,10 @@ class MainWindow(QMainWindow):
         elif w is self.printers_tab and self.printers_tab is not None:
             cand = str(self.printers_tab.table_cfg.get("spreadsheet_id") or "")
             if cand and cand != "LOCAL_PRINTERS_TEST":
+                sid = cand
+        elif w is self.computers_tab and self.computers_tab is not None:
+            cand = str(self.computers_tab.table_cfg.get("spreadsheet_id") or "")
+            if cand and cand != "LOCAL_COMPUTERS_TEST":
                 sid = cand
         if not sid:
             return
@@ -1986,6 +2024,9 @@ class MainWindow(QMainWindow):
         if w is self.printers_tab and self.printers_tab is not None:
             p = getattr(self.printers_tab, "palette_cfg", {}) or {}
             return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#2874A6")
+        if w is self.computers_tab and self.computers_tab is not None:
+            p = getattr(self.computers_tab, "palette_cfg", {}) or {}
+            return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#B9770E")
         if w in self.local_tabs.values():
             p = getattr(w, "palette_cfg", {}) or {}
             return str(p.get("bg") or "#FFFFFF"), str(p.get("accent") or "#198744")
@@ -2126,15 +2167,20 @@ class MainWindow(QMainWindow):
             self.printers_tab.deleteLater()
             self.printers_tab = None
 
+        if self.computers_tab is not None:
+            self.computers_tab.deleteLater()
+            self.computers_tab = None
+
         for old_loc in self.local_tabs.values():
             old_loc.deleteLater()
         self.local_tabs.clear()
 
         tables = self.config.get_tables()
         prn_tbl = self.config.get_printers_table()
+        comp_tbl = self.config.get_computers_table()
         sys_tbl = self.config.get_system_table()
         local_files = self.config.get_local_files()
-        has_any_online = bool(tables or prn_tbl or sys_tbl)
+        has_any_online = bool(tables or prn_tbl or comp_tbl or sys_tbl)
         self.setup_banner.setVisible(
             (not has_any_online and not local_files)
             or (has_any_online and not self.config.resolve_credentials_path().exists())
@@ -2173,7 +2219,7 @@ class MainWindow(QMainWindow):
             _add_left(self.search_page, "Поиск: Картриджи", icon=sc_icon)
 
         if self.config.is_tab_visible("search_printers"):
-            _add_left(self.printers_search_tab, "Поиск: Принтеры", icon=sp_icon)
+            _add_left(self.printers_search_tab, "Поиск: Техника", icon=sp_icon)
 
         for tbl in tables:
             sid = tbl["spreadsheet_id"]
@@ -2206,6 +2252,20 @@ class MainWindow(QMainWindow):
             self.printers_tab.data_changed.connect(self._on_printers_data_changed)
             self.printers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
             _add_left(self.printers_tab, prn_tbl["name"], icon=make_color_dot_icon(p_pal["dot"], size=11))
+
+        if comp_tbl and self.config.is_tab_visible("computers"):
+            c_pal = get_theme_palette(comp_tbl.get("theme", "peach"), comp_tbl.get("custom_color", ""))
+            self.computers_tab = ComputersTab(comp_tbl, self.config, self.cache_db)
+            self.computers_tab.request_flush_queue.connect(lambda: self._start_sync(only_flush_queue=True))
+            self.computers_tab.request_sync_computers.connect(
+                lambda sid=comp_tbl["spreadsheet_id"]: self._start_sync(target_file_id=sid)
+            )
+            self.computers_tab.request_push_lists.connect(self._push_lists_async)
+            self.computers_tab.request_serial_history.connect(self._jump_to_printer_serial_history)
+            self.computers_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
+            self.computers_tab.data_changed.connect(self._on_computers_data_changed)
+            self.computers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
+            _add_left(self.computers_tab, comp_tbl["name"], icon=make_color_dot_icon(c_pal["dot"], size=11))
 
         if local_files:
             from app.local_excel_tab import LocalExcelTab
@@ -2258,7 +2318,7 @@ class MainWindow(QMainWindow):
                     break
         if not restored:
             # Prefer first working journal tab if present, else first available tab
-            work_tabs = [w for w in self._left_widgets if isinstance(w, (EmployeeTab, PrintersTab))]
+            work_tabs = [w for w in self._left_widgets if isinstance(w, (EmployeeTab, PrintersTab, ComputersTab))]
             if work_tabs:
                 self._activate_tab_widget(work_tabs[0], persist=False)
             elif all_widgets:
@@ -2277,6 +2337,8 @@ class MainWindow(QMainWindow):
             return "search_printers"
         if self.printers_tab is not None and w is self.printers_tab:
             return "printers"
+        if self.computers_tab is not None and w is self.computers_tab:
+            return "computers"
         if w is self.typo_tab:
             return "typo"
         if w is self.price_tab:
@@ -2468,6 +2530,8 @@ class MainWindow(QMainWindow):
             parts.append("Локальный прайс")
         elif key == "printers" and self.printers_tab is not None and self.printers_tab._is_local_test():
             parts.append("Локальный тест (Excel)")
+        elif key == "computers" and self.computers_tab is not None and self.computers_tab._is_local_test():
+            parts.append("Локальный тест (Excel)")
         elif key.startswith("local:"):
             parts.append("Локальный файл (.xlsx)")
         elif key:
@@ -2508,6 +2572,8 @@ class MainWindow(QMainWindow):
         if master_added:
             if self.printers_tab is not None:
                 self.printers_tab.reload_autocomplete()
+            if self.computers_tab is not None:
+                self.computers_tab.reload_autocomplete()
             self._push_lists_async()
         self._lan_presence.update_identity(prof["user_name"], prof["user_avatar"])
         self._lan_chat.update_identity(prof["user_name"], prof["user_avatar"])
@@ -3693,7 +3759,9 @@ class MainWindow(QMainWindow):
             active_cart_ids = [str(t.get("spreadsheet_id") or "") for t in self.config.get_tables() if t.get("spreadsheet_id")]
             prn_t = self.config.get_printers_table()
             prn_id = str(prn_t.get("spreadsheet_id") or "") if prn_t else ""
-            self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id)
+            comp_t = self.config.get_computers_table()
+            comp_id = str(comp_t.get("spreadsheet_id") or "") if comp_t else ""
+            self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id, computers_file_id=comp_id)
         except Exception:
             pass
         self._rebuild_tabs()
@@ -3746,6 +3814,8 @@ class MainWindow(QMainWindow):
             tab.reload_autocomplete()
         if self.printers_tab is not None:
             self.printers_tab.reload_autocomplete()
+        if self.computers_tab is not None:
+            self.computers_tab.reload_autocomplete()
 
     def _on_typo_services_updated_from_settings(self) -> None:
         self.typo_tab.refresh_all()
@@ -3769,6 +3839,10 @@ class MainWindow(QMainWindow):
             self.printers_tab.reload_autocomplete()
             self.printers_tab.refresh_sheet_combo()
             self.printers_tab.reload_table(scroll_to_bottom=False)
+        if self.computers_tab is not None:
+            self.computers_tab.reload_autocomplete()
+            self.computers_tab.refresh_sheet_combo()
+            self.computers_tab.reload_table(scroll_to_bottom=False)
         self.printers_search_tab.refresh_filters()
         self.printers_search_tab.run_search()
         self._update_status_indicators()
@@ -3850,10 +3924,15 @@ class MainWindow(QMainWindow):
         ts_label = datetime.now().strftime("%d.%m %H:%M")
         prn_tbl_ts = self.config.get_printers_table()
         prn_sid_ts = str(prn_tbl_ts.get("spreadsheet_id") or "") if prn_tbl_ts else ""
+        comp_tbl_ts = self.config.get_computers_table()
+        comp_sid_ts = str(comp_tbl_ts.get("spreadsheet_id") or "") if comp_tbl_ts else ""
         for sid in synced_ids:
             self._last_file_sync_ts[sid] = now_ts
             if prn_sid_ts and sid == prn_sid_ts:
                 self.cache_db.set_tab_last_sync("printers", ts_label)
+                self.cache_db.set_tab_last_sync("search_printers", ts_label)
+            elif comp_sid_ts and sid == comp_sid_ts:
+                self.cache_db.set_tab_last_sync("computers", ts_label)
                 self.cache_db.set_tab_last_sync("search_printers", ts_label)
             else:
                 self.cache_db.set_tab_last_sync(sid, ts_label)
@@ -3876,6 +3955,8 @@ class MainWindow(QMainWindow):
         # Mark ONLY affected tabs as dirty; refresh ONLY the currently visible tab (zero background UI freezes!)
         prn_tbl = self.config.get_printers_table()
         prn_sid = str(prn_tbl.get("spreadsheet_id") or "") if prn_tbl else ""
+        comp_tbl = self.config.get_computers_table()
+        comp_sid = str(comp_tbl.get("spreadsheet_id") or "") if comp_tbl else ""
 
         for sid in touched_ids:
             if sid in self.employee_tabs:
@@ -3884,6 +3965,10 @@ class MainWindow(QMainWindow):
                 self._dirty_tabs.add("reports")
             elif prn_sid and sid == prn_sid:
                 self._dirty_tabs.add("printers")
+                self._dirty_tabs.add("search_printers")
+                self._dirty_tabs.add("reports")
+            elif comp_sid and sid == comp_sid:
+                self._dirty_tabs.add("computers")
                 self._dirty_tabs.add("search_printers")
                 self._dirty_tabs.add("reports")
 
@@ -3907,6 +3992,12 @@ class MainWindow(QMainWindow):
                 else:
                     self._catalogs_dirty_tabs.add("printers")
                     self._dirty_tabs.add("printers")
+            if self.computers_tab is not None:
+                if self.computers_tab is cur_w_now:
+                    self.computers_tab.reload_autocomplete()
+                else:
+                    self._catalogs_dirty_tabs.add("computers")
+                    self._dirty_tabs.add("computers")
             self._dirty_tabs.add("search_cartridges")
             self._dirty_tabs.add("search_printers")
         if typo_synced:
@@ -4022,7 +4113,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Поиск скрыт",
-                "Вкладка «Поиск: Принтеры» отключена в Настройках → Рабочее место.",
+                "Вкладка «Поиск: Техника» отключена в Настройках → Рабочее место.",
             )
             return
         self._activate_tab_widget(self.printers_search_tab, persist=True)
@@ -4091,6 +4182,71 @@ class MainWindow(QMainWindow):
                     payload={"row_num": int(snap["row_num"])},
                 )
         self._on_printers_data_changed()
+        self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_computers_data_changed(self) -> None:
+        cur = self.pages_stack.currentWidget()
+        if cur is self.printers_search_tab:
+            self.printers_search_tab.refresh_filters()
+            self.printers_search_tab.run_search()
+        else:
+            self._dirty_tabs.add("search_printers")
+        if cur is self.reports_tab:
+            self.reports_tab.refresh_if_unlocked()
+        else:
+            self._dirty_tabs.add("reports")
+        self._update_status_indicators()
+
+    def _on_computer_search_record_edited(self, updated: Dict[str, Any]) -> None:
+        if self.computers_tab is not None:
+            orig = self.cache_db.resolve_computer_record(
+                record_id=int(updated.get("id") or 0),
+                file_id=str(updated.get("file_id") or ""),
+                sheet_name=str(updated.get("sheet_name") or ""),
+                row_num=int(updated.get("row_num") or 0),
+            ) or dict(updated)
+            self.computers_tab._apply_record_edit(orig, updated)
+            return
+        rec_id = int(updated.get("id") or 0)
+        if rec_id <= 0:
+            return
+        updated["pending"] = True
+        actual_id = self.cache_db.update_computer_record_local(rec_id, updated)
+        if actual_id > 0:
+            rec_id = actual_id
+            updated["id"] = actual_id
+        self.cache_db.enqueue_op(
+            op_type="edit_computer_record",
+            file_id=str(updated.get("file_id") or ""),
+            file_name=str(updated.get("file_name") or "Компьютеры"),
+            sheet_name=str(updated.get("sheet_name") or self.config.get_computers_active_sheet()),
+            local_record_id=rec_id,
+            payload=updated,
+        )
+        self._on_computers_data_changed()
+        self._start_sync(only_flush_queue=True, silent=True)
+
+    def _on_computer_search_record_deleted(self, rec: Dict[str, Any]) -> None:
+        if self.computers_tab is not None:
+            self.computers_tab._delete_records([rec])
+            return
+        rec_id = int(rec.get("id") or 0)
+        if rec_id <= 0:
+            return
+        snap = self.cache_db.delete_local_computer_record(rec_id)
+        if snap:
+            if snap.get("pending"):
+                self.cache_db.remove_pending_ops_for_record(rec_id)
+            elif int(snap.get("row_num") or 0) >= 2:
+                self.cache_db.enqueue_op(
+                    op_type="delete_computer_record",
+                    file_id=str(snap.get("file_id") or ""),
+                    file_name=str(snap.get("file_name") or "Компьютеры"),
+                    sheet_name=str(snap.get("sheet_name") or self.config.get_computers_active_sheet()),
+                    local_record_id=rec_id,
+                    payload={"row_num": int(snap["row_num"])},
+                )
+        self._on_computers_data_changed()
         self._start_sync(only_flush_queue=True, silent=True)
 
     def _selected_search_records(self) -> List[Dict[str, Any]]:
@@ -4211,6 +4367,8 @@ class MainWindow(QMainWindow):
             tab.reload_table(scroll_to_bottom=False)
         if self.printers_tab is not None:
             self.printers_tab.reload_table(scroll_to_bottom=False)
+        if self.computers_tab is not None:
+            self.computers_tab.reload_table(scroll_to_bottom=False)
         self._dirty_tabs.update({"search_cartridges", "search_printers"})
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
@@ -4247,6 +4405,9 @@ class MainWindow(QMainWindow):
         prn = self.config.get_printers_table()
         if prn and str(prn.get("spreadsheet_id") or "") != "LOCAL_PRINTERS_TEST":
             known_ids.add(str(prn.get("spreadsheet_id") or ""))
+        comp = self.config.get_computers_table()
+        if comp and str(comp.get("spreadsheet_id") or "") != "LOCAL_COMPUTERS_TEST":
+            known_ids.add(str(comp.get("spreadsheet_id") or ""))
 
         added = False
         for raw_fid in (event_data.get("file_ids") or []):
@@ -4715,6 +4876,8 @@ class MainWindow(QMainWindow):
             tab.flush_ui_state()
         if self.printers_tab is not None:
             self.printers_tab.flush_ui_state()
+        if self.computers_tab is not None:
+            self.computers_tab.flush_ui_state()
         self.printers_search_tab.flush_ui_state()
         self.price_tab.flush_ui_state()
 

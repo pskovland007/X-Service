@@ -31,10 +31,13 @@ from app.config import AppConfig
 from app.reports_logic import (
     MONTH_NAMES_RU,
     available_report_years,
+    build_computer_report_print_html,
     build_printer_report_print_html,
     build_report_print_html,
     compute_cartridge_report,
+    compute_computer_report,
     compute_printer_report,
+    filter_out_migrated_computer_records,
 )
 from app.widgets import UnifiedSelectBox
 
@@ -364,12 +367,19 @@ class ReportsTab(QWidget):
         self.btn_sec_cart.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sec_cart.clicked.connect(lambda: self._set_section("cartridges"))
 
-        self.btn_sec_equip = QPushButton("Техника")
+        self.btn_sec_equip = QPushButton("Принтеры")
         self.btn_sec_equip.setCheckable(True)
         self.btn_sec_equip.setProperty("repSeg", True)
         self.btn_sec_equip.setFixedHeight(26)
         self.btn_sec_equip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sec_equip.clicked.connect(lambda: self._set_section("printers"))
+
+        self.btn_sec_comp = QPushButton("Компьютеры")
+        self.btn_sec_comp.setCheckable(True)
+        self.btn_sec_comp.setProperty("repSeg", True)
+        self.btn_sec_comp.setFixedHeight(26)
+        self.btn_sec_comp.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sec_comp.clicked.connect(lambda: self._set_section("computers"))
 
         self.btn_sec_client = QPushButton("По клиенту")
         self.btn_sec_client.setCheckable(True)
@@ -380,9 +390,11 @@ class ReportsTab(QWidget):
 
         self.section_group.addButton(self.btn_sec_cart)
         self.section_group.addButton(self.btn_sec_equip)
+        self.section_group.addButton(self.btn_sec_comp)
         self.section_group.addButton(self.btn_sec_client)
         sf_lay.addWidget(self.btn_sec_cart)
         sf_lay.addWidget(self.btn_sec_equip)
+        sf_lay.addWidget(self.btn_sec_comp)
         sf_lay.addWidget(self.btn_sec_client)
 
         # Period mode pills (Месячный / Годовой)
@@ -513,6 +525,33 @@ class ReportsTab(QWidget):
         masters_row.addWidget(m_tbl_card, 3)
         masters_row.addWidget(m_chart_card, 2)
         b_lay.addLayout(masters_row)
+
+        self.ext_payout_card = QFrame()
+        self.ext_payout_card.setObjectName("ReportCard")
+        ep_lay = QVBoxLayout(self.ext_payout_card)
+        ep_lay.setContentsMargins(12, 10, 12, 10)
+        ep_lay.setSpacing(6)
+        ep_hdr = QLabel("Сверка выплат сторонним мастерам (2-й мастер — вычет из нашей выручки)")
+        ep_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #922B21; background: transparent;")
+        ep_lay.addWidget(ep_hdr)
+
+        self.ext_payout_tbl = QTableWidget(0, 5)
+        self.ext_payout_tbl.setHorizontalHeaderLabels(
+            ["Сторонний мастер", "Заказов", "Сумма клиенту", "К выплате 2-му", "Наша выручка"]
+        )
+        self.ext_payout_tbl.verticalHeader().setVisible(False)
+        self.ext_payout_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.ext_payout_tbl.setAlternatingRowColors(True)
+        self.ext_payout_tbl.setMinimumHeight(105)
+        self.ext_payout_tbl.setMaximumHeight(200)
+        eph = self.ext_payout_tbl.horizontalHeader()
+        eph.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c, w in ((1, 80), (2, 120), (3, 130), (4, 120)):
+            eph.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+            self.ext_payout_tbl.setColumnWidth(c, w)
+        ep_lay.addWidget(self.ext_payout_tbl)
+        self.ext_payout_card.setVisible(False)
+        b_lay.addWidget(self.ext_payout_card)
 
         # Yearly Month-by-Month Breakdown Table (visible ONLY in Year mode)
         self.months_card = QFrame()
@@ -654,7 +693,7 @@ class ReportsTab(QWidget):
         self.refresh_controls_and_recalculate()
 
     def _set_section(self, section: str) -> None:
-        if section in ("printers", "client"):
+        if section in ("printers", "computers", "client"):
             sec = section
         else:
             sec = "cartridges"
@@ -671,6 +710,7 @@ class ReportsTab(QWidget):
         self.year_combo.setVisible(not is_client)
         self.file_combo.setVisible(self._section == "cartridges")
         self.btn_print_rep.setVisible(not is_client)
+        self.ext_payout_card.setVisible(self._section == "computers")
         self.body_stack.setCurrentIndex(1 if is_client else 0)
 
     def _set_mode(self, mode: str) -> None:
@@ -687,7 +727,12 @@ class ReportsTab(QWidget):
             return
 
         if self._section == "printers":
-            all_recs = self.cache_db.get_printer_records_for_reports()
+            all_recs = filter_out_migrated_computer_records(
+                self.cache_db.get_printer_records_for_reports(),
+                self.cache_db.get_computer_records_for_reports(),
+            )
+        elif self._section == "computers":
+            all_recs = self.cache_db.get_computer_records_for_reports()
         else:
             all_recs = self.cache_db.get_records_for_reports()
 
@@ -727,14 +772,25 @@ class ReportsTab(QWidget):
         month = int(self.month_combo.currentData() or datetime.now().month)
 
         if self._section == "printers":
-            records = (
-                preloaded_records
-                if preloaded_records is not None
-                else self.cache_db.get_printer_records_for_reports()
-            )
+            if preloaded_records is not None:
+                records = preloaded_records
+            else:
+                records = filter_out_migrated_computer_records(
+                    self.cache_db.get_printer_records_for_reports(),
+                    self.cache_db.get_computer_records_for_reports(),
+                )
             rep = compute_printer_report(records, mode=self._mode, year=year, month=month)
             self._last_report = rep
             self._render_printer_report(rep)
+        elif self._section == "computers":
+            records = (
+                preloaded_records
+                if preloaded_records is not None
+                else self.cache_db.get_computer_records_for_reports()
+            )
+            rep = compute_computer_report(records, mode=self._mode, year=year, month=month)
+            self._last_report = rep
+            self._render_computer_report(rep)
         else:
             file_id = str(self.file_combo.currentData() or "")
             records = (
@@ -901,6 +957,100 @@ class ReportsTab(QWidget):
         self.top2_tbl.setHorizontalHeaderLabels(["Вид работы", "Шт."])
         self._fill_top_table(self.top2_tbl, rep["top_works"])
 
+    def _render_computer_report(self, rep: Dict[str, Any]) -> None:
+        fmt_r = lambda n: f"{int(n or 0):,} ₽".replace(",", " ")
+        self.subtitle_lbl.setText(
+            f"{rep['period_title']}  •  Клиентов: {rep['unique_clients']}  •  Уник. S/n: {rep['unique_serials']}  •  В прибыль идёт (Итого − Отдать 2-му)"
+        )
+        tot = int(rep["total_done"])
+        gross = int(rep["total_gross_rub"])
+        payout = int(rep["total_ext_payout_rub"])
+        our = int(rep["total_our_rev_rub"])
+
+        self.kpi1_title.setText("РЕМОНТОВ ПК / ЭЛЕКТРОНИКИ")
+        self.kpi1_val.setText(f"{tot:,}".replace(",", " "))
+        self.kpi1_sub.setText(f"Ср./день: {rep['avg_per_day']}  •  С 2-м мастером: {rep['ext_jobs_count']}")
+
+        self.kpi2_title.setText("ВЫРУЧКА (ИТОГО)")
+        self.kpi2_val.setText(fmt_r(gross))
+        self.kpi2_sub.setText("Общая сумма по клиентам")
+
+        self.kpi3_title.setText("ОТДАТЬ 2-МУ МАСТЕРУ")
+        self.kpi3_val.setText(fmt_r(payout))
+        self.kpi3_sub.setText(f"Сторонних мастеров: {len(rep['ext_payouts'])}")
+
+        self.kpi4_title.setText("НАША ВЫРУЧКА (ЧИСТАЯ)")
+        self.kpi4_val.setText(fmt_r(our))
+        self.kpi4_sub.setText("Итого минус выплаты 2-му мастеру")
+
+        chart_title = (
+            f"Компьютеры — динамика по месяцам ({rep['year']} г.)"
+            if rep["mode"] == "year"
+            else f"Компьютеры — динамика по дням ({MONTH_NAMES_RU[rep['month'] - 1]} {rep['year']})"
+        )
+        self.timeline_chart.set_data(
+            rep["timeline"],
+            title=chart_title,
+            empty_text="За выбранный период ремонтов ПК не было",
+        )
+
+        self.masters_tbl.setHorizontalHeaderLabels(["Мастер", "Всего", "Итого", "2-му", "Наша", "Доля"])
+        masters = rep["by_master"]
+        self.masters_tbl.setRowCount(len(masters))
+        for r, m in enumerate(masters):
+            self.masters_tbl.setItem(r, 0, QTableWidgetItem(m["master"]))
+            self._set_center_cell(self.masters_tbl, r, 1, str(m["total"]), bold=True)
+            self._set_center_cell(self.masters_tbl, r, 2, fmt_r(m["gross_rub"]))
+            self._set_center_cell(self.masters_tbl, r, 3, fmt_r(m["payout_rub"]))
+            self._set_center_cell(self.masters_tbl, r, 4, fmt_r(m["our_rub"]), bold=True)
+            self._set_center_cell(self.masters_tbl, r, 5, f"{m['share_pct']:.1f}%")
+        self.masters_chart.set_data(masters)
+
+        self.ext_payout_card.setVisible(True)
+        exts = rep["ext_payouts"]
+        if exts:
+            self.ext_payout_tbl.setRowCount(len(exts) + 1)
+            for r, e in enumerate(exts):
+                self._set_left_bold(self.ext_payout_tbl, r, 0, e["master"])
+                self._set_center_cell(self.ext_payout_tbl, r, 1, str(e["jobs"]))
+                self._set_center_cell(self.ext_payout_tbl, r, 2, fmt_r(e["gross_rub"]))
+                self._set_center_cell(self.ext_payout_tbl, r, 3, fmt_r(e["payout_rub"]), bold=True)
+                self._set_center_cell(self.ext_payout_tbl, r, 4, fmt_r(e["our_rub"]))
+            r_t = len(exts)
+            self._set_left_bold(self.ext_payout_tbl, r_t, 0, "ИТОГО К ВЫПЛАТЕ")
+            self._set_center_cell(self.ext_payout_tbl, r_t, 1, str(rep["ext_jobs_count"]), bold=True)
+            self._set_center_cell(self.ext_payout_tbl, r_t, 2, fmt_r(sum(x["gross_rub"] for x in exts)), bold=True)
+            self._set_center_cell(self.ext_payout_tbl, r_t, 3, fmt_r(payout), bold=True)
+            self._set_center_cell(self.ext_payout_tbl, r_t, 4, fmt_r(sum(x["our_rub"] for x in exts)), bold=True)
+        else:
+            self.ext_payout_tbl.setRowCount(1)
+            self.ext_payout_tbl.setItem(0, 0, QTableWidgetItem("За выбранный период выплат сторонним мастерам нет"))
+            for c in range(1, 5):
+                self._set_center_cell(self.ext_payout_tbl, 0, c, "—")
+
+        if rep["mode"] == "year":
+            self.months_tbl.setHorizontalHeaderLabels(["Месяц", "Ремонтов", "Выплаты 2-му", "Наша выручка"])
+            tl = rep["timeline"]
+            self.months_tbl.setRowCount(len(tl) + 1)
+            for r, b in enumerate(tl):
+                self.months_tbl.setItem(r, 0, QTableWidgetItem(b["full_label"]))
+                self._set_center_cell(self.months_tbl, r, 1, str(b["total"]))
+                self._set_center_cell(self.months_tbl, r, 2, fmt_r(b["payout_rub"]))
+                self._set_center_cell(self.months_tbl, r, 3, fmt_r(b["our_rub"]), bold=True)
+            r_tot = len(tl)
+            self._set_left_bold(self.months_tbl, r_tot, 0, "ИТОГО ЗА ГОД")
+            self._set_center_cell(self.months_tbl, r_tot, 1, str(tot), bold=True)
+            self._set_center_cell(self.months_tbl, r_tot, 2, fmt_r(payout), bold=True)
+            self._set_center_cell(self.months_tbl, r_tot, 3, fmt_r(our), bold=True)
+
+        self.top1_hdr.setText("Топ типов электроники")
+        self.top1_tbl.setHorizontalHeaderLabels(["Тип", "Шт."])
+        self._fill_top_table(self.top1_tbl, rep["top_types"])
+
+        self.top2_hdr.setText("Топ выполненных работ ПК")
+        self.top2_tbl.setHorizontalHeaderLabels(["Вид работы", "Шт."])
+        self._fill_top_table(self.top2_tbl, rep["top_works"])
+
     @staticmethod
     def _set_center_cell(tbl: QTableWidget, row: int, col: int, text: str, bold: bool = False) -> None:
         it = QTableWidgetItem(text)
@@ -941,7 +1091,10 @@ class ReportsTab(QWidget):
 
         if self._section == "printers":
             html = build_printer_report_print_html(self._last_report, org_name=org_name)
-            pdf_name = f"Отчёт_Техника_X-Сервис_{period_tag}.pdf"
+            pdf_name = f"Отчёт_Принтеры_X-Сервис_{period_tag}.pdf"
+        elif self._section == "computers":
+            html = build_computer_report_print_html(self._last_report, org_name=org_name)
+            pdf_name = f"Отчёт_Компьютеры_X-Сервис_{period_tag}.pdf"
         else:
             scope_lbl = self.file_combo.currentText() or "Все файлы"
             html = build_report_print_html(self._last_report, org_name=org_name, scope_label=scope_lbl)

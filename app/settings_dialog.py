@@ -76,6 +76,8 @@ class ArchiveLoadWorker(QThread):
         force: bool = False,
         printers_table: Optional[Dict[str, Any]] = None,
         printers_active_sheet: str = "Принтеры",
+        computers_table: Optional[Dict[str, Any]] = None,
+        computers_active_sheet: str = "Компьютеры",
     ):
         super().__init__()
         self.sheets = sheets
@@ -85,6 +87,8 @@ class ArchiveLoadWorker(QThread):
         self.force = force
         self.printers_table = printers_table
         self.printers_active_sheet = str(printers_active_sheet or "Принтеры").strip() or "Принтеры"
+        self.computers_table = computers_table
+        self.computers_active_sheet = str(computers_active_sheet or "Компьютеры").strip() or "Компьютеры"
 
     def run(self) -> None:
         try:
@@ -113,6 +117,18 @@ class ArchiveLoadWorker(QThread):
                 )
                 grand_total += p_loaded
                 all_lines.extend(p_lines)
+            if self.computers_table and self.computers_table.get("spreadsheet_id") and self.computers_table.get("spreadsheet_id") != "LOCAL_COMPUTERS_TEST":
+                ctbl = self.computers_table
+                self.progress.emit(f"Подключение к таблице ПК «{ctbl['name']}»...")
+                c_loaded, c_lines = self.sheets.sync_computer_archives(
+                    ctbl,
+                    self.cache_db,
+                    active_sheet=self.computers_active_sheet,
+                    force=self.force,
+                    progress_cb=self.progress.emit,
+                )
+                grand_total += c_loaded
+                all_lines.extend(c_lines)
             self.finished_ok.emit(grand_total, all_lines)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -396,6 +412,7 @@ class SettingsDialog(QDialog):
         self.system_table_draft: Optional[Dict[str, Any]] = config.get_system_table()
         self.tables_draft: List[Dict[str, Any]] = config.get_tables()
         self.printers_draft: Optional[Dict[str, Any]] = config.get_printers_table()
+        self.computers_draft: Optional[Dict[str, Any]] = config.get_computers_table()
         self.local_files_draft: List[Dict[str, Any]] = config.get_local_files()
         self._master_admin_unlocked: bool = False
         self._hidden_tabs_draft: set = set(config.get_hidden_tabs())
@@ -515,22 +532,30 @@ class SettingsDialog(QDialog):
         self.year_edit.setFixedWidth(96)
         self.year_edit.setPlaceholderText("2023")
         self.printers_sheet_edit = QLineEdit(config.get_printers_active_sheet())
-        self.printers_sheet_edit.setFixedWidth(120)
+        self.printers_sheet_edit.setFixedWidth(108)
         self.printers_sheet_edit.setPlaceholderText("Принтеры")
+        self.computers_sheet_edit = QLineEdit(config.get_computers_active_sheet())
+        self.computers_sheet_edit.setFixedWidth(114)
+        self.computers_sheet_edit.setPlaceholderText("Компьютеры")
         lbl_c_sh = QLabel("Картриджи:")
         lbl_c_sh.setStyleSheet("QLabel { color: #34495E; background: transparent; border: none; }")
         lbl_p_sh = QLabel("Принтеры:")
         lbl_p_sh.setStyleSheet("QLabel { color: #34495E; background: transparent; border: none; }")
+        lbl_pc_sh = QLabel("Компьютеры:")
+        lbl_pc_sh.setStyleSheet("QLabel { color: #34495E; background: transparent; border: none; }")
         sheets_row.addWidget(lbl_c_sh)
         sheets_row.addWidget(self.year_edit)
-        sheets_row.addSpacing(8)
+        sheets_row.addSpacing(6)
         sheets_row.addWidget(lbl_p_sh)
         sheets_row.addWidget(self.printers_sheet_edit)
+        sheets_row.addSpacing(6)
+        sheets_row.addWidget(lbl_pc_sh)
+        sheets_row.addWidget(self.computers_sheet_edit)
         sheets_row.addStretch(1)
         form.addRow("Активные листы:", sheets_row)
 
         self.chk_auto_2027 = QCheckBox(
-            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи и принтеры)"
+            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи, принтеры и компьютеры)"
         )
         self.chk_auto_2027.setToolTip(
             "До Нового года записи идут в указанные выше листы (например, 2023 и Принтеры), "
@@ -951,6 +976,32 @@ class SettingsDialog(QDialog):
         prn_lay.addLayout(prn_btns)
         t1_layout.addWidget(prn_box)
 
+        comp_box = QGroupBox("Таблица ремонта ПК и электроники (Компьютеры)")
+        comp_lay = QVBoxLayout(comp_box)
+        comp_lay.setSpacing(6)
+        self.comp_status_lbl = QLabel("")
+        self.comp_status_lbl.setWordWrap(True)
+        comp_lay.addWidget(self.comp_status_lbl)
+
+        comp_btns = QHBoxLayout()
+        comp_btns.setSpacing(6)
+        btn_comp_cfg = QPushButton("Google Таблица...")
+        btn_comp_cfg.clicked.connect(self._edit_computers_table)
+        btn_comp_xlsx = QPushButton("Тест: загрузить Excel")
+        btn_comp_xlsx.setToolTip("Загрузить локальный файл Компьютеры.xlsx в тестовый режим без Google Диска")
+        btn_comp_xlsx.clicked.connect(self._import_local_computers_excel)
+        btn_comp_clear = QPushButton("Отключить")
+        btn_comp_clear.clicked.connect(self._clear_computers_table)
+        btn_comp_test = QPushButton("Проверить связь")
+        btn_comp_test.clicked.connect(self._test_computers_connection)
+        comp_btns.addWidget(btn_comp_cfg)
+        comp_btns.addWidget(btn_comp_xlsx)
+        comp_btns.addWidget(btn_comp_clear)
+        comp_btns.addStretch()
+        comp_btns.addWidget(btn_comp_test)
+        comp_lay.addLayout(comp_btns)
+        t1_layout.addWidget(comp_box)
+
         # ---- Auto-propagate Tables Config to all office PCs (LAN + Cloud Registry, zero profile reset!) ----
         lan_box = QGroupBox("Автоперенос таблиц на все ПК офиса (без сброса профилей и чатов)")
         lan_lay = QHBoxLayout(lan_box)
@@ -1161,6 +1212,7 @@ class SettingsDialog(QDialog):
         self._refresh_system_table_label()
         self._refresh_table_list(rebuild_colors=False)
         self._refresh_printers_label()
+        self._refresh_computers_label()
         self._refresh_local_files_list(rebuild_colors=False)
         self._rebuild_tabs_and_colors_table()
         self._switch_nav_page(0)
@@ -1299,10 +1351,11 @@ class SettingsDialog(QDialog):
         self._apply_draft_to_config(save=True)
         active_cart_ids = [str(t.get("spreadsheet_id") or "") for t in self.tables_draft if t.get("spreadsheet_id")]
         prn_id = str((self.printers_draft or {}).get("spreadsheet_id") or "")
-        self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id)
+        comp_id = str((self.computers_draft or {}).get("spreadsheet_id") or "")
+        self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id, computers_file_id=comp_id)
         self.sheets.reset_client()
-        if not self.tables_draft and not self.printers_draft:
-            QMessageBox.warning(self, "Нет таблиц", "Сначала добавьте Google Таблицу картриджей или принтеров.")
+        if not self.tables_draft and not self.printers_draft and not self.computers_draft:
+            QMessageBox.warning(self, "Нет таблиц", "Сначала добавьте Google Таблицу картриджей, принтеров или компьютеров.")
             return
 
         self.btn_load_arch.setEnabled(False)
@@ -1311,6 +1364,7 @@ class SettingsDialog(QDialog):
 
         active_year = self.year_edit.text().strip() or "2027"
         prn_active_sheet = self.printers_sheet_edit.text().strip() or "Принтеры"
+        comp_active_sheet = self.computers_sheet_edit.text().strip() or "Компьютеры"
         self._archive_worker = ArchiveLoadWorker(
             self.sheets,
             self.tables_draft,
@@ -1319,6 +1373,8 @@ class SettingsDialog(QDialog):
             force=self.chk_force_arch.isChecked(),
             printers_table=self.printers_draft,
             printers_active_sheet=prn_active_sheet,
+            computers_table=self.computers_draft,
+            computers_active_sheet=comp_active_sheet,
         )
         self._archive_worker.progress.connect(self.arch_status_lbl.setText)
         self._archive_worker.finished_ok.connect(self._on_archive_done)
@@ -1945,6 +2001,125 @@ class SettingsDialog(QDialog):
         prefix = "✅" if ok else "❌"
         QMessageBox.information(self, "Проверка связи (Принтеры)", f"{prefix} {self.printers_draft['name']}: {msg}")
 
+    def _refresh_computers_label(self) -> None:
+        if not self.computers_draft or not self.computers_draft.get("spreadsheet_id"):
+            self.comp_status_lbl.setText(
+                "<span style='color:#7F8C8D;'>Не подключена. Нажмите «Google Таблица...» чтобы подключить "
+                "таблицу «Компьютеры» (13 колонок: Тип, Устройство, 2-й мастер, Отдать 2-му, Наша выручка).</span>"
+            )
+            return
+        sid = str(self.computers_draft.get("spreadsheet_id") or "")
+        nm = str(self.computers_draft.get("name") or "Компьютеры")
+        st = self.cache_db.get_computer_stats()
+        if sid == "LOCAL_COMPUTERS_TEST":
+            self.comp_status_lbl.setText(
+                f"<b style='color:#B9770E;'>Локальный тест: {nm}</b>  •  "
+                f"Загружено записей ПК: <b>{st['total']:,}</b>".replace(",", " ")
+            )
+        else:
+            short_id = (sid[:18] + "…") if len(sid) > 20 else sid
+            self.comp_status_lbl.setText(
+                f"<b style='color:#1E8449;'>Подключена: {nm}</b> (ID: <code>{short_id}</code>)  •  "
+                f"В кэше: <b>{st['total']:,}</b> записей ПК".replace(",", " ")
+            )
+
+    def _edit_computers_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("изменения таблицы Компьютеров"):
+            return
+        cur = self.computers_draft or {"name": "Компьютеры", "url": "", "theme": "peach", "custom_color": ""}
+        dlg = TableEditDialog(
+            name=cur.get("name", "Компьютеры"),
+            url=cur.get("url", ""),
+            is_main=False,
+            theme=cur.get("theme", "peach"),
+            custom_color=cur.get("custom_color", ""),
+            show_main_checkbox=False,
+            parent=self,
+        )
+        dlg.setWindowTitle("Подключение Google Таблицы «Компьютеры»")
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            res = dlg.get_result()
+            res.pop("is_main", None)
+            self.computers_draft = res
+            self._refresh_computers_label()
+            self._rebuild_tabs_and_colors_table()
+
+    def _clear_computers_table(self) -> None:
+        if not self._ensure_master_admin_unlocked("отключения таблицы Компьютеров"):
+            return
+        if not self.computers_draft:
+            return
+        self.computers_draft = None
+        self._refresh_computers_label()
+        self._rebuild_tabs_and_colors_table()
+
+    def _test_computers_connection(self) -> None:
+        if self.computers_draft and self.computers_draft.get("spreadsheet_id") == "LOCAL_COMPUTERS_TEST":
+            QMessageBox.information(self, "Локальный тест", "Сейчас включён локальный тестовый режим из Excel (без Google Диска).")
+            return
+        if not self.computers_draft or not self.computers_draft.get("spreadsheet_id"):
+            QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Компьютеры».")
+            return
+        self._apply_draft_to_config(save=False)
+        self.sheets.reset_client()
+        ok, msg = self.sheets.test_connection(self.computers_draft)
+        prefix = "✅" if ok else "❌"
+        QMessageBox.information(self, "Проверка связи (Компьютеры)", f"{prefix} {self.computers_draft['name']}: {msg}")
+
+    def _import_local_computers_excel(self) -> None:
+        if not self._ensure_master_admin_unlocked("импорта тестового Excel Компьютеров"):
+            return
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выберите файл Excel с ремонтами ПК (Компьютеры.xlsx)",
+            "",
+            "Excel (*.xlsx)",
+        )
+        if not fp:
+            return
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(fp, read_only=True, data_only=True)
+            total_loaded = 0
+            for sname in wb.sheetnames:
+                if sname.strip() == "Сводка":
+                    continue
+                ws = wb[sname]
+                raw_rows = []
+                for row in ws.iter_rows(values_only=True):
+                    raw_rows.append(["" if v is None else (v.strftime("%d.%m.%Y") if hasattr(v, "strftime") else str(v)) for v in row[:13]])
+                recs = self.sheets._parse_computer_rows(raw_rows, start_row=1)
+                if recs:
+                    total_loaded += self.cache_db.replace_computer_sheet_records(
+                        file_id="LOCAL_COMPUTERS_TEST",
+                        file_name="Компьютеры (тест)",
+                        sheet_name=sname.strip(),
+                        is_archive=(sname.strip() != "Компьютеры"),
+                        records=recs,
+                    )
+            wb.close()
+            if total_loaded == 0:
+                QMessageBox.warning(self, "Тест Компьютеры", "Не удалось найти записи в выбранном Excel-файле.")
+                return
+            self.computers_draft = {
+                "name": "Компьютеры (тест)",
+                "url": "LOCAL_COMPUTERS_TEST",
+                "spreadsheet_id": "LOCAL_COMPUTERS_TEST",
+                "theme": "peach",
+                "custom_color": "",
+            }
+            self._refresh_computers_label()
+            self._rebuild_tabs_and_colors_table()
+            QMessageBox.information(
+                self,
+                "Локальный тест «Компьютеры»",
+                f"Загружено {total_loaded:,} записей ПК из Excel.\n\n"
+                "Нажмите «Сохранить» внизу Настроек — откроется вкладка «Компьютеры (тест)», "
+                "а также «Поиск: Техника» и «Отчёты → Компьютеры».".replace(",", " "),
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка чтения Excel", str(exc))
+
 
     def _sync_tabs_and_colors_draft(self) -> None:
         for key, cb in self._tab_vis_checks.items():
@@ -1966,6 +2141,10 @@ class SettingsDialog(QDialog):
             if not applied and key == "printers" and self.printers_draft:
                 self.printers_draft["theme"] = theme_id
                 self.printers_draft["custom_color"] = custom_hex
+                applied = True
+            if not applied and key == "computers" and self.computers_draft:
+                self.computers_draft["theme"] = theme_id
+                self.computers_draft["custom_color"] = custom_hex
                 applied = True
             if not applied and key.startswith("local:"):
                 luid = key.split(":", 1)[1]
@@ -2021,7 +2200,7 @@ class SettingsDialog(QDialog):
             },
             {
                 "key": "search_printers",
-                "label": "Поиск: Принтеры",
+                "label": "Поиск: Техника",
                 "default_theme": "sky",
             },
         ]
@@ -2043,6 +2222,15 @@ class SettingsDialog(QDialog):
                 "label": prn_label,
                 "theme": str((self.printers_draft or {}).get("theme") or "lavender"),
                 "custom_color": str((self.printers_draft or {}).get("custom_color") or ""),
+            }
+        )
+        comp_label = f"ПК: {self.computers_draft['name']}" if self.computers_draft else "Компьютеры (ПК и электроника)"
+        entries.append(
+            {
+                "key": "computers",
+                "label": comp_label,
+                "theme": str((self.computers_draft or {}).get("theme") or "peach"),
+                "custom_color": str((self.computers_draft or {}).get("custom_color") or ""),
             }
         )
         for l_idx, lf in enumerate(self.local_files_draft):
@@ -2145,15 +2333,18 @@ class SettingsDialog(QDialog):
         self.config.set_system_table(self.system_table_draft, autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
         self.config.set_printers_table(self.printers_draft, autosave=False)
+        self.config.set_computers_table(self.computers_draft, autosave=False)
         self.config.set_local_files(self.local_files_draft, autosave=False)
         self.config.set("tab_colors", self._tab_colors_draft, autosave=False)
         self.config.set_hidden_tabs(sorted(self._hidden_tabs_draft), autosave=False)
         new_yr = self.year_edit.text().strip() or "2027"
         new_prn_sh = self.printers_sheet_edit.text().strip() or "Принтеры"
+        new_comp_sh = self.computers_sheet_edit.text().strip() or "Компьютеры"
         self.config.set("active_year", new_yr, autosave=False)
         self.config.set("printers_active_sheet", new_prn_sh, autosave=False)
+        self.config.set("computers_active_sheet", new_comp_sh, autosave=False)
         self.config.set("auto_rollover_2027", bool(self.chk_auto_2027.isChecked()), autosave=False)
-        if new_yr != "2027" or new_prn_sh != "2027":
+        if new_yr != "2027" or new_prn_sh != "2027" or new_comp_sh != "2027":
             self.config.set("rollover_2027_done", False, autosave=False)
         self.config.set("sync_mode", str(self.sync_mode_combo.currentData() or "lazy"), autosave=False)
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)
