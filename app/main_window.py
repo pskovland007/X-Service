@@ -406,7 +406,10 @@ class SyncWorker(QThread):
                         comp_active_sheet = self.config.get_computers_active_sheet()
                 except Exception:
                     pass
-                self.sheets.sync_shared_lists(main_tbl, push_local=False)
+                try:
+                    self.sheets.sync_shared_lists(main_tbl, push_local=False)
+                except Exception:
+                    pass
                 try:
                     catalogs_synced = bool(self.sheets.sync_catalogs_sheet(main_tbl, self.cache_db))
                 except Exception:
@@ -440,11 +443,14 @@ class SyncWorker(QThread):
                     pass
 
                 if len(self.config.get_reserved_numbers()) < 10:
-                    self.progress.emit("Бронирование локального запаса номеров...")
-                    b_size = int(self.config.get("counter_block_size", 15))
-                    master = str(self.config.get("current_master", "Костя"))
-                    s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
-                    self.config.add_reserved_block(s_num, e_num)
+                    try:
+                        self.progress.emit("Бронирование локального запаса номеров...")
+                        b_size = int(self.config.get("counter_block_size", 15))
+                        master = str(self.config.get("current_master", "Костя"))
+                        s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
+                        self.config.add_reserved_block(s_num, e_num)
+                    except Exception:
+                        pass
 
             elif main_tbl:
                 try:
@@ -453,37 +459,52 @@ class SyncWorker(QThread):
                     pass
 
             synced_ids = set()
+            sync_errors: List[str] = []
             active_total = 0
             for tbl in tables:
                 if self.target_file_id and tbl["spreadsheet_id"] != self.target_file_id:
                     continue
-                self.progress.emit(f"Проверка «{tbl['name']}» ({active_year})...")
-                active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year)
-                synced_ids.add(tbl["spreadsheet_id"])
+                try:
+                    self.progress.emit(f"Проверка «{tbl['name']}» ({active_year})...")
+                    active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year)
+                    synced_ids.add(tbl["spreadsheet_id"])
+                except Exception as t_exc:
+                    sync_errors.append(f"{tbl['name']}: {t_exc}")
 
             prn_total = 0
             if prn_tbl and (not self.target_file_id or self.target_file_id == prn_tbl["spreadsheet_id"]):
-                self.progress.emit(f"Проверка техники «{prn_tbl['name']}» ({prn_active_sheet})...")
-                prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, prn_active_sheet)
-                synced_ids.add(prn_tbl["spreadsheet_id"])
+                try:
+                    self.progress.emit(f"Проверка техники «{prn_tbl['name']}» ({prn_active_sheet})...")
+                    prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, prn_active_sheet)
+                    synced_ids.add(prn_tbl["spreadsheet_id"])
+                except Exception as p_exc:
+                    sync_errors.append(f"{prn_tbl['name']}: {p_exc}")
 
             comp_total = 0
             if comp_tbl and (not self.target_file_id or self.target_file_id == comp_tbl["spreadsheet_id"]):
-                self.progress.emit(f"Проверка ПК «{comp_tbl['name']}» ({comp_active_sheet})...")
-                comp_total = self.sheets.sync_computer_active_sheet(comp_tbl, self.cache_db, comp_active_sheet)
-                synced_ids.add(comp_tbl["spreadsheet_id"])
+                try:
+                    self.progress.emit(f"Проверка ПК «{comp_tbl['name']}» ({comp_active_sheet})...")
+                    comp_total = self.sheets.sync_computer_active_sheet(comp_tbl, self.cache_db, comp_active_sheet)
+                    synced_ids.add(comp_tbl["spreadsheet_id"])
+                except Exception as c_exc:
+                    sync_errors.append(f"{comp_tbl['name']}: {c_exc}")
+
+            if sync_errors and not synced_ids and flushed == 0 and not (typo_synced or price_synced or catalogs_synced or registry_updated):
+                self.failed.emit("\n".join(sync_errors), True)
+                return
 
             changed_ids = set(self.sheets.last_changed_file_ids)
+            err_suffix = f" (ошибка на: {', '.join(e.split(':', 1)[0] for e in sync_errors)})" if sync_errors else ""
             if not changed_ids and flushed == 0:
-                msg = "Актуально — изменений нет"
+                msg = ("Актуально — изменений нет" + err_suffix) if not err_suffix else ("Синхронизировано частично" + err_suffix)
             else:
                 prn_note = f", принтеры: {prn_total}" if (prn_tbl and prn_tbl["spreadsheet_id"] in synced_ids) else ""
                 if comp_tbl and comp_tbl["spreadsheet_id"] in synced_ids:
                     prn_note += f", ПК: {comp_total}"
                 if flushed > 0:
-                    msg = f"Отправлено: {flushed}, обновлено ({active_year}): {active_total}{prn_note}"
+                    msg = f"Отправлено: {flushed}, обновлено ({active_year}): {active_total}{prn_note}{err_suffix}"
                 else:
-                    msg = f"Обновлено ({active_year}): {active_total} картриджей{prn_note}"
+                    msg = f"Обновлено ({active_year}): {active_total} картриджей{prn_note}{err_suffix}"
             self.finished_ok.emit(
                 msg,
                 True,

@@ -32,7 +32,7 @@ def _get_credentials_cls():
 
 from app.cache_db import CacheDB
 from app.config import AppConfig
-from app.date_utils import normalize_date_str
+from app.date_utils import detect_slash_date_order, normalize_date_str
 from app.logger import get_logger
 
 _LOG = get_logger("sheets_api")
@@ -640,6 +640,7 @@ class SheetsClient:
         green_rows = self._read_column_a_green_rows(sh, active_year, len(values))
         details_by_row, details_by_key = self._read_details_map(sh, active_year)
 
+        slash_ord = detect_slash_date_order(r[5] for r in values if len(r) > 5 and r[5])
         records: List[Dict[str, Any]] = []
         last_org = ""
         last_date = ""
@@ -651,7 +652,7 @@ class SheetsClient:
             num = _clean_num_str(padded[2])
             work = padded[3].strip()
             master = padded[4].strip()
-            date_raw = normalize_date_str(padded[5])
+            date_raw = normalize_date_str(padded[5], slash_order=slash_ord)
 
             if org_raw:
                 last_org = org_raw
@@ -799,6 +800,7 @@ class SheetsClient:
                 )
 
                 empty_chunks_in_a_row = 0
+                chunk_slash_ord = detect_slash_date_order(r[5] for r in chunk if len(r) > 5 and r[5])
                 for offset, row in enumerate(chunk):
                     row_num = start_row + offset
                     padded = list(row) + [""] * max(0, 6 - len(row))
@@ -810,7 +812,7 @@ class SheetsClient:
                     num = _clean_num_str(padded[2])
                     work = padded[3].strip()
                     master = padded[4].strip()
-                    date_raw = normalize_date_str(padded[5])
+                    date_raw = normalize_date_str(padded[5], slash_order=chunk_slash_ord)
 
                     row_is_green = row_num in green_rows
                     if org_raw:
@@ -2323,6 +2325,13 @@ class SheetsClient:
             except Exception:
                 green_rows = set()
 
+        prn_date_samples = []
+        for _r in values:
+            if len(_r) > 6 and _r[6]:
+                prn_date_samples.append(_r[6])
+            if len(_r) > 5 and _r[5]:
+                prn_date_samples.append(_r[5])
+        prn_slash_ord = detect_slash_date_order(prn_date_samples)
         records: List[Dict[str, Any]] = []
         last_date = ""
         for idx, row in enumerate(values, start=2):
@@ -2338,7 +2347,7 @@ class SheetsClient:
                 serial = _clean_num_str(padded[3])
                 counter = _clean_num_str(padded[4])
                 work = padded[5].strip()
-                raw_date = normalize_date_str(padded[6])
+                raw_date = normalize_date_str(padded[6], slash_order=prn_slash_ord)
                 master = padded[7].strip()
                 work_time = ""
                 cost = _clean_num_str(padded[8])
@@ -2350,7 +2359,7 @@ class SheetsClient:
                 serial = _clean_num_str(padded[2])
                 counter = _clean_num_str(padded[3])
                 work = padded[4].strip()
-                raw_date = normalize_date_str(padded[5])
+                raw_date = normalize_date_str(padded[5], slash_order=prn_slash_ord)
                 master = padded[6].strip()
                 work_time = padded[7].strip()
                 cost = _clean_num_str(padded[8])
@@ -2722,6 +2731,7 @@ class SheetsClient:
         self, values: List[List[str]], start_row: int = 2, green_rows: Optional[set] = None
     ) -> List[Dict[str, Any]]:
         gset = green_rows or set()
+        comp_slash_ord = detect_slash_date_order(r[6] for r in values if len(r) > 6 and r[6])
         records: List[Dict[str, Any]] = []
         last_date = ""
         for offset, row in enumerate(values):
@@ -2735,7 +2745,7 @@ class SheetsClient:
             device = padded[3].strip()
             serial = _clean_num_str(padded[4])
             work = padded[5].strip()
-            raw_date = normalize_date_str(padded[6])
+            raw_date = normalize_date_str(padded[6], slash_order=comp_slash_ord)
             master = padded[7].strip()
             ext_master = padded[8].strip()
             ext_payout = self._parse_money_cell(padded[9])
