@@ -4,6 +4,7 @@ import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -48,6 +49,18 @@ from app.widgets import FlowLayout, LiveSearchBox, UnifiedSelectBox, make_chevro
 
 DEFAULT_PRICE_COL_WIDTHS: List[int] = [310, 440, 100, 132]
 
+# Global QPixmap cache for accordion chevrons (avoids hundreds of QPainter renders per search!)
+_CHEVRON_PIX_CACHE: Dict[Tuple[bool, str], QPixmap] = {}
+
+
+def _get_chevron_pixmap(down: bool, color_hex: str) -> QPixmap:
+    key = (bool(down), str(color_hex or "#566573"))
+    pix = _CHEVRON_PIX_CACHE.get(key)
+    if pix is None:
+        pix = make_chevron_icon(down=key[0], color_hex=key[1], size=10).pixmap(10, 10)
+        _CHEVRON_PIX_CACHE[key] = pix
+    return pix
+
 
 def _fmt_price(val: int) -> str:
     if not val or val <= 0:
@@ -61,6 +74,18 @@ def _item_key(item: Dict[str, Any]) -> Tuple[str, str, str]:
         str(item.get("brand") or "").strip(),
         str(item.get("cartridge") or "").strip(),
     )
+
+
+def _build_item_search_haystack(item: Dict[str, Any]) -> str:
+    return " ".join(
+        [
+            str(item.get("brand") or ""),
+            str(item.get("cartridge") or ""),
+            str(item.get("printers") or ""),
+            str(item.get("construct_type") or ""),
+            str(item.get("note") or ""),
+        ]
+    ).lower()
 
 
 class _PriceHeaderModel(QAbstractTableModel):
@@ -410,7 +435,7 @@ class PriceAccordionRow(QFrame):
     """
     Single airy row in Variant 1 list styled in its brand's calm pastel palette.
     - Columns sync 1:1 with the resizable QHeaderView above
-    - Cartridge name + star wrap cleanly; Туба / Тонер-картридж badge sits cleanly below (zero overlap!)
+    - Uses shared cached chevron pixmaps for instant creation on low-end PCs / Win7
     - Clicking smoothly expands a full 4-sided rounded pastel card with bold repair price badges
     """
 
@@ -456,7 +481,6 @@ class PriceAccordionRow(QFrame):
         self._main_lay.setContentsMargins(0, 0, 0, 0)
         self._main_lay.setSpacing(0)
 
-        # ---- Collapsed Summary Row (exact 4 column slots matching QHeaderView) ----
         self.header_btn = QFrame()
         self.header_btn.setObjectName("PriceRowHeader")
         self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -466,7 +490,7 @@ class PriceAccordionRow(QFrame):
         h_lay.setContentsMargins(0, 9, 0, 9)
         h_lay.setSpacing(0)
 
-        # Col 0: Cartridge name + star on line 1 (word-wrapped), compact Туба / Тонер-картридж badge neatly below
+        # Col 0: Cartridge name + star + optional Туба / Тонер-картридж badge
         self.col0_wrap = QWidget()
         self.col0_wrap.setObjectName("PriceCol0")
         self.col0_wrap.setStyleSheet("QWidget#PriceCol0 { background: transparent; }")
@@ -503,7 +527,7 @@ class PriceAccordionRow(QFrame):
             badge_row.addStretch()
             c0_lay.addLayout(badge_row)
 
-        # Col 1: Compatible Printers (word-wrapped cleanly inside column width)
+        # Col 1: Compatible Printers
         self.col1_wrap = QWidget()
         self.col1_wrap.setObjectName("PriceCol1")
         self.col1_wrap.setStyleSheet("QWidget#PriceCol1 { background: transparent; }")
@@ -543,7 +567,7 @@ class PriceAccordionRow(QFrame):
         meta_lbl.setStyleSheet("QLabel { color: #566573; font-size: 9.5pt; background: transparent; border: none; }")
         c2_lay.addWidget(meta_lbl)
 
-        # Col 3: Heavier Bold Price + Unified Dropdown Arrow
+        # Col 3: Bold Price + Cached Chevron
         self.col3_wrap = QWidget()
         self.col3_wrap.setObjectName("PriceCol3")
         self.col3_wrap.setStyleSheet("QWidget#PriceCol3 { background: transparent; }")
@@ -562,8 +586,8 @@ class PriceAccordionRow(QFrame):
             f"QLabel {{ font-weight: 800; font-size: 11.4pt; color: {self._pal['price_text']}; background: transparent; border: none; }}"
         )
 
-        self._pix_down = make_chevron_icon(down=True, color_hex="#566573", size=10).pixmap(10, 10)
-        self._pix_up = make_chevron_icon(down=False, color_hex=self._pal["accent"], size=10).pixmap(10, 10)
+        self._pix_down = _get_chevron_pixmap(True, "#566573")
+        self._pix_up = _get_chevron_pixmap(False, self._pal["accent"])
         self.chev_lbl = QLabel()
         self.chev_lbl.setFixedSize(18, 18)
         self.chev_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -771,11 +795,10 @@ class PriceAccordionRow(QFrame):
 
 class PriceTab(QWidget):
     """
-    Variant 1 airy accordion Price List tab:
-    - Resizable column headers synced 1:1 with every accordion row and saved per PC in config.json
-    - Per-brand calm pastel palettes (plus 10 reserve palettes for any new brand/category)
-    - Repairs expand on click; remembers last category, brand, and column widths across restarts
-    - Password-protected editing (1234) and branded A4 Print / PDF
+    Variant 1 airy accordion Price List tab — optimized for instant typing & zero UI freezes:
+    - In-memory category item cache (0 SQLite queries while typing!)
+    - Capped row rendering (50 rows max until user clicks "Показать все" or narrows search)
+    - Global chevron pixmap cache + 260ms search debounce + non-blocking config state persistence
     """
 
     price_changed = Signal()
@@ -792,6 +815,13 @@ class PriceTab(QWidget):
         self._edit_unlocked: bool = bool(config.get("user_is_admin", False))
         self._row_widgets: List[PriceAccordionRow] = []
         self._show_all_rows: bool = False
+        self._last_style_brand: Optional[str] = None
+        self._last_render_sig: Optional[Tuple[Any, ...]] = None
+
+        # In-memory category cache: list of (item_dict, lower_search_haystack)
+        self._cat_cache_code: str = ""
+        self._cat_cache_items: List[Tuple[Dict[str, Any], str]] = []
+        self._cat_cache_valid: bool = False
 
         saved_w = config.get_column_widths("price_table_v1")
         self._col_widths: List[int] = (
@@ -800,18 +830,47 @@ class PriceTab(QWidget):
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(150)
-        self._search_timer.timeout.connect(self._rebuild_list)
+        self._search_timer.setInterval(260)
+        self._search_timer.timeout.connect(self._on_search_timer_fired)
 
         self._col_save_timer = QTimer(self)
         self._col_save_timer.setSingleShot(True)
-        self._col_save_timer.setInterval(350)
+        self._col_save_timer.setInterval(450)
         self._col_save_timer.timeout.connect(self._save_col_widths_now)
 
         self._loaded: bool = False
         self._build_ui()
         self._apply_styles()
         self.apply_admin_mode()
+
+    def _invalidate_items_cache(self) -> None:
+        self._cat_cache_valid = False
+        self._last_render_sig = None
+
+    def _get_category_items_cached(self) -> List[Tuple[Dict[str, Any], str]]:
+        if self._cat_cache_valid and self._cat_cache_code == self._active_category:
+            return self._cat_cache_items
+        raw_items = self.cache_db.get_price_items(category=self._active_category, brand="", query="")
+        self._cat_cache_items = [(rec, _build_item_search_haystack(rec)) for rec in raw_items]
+        self._cat_cache_code = self._active_category
+        self._cat_cache_valid = True
+        return self._cat_cache_items
+
+    def _filter_items_in_memory(self, brand_filter: str, query: str) -> List[Dict[str, Any]]:
+        pool = self._get_category_items_cached()
+        q_low = (query or "").strip().lower()
+        br_low = (brand_filter or "").strip().lower()
+        if not q_low and not br_low:
+            return [rec for rec, _hay in pool]
+        tokens = [t for t in q_low.split() if t]
+        out: List[Dict[str, Any]] = []
+        for rec, hay in pool:
+            if br_low and str(rec.get("brand") or "").strip().lower() != br_low:
+                continue
+            if tokens and not all(tok in hay for tok in tokens):
+                continue
+            out.append(rec)
+        return out
 
     def ensure_loaded(self) -> None:
         if self._loaded:
@@ -866,7 +925,7 @@ class PriceTab(QWidget):
         )
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setFixedHeight(32)
-        self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
 
         self.btn_add_model = QPushButton("+ Добавить")
         self.btn_add_model.setObjectName("PrimaryBtn")
@@ -918,7 +977,6 @@ class PriceTab(QWidget):
 
         root.addWidget(top_bar)
 
-        # ---- Resizable Column Header + Accordion List Container ----
         list_container = QFrame()
         list_container.setObjectName("PriceListContainer")
         lc_lay = QVBoxLayout(list_container)
@@ -968,6 +1026,13 @@ class PriceTab(QWidget):
         lc_lay.addWidget(self.scroll, 1)
         root.addWidget(list_container, 1)
 
+    def _on_search_text_changed(self, _text: str) -> None:
+        self._show_all_rows = False
+        self._search_timer.start()
+
+    def _on_search_timer_fired(self) -> None:
+        self._rebuild_list()
+
     def _on_col_resized(self, _logical_idx: int, _old_size: int, _new_size: int) -> None:
         self._col_widths = [max(75, self.col_header.sectionSize(i)) for i in range(4)]
         self.list_body.setMinimumWidth(sum(self._col_widths))
@@ -982,8 +1047,13 @@ class PriceTab(QWidget):
         if self._col_save_timer.isActive():
             self._col_save_timer.stop()
             self._save_col_widths_now()
+        self.config.set("price_last_category", self._active_category, autosave=False)
+        self.config.set("price_last_brand", self._active_brand, autosave=False)
 
     def _apply_styles(self) -> None:
+        if self._last_style_brand == self._active_brand:
+            return
+        self._last_style_brand = self._active_brand
         pal = get_brand_palette(self._active_brand)
         self.setStyleSheet(
             f"""
@@ -1077,6 +1147,7 @@ class PriceTab(QWidget):
         if not self._loaded:
             self.ensure_loaded()
             return
+        self._invalidate_items_cache()
         expanded_keys: Set[Tuple[str, str, str]] = set()
         saved_scroll = 0
         if preserve_state:
@@ -1089,7 +1160,7 @@ class PriceTab(QWidget):
 
         self._apply_styles()
         self._rebuild_brand_pills()
-        self._rebuild_list(expanded_keys=expanded_keys)
+        self._rebuild_list(expanded_keys=expanded_keys, force=True)
 
         if preserve_state and saved_scroll > 0:
             QTimer.singleShot(0, lambda v=saved_scroll: self.scroll.verticalScrollBar().setValue(v))
@@ -1100,19 +1171,20 @@ class PriceTab(QWidget):
         self._active_category = category_code
         self._active_brand = ""
         self._show_all_rows = False
+        self._invalidate_items_cache()
         self.config.set("price_last_category", self._active_category, autosave=False)
-        self.config.set("price_last_brand", "", autosave=True)
+        self.config.set("price_last_brand", "", autosave=False)
         self._header_model.set_category_headers(category_code)
         self._apply_styles()
         self._rebuild_brand_pills()
-        self._rebuild_list()
+        self._rebuild_list(force=True)
 
     def _select_brand(self, brand_name: str) -> None:
         self._active_brand = brand_name
         self._show_all_rows = False
-        self.config.set("price_last_brand", self._active_brand)
+        self.config.set("price_last_brand", self._active_brand, autosave=False)
         self._apply_styles()
-        self._rebuild_list()
+        self._rebuild_list(force=True)
 
     def _rebuild_brand_pills(self) -> None:
         while self.brand_flow.count():
@@ -1121,7 +1193,16 @@ class PriceTab(QWidget):
                 self.brand_group.removeButton(it.widget())
                 it.widget().deleteLater()
 
-        brands = self.cache_db.get_price_brands(self._active_category)
+        # Derive brand list from the already-cached category items (avoids extra SQLite roundtrip!)
+        pool = self._get_category_items_cached()
+        brands_seen: List[str] = []
+        seen_set: Set[str] = set()
+        for rec, _hay in pool:
+            b = str(rec.get("brand") or "").strip()
+            if b and b not in seen_set:
+                seen_set.add(b)
+                brands_seen.append(b)
+        brands = brands_seen if brands_seen else self.cache_db.get_price_brands(self._active_category)
         if self._active_brand and self._active_brand not in brands:
             self._active_brand = ""
 
@@ -1148,9 +1229,22 @@ class PriceTab(QWidget):
 
     def _show_all_price_rows(self) -> None:
         self._show_all_rows = True
-        self._rebuild_list()
+        self._rebuild_list(force=True)
 
-    def _rebuild_list(self, expanded_keys: Optional[Set[Tuple[str, str, str]]] = None) -> None:
+    def _rebuild_list(
+        self,
+        expanded_keys: Optional[Set[Tuple[str, str, str]]] = None,
+        force: bool = False,
+    ) -> None:
+        q = self.search_edit.text().strip()
+        brand_filter = "" if q else self._active_brand
+        render_sig = (self._active_category, brand_filter, q.lower(), self._show_all_rows, self._edit_unlocked)
+        if not force and expanded_keys is None and render_sig == self._last_render_sig:
+            return
+        self._last_render_sig = render_sig
+
+        items = self._filter_items_in_memory(brand_filter=brand_filter, query=q)
+
         self.list_body.setUpdatesEnabled(False)
         try:
             self._row_widgets.clear()
@@ -1162,14 +1256,6 @@ class PriceTab(QWidget):
                     w_old.setParent(None)
                     w_old.deleteLater()
 
-            q = self.search_edit.text().strip()
-            brand_filter = "" if q else self._active_brand
-            items = self.cache_db.get_price_items(
-                category=self._active_category,
-                brand=brand_filter,
-                query=q,
-            )
-
             if not items:
                 empty = QLabel("По вашему запросу моделей не найдено.")
                 empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1178,9 +1264,9 @@ class PriceTab(QWidget):
                 self.count_lbl.setText("Позиций: 0")
                 return
 
-            # Fast initial render in "Все" mode (80 items instantly; full list on 1 click, brand filter, or search!)
-            cap = 80
-            truncated = (not brand_filter) and (not q) and (not self._show_all_rows) and (len(items) > cap)
+            # Cap rendered rows BOTH in "Все" view AND during broad 1-2 char searches so typing NEVER freezes!
+            cap = 55
+            truncated = (not self._show_all_rows) and (len(items) > cap)
             visible_items = items[:cap] if truncated else items
 
             cur_brand_banner = ""
@@ -1218,7 +1304,7 @@ class PriceTab(QWidget):
                 more_wrap.setStyleSheet("QWidget#PriceMoreWrap { background: #FFFFFF; }")
                 ml = QHBoxLayout(more_wrap)
                 ml.setContentsMargins(14, 10, 14, 6)
-                btn_more = QPushButton(f"Показать все позиции (+ ещё {rem} шт.)")
+                btn_more = QPushButton(f"Показать все найденные позиции (+ ещё {rem} шт.)")
                 btn_more.setFixedHeight(32)
                 btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_more.setStyleSheet(
@@ -1232,7 +1318,10 @@ class PriceTab(QWidget):
                 ml.addStretch(1)
                 self.list_layout.insertWidget(insert_pos, more_wrap)
 
-            self.count_lbl.setText(f"Позиций: {len(items)}")
+            if truncated:
+                self.count_lbl.setText(f"Показано: {len(visible_items)} из {len(items)}")
+            else:
+                self.count_lbl.setText(f"Позиций: {len(items)}")
         finally:
             self.list_body.setUpdatesEnabled(True)
 
@@ -1299,7 +1388,7 @@ class PriceTab(QWidget):
             new_item = dlg.build_item()
             self.cache_db.upsert_price_item(new_item)
             self._active_category = new_item["category"]
-            self.config.set("price_last_category", self._active_category)
+            self.config.set("price_last_category", self._active_category, autosave=False)
             self._cat_btns[self._active_category].setChecked(True)
             self._header_model.set_category_headers(self._active_category)
             self._notify_price_changed()
@@ -1316,7 +1405,7 @@ class PriceTab(QWidget):
             self.cache_db.upsert_price_item(updated, orig_key=orig_key)
             if updated["category"] != self._active_category:
                 self._active_category = updated["category"]
-                self.config.set("price_last_category", self._active_category)
+                self.config.set("price_last_category", self._active_category, autosave=False)
                 self._cat_btns[self._active_category].setChecked(True)
                 self._header_model.set_category_headers(self._active_category)
             self._notify_price_changed()
@@ -1358,7 +1447,7 @@ class PriceTab(QWidget):
             pass
 
     def _notify_price_changed(self) -> None:
-        # Прайс работает локально без синхронизации с Google Диском; автообновляем резервную таблицу Excel в папке программы
+        self._invalidate_items_cache()
         self._ensure_price_excel_backup(force=True)
         self.price_changed.emit()
 

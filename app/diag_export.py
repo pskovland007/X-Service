@@ -129,6 +129,29 @@ def install_global_diag_hooks() -> None:
 
         threading.excepthook = _xsvc_thread_excepthook
 
+    # Capture internal Qt warnings/criticals (works on both PySide6 and Win7 PySide2)
+    try:
+        try:
+            from PySide6.QtCore import QtMsgType, qInstallMessageHandler
+        except Exception:
+            from PySide2.QtCore import QtMsgType, qInstallMessageHandler
+
+        def _qt_msg_handler(msg_type, _context, message) -> None:
+            try:
+                txt = str(message or "").strip()
+                if not txt:
+                    return
+                if msg_type in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+                    _LOG.error("Qt: %s", txt)
+                elif msg_type == QtMsgType.QtWarningMsg:
+                    _LOG.warning("Qt: %s", txt)
+            except Exception:
+                pass
+
+        qInstallMessageHandler(_qt_msg_handler)
+    except Exception:
+        pass
+
 
 def _read_windows_proxy_info() -> str:
     if os.name != "nt":

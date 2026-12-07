@@ -418,7 +418,8 @@ class SyncWorker(QThread):
                     pass
                 try:
                     self.sheets.sync_price_sheet(main_tbl, self.cache_db)
-                    price_synced = True
+                    if getattr(self.sheets, "last_price_changed", False):
+                        price_synced = True
                 except Exception:
                     pass
                 try:
@@ -1195,6 +1196,9 @@ class MainWindow(QMainWindow):
         self._resync_flush_needed: bool = False
         self._dirty_tabs = set()
         self._catalogs_dirty_tabs = set()
+        self._tab_sync_ts_cache: Dict[str, str] = {}
+        self._known_peer_versions: Dict[str, str] = {}
+        self._last_conn_badge_sig: Tuple[Any, ...] = ()
         self._last_tab_bar_visual_sig: Tuple[str, str, str, int] = ('', '', '', 0)
         self._motivation_card: Optional[_MotivationCard] = None
         self._arcade_window: Optional[Any] = None
@@ -2096,7 +2100,10 @@ class MainWindow(QMainWindow):
         self.tab_strip.set_active_tab_context(active_bar, bg_hex)
 
     def _set_tab_bars_active_side(self, side: str) -> None:
-        self._active_side = "right" if side == "right" else "left"
+        new_side = "right" if side == "right" else "left"
+        if new_side == self._active_side and self.left_tab_bar.property("inactiveBar") == (new_side != "left"):
+            return
+        self._active_side = new_side
         self.left_tab_bar.setProperty("inactiveBar", self._active_side != "left")
         self.right_tab_bar.setProperty("inactiveBar", self._active_side != "right")
         for bar in (self.left_tab_bar, self.right_tab_bar):
@@ -2158,10 +2165,11 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, _deferred_tab_refresh)
 
         if persist and key and str(self.config.get("last_active_tab", "")) != key:
-            self.config.set("last_active_tab", key)
+            # Keep in memory (saved cleanly on closeEvent) — avoids disk/antivirus stall on every tab click!
+            self.config.set("last_active_tab", key, autosave=False)
         self._active_sel_count = 0
         self._active_sel_sum = 0
-        self._update_status_indicators()
+        self._update_minimal_footer(use_cache_only=True)
         if persist:
             self._maybe_lazy_sync_tab(w)
 
@@ -2501,19 +2509,25 @@ class MainWindow(QMainWindow):
                 txt = "● Офлайн"
             else:
                 txt = f"● Отправка очереди: {pending}"
-            self.btn_conn_status.setText(txt)
-            self.btn_conn_status.setStyleSheet(
-                "QPushButton#FooterConnStatusBtn { background: #FEF5E7; color: #B9770E; border: 1px solid #F5B041; "
-                "font-size: 8.4pt; font-weight: 700; padding: 1px 9px; border-radius: 10px; }"
-                "QPushButton#FooterConnStatusBtn:hover { background: #FDEBD0; }"
-            )
+            sig = ("warn", txt)
+            if sig != self._last_conn_badge_sig:
+                self._last_conn_badge_sig = sig
+                self.btn_conn_status.setText(txt)
+                self.btn_conn_status.setStyleSheet(
+                    "QPushButton#FooterConnStatusBtn { background: #FEF5E7; color: #B9770E; border: 1px solid #F5B041; "
+                    "font-size: 8.4pt; font-weight: 700; padding: 1px 9px; border-radius: 10px; }"
+                    "QPushButton#FooterConnStatusBtn:hover { background: #FDEBD0; }"
+                )
         else:
-            self.btn_conn_status.setText("● Онлайн")
-            self.btn_conn_status.setStyleSheet(
-                "QPushButton#FooterConnStatusBtn { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; "
-                "font-size: 8.4pt; font-weight: 600; padding: 1px 9px; border-radius: 10px; }"
-                "QPushButton#FooterConnStatusBtn:hover { background: #D4EFDF; }"
-            )
+            sig = ("ok", "● Онлайн")
+            if sig != self._last_conn_badge_sig:
+                self._last_conn_badge_sig = sig
+                self.btn_conn_status.setText("● Онлайн")
+                self.btn_conn_status.setStyleSheet(
+                    "QPushButton#FooterConnStatusBtn { background: #EAFAF1; color: #145A32; border: 1px solid #82E0AA; "
+                    "font-size: 8.4pt; font-weight: 600; padding: 1px 9px; border-radius: 10px; }"
+                    "QPushButton#FooterConnStatusBtn:hover { background: #D4EFDF; }"
+                )
 
         self._update_minimal_footer()
         for tab in self.employee_tabs.values():
@@ -2558,7 +2572,7 @@ class MainWindow(QMainWindow):
         self._active_sel_sum = max(0, int(total_rub or 0))
         self._update_minimal_footer()
 
-    def _update_minimal_footer(self) -> None:
+    def _update_minimal_footer(self, use_cache_only: bool = False) -> None:
         cur_w = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
         key = self._tab_key_for_widget(cur_w) if cur_w is not None else ""
 
@@ -2579,9 +2593,13 @@ class MainWindow(QMainWindow):
         elif key.startswith("local:"):
             parts.append("Локальный файл (.xlsx)")
         elif key:
-            tab_ts = self.cache_db.get_tab_last_sync(key)
-            if not tab_ts and key in ("search_cartridges", "search_printers", "reports"):
-                tab_ts = self.cache_db.get_meta("last_sync_at", "")
+            tab_ts = self._tab_sync_ts_cache.get(key, "")
+            if not tab_ts and not use_cache_only:
+                tab_ts = self.cache_db.get_tab_last_sync(key)
+                if not tab_ts and key in ("search_cartridges", "search_printers", "reports"):
+                    tab_ts = self.cache_db.get_meta("last_sync_at", "")
+                if tab_ts:
+                    self._tab_sync_ts_cache[key] = tab_ts
             parts.append(f"Синхр.: {tab_ts}" if tab_ts else "Синхр.: —")
         else:
             parts.append("Синхр.: —")
@@ -2906,8 +2924,15 @@ class MainWindow(QMainWindow):
                 peers_by_uid[uid] = peer
                 p_nm = str(peer.get("name") or "Сотрудник")
                 p_av = str(peer.get("avatar") or "cap_master")
+                p_ver = str(peer.get("ver") or peer.get("version") or "").strip()
                 self.cache_db.upsert_user_profile(uid, p_nm, p_av)
                 self.cache_db.update_chat_peer_identity(uid, p_nm, p_av)
+                if p_ver and self._known_peer_versions.get(uid) != p_ver:
+                    self._known_peer_versions[uid] = p_ver
+                    try:
+                        self.cache_db.set_meta(f"peer_ver:{uid}", p_ver)
+                    except Exception:
+                        pass
         for uid, win in list(self._chat_windows.items()):
             if uid in peers_by_uid:
                 win.update_peer_info(peers_by_uid[uid], online=True)
@@ -4020,16 +4045,24 @@ class MainWindow(QMainWindow):
             if prn_sid_ts and sid == prn_sid_ts:
                 self.cache_db.set_tab_last_sync("printers", ts_label)
                 self.cache_db.set_tab_last_sync("search_printers", ts_label)
+                self._tab_sync_ts_cache["printers"] = ts_label
+                self._tab_sync_ts_cache["search_printers"] = ts_label
             elif comp_sid_ts and sid == comp_sid_ts:
                 self.cache_db.set_tab_last_sync("computers", ts_label)
                 self.cache_db.set_tab_last_sync("search_printers", ts_label)
+                self._tab_sync_ts_cache["computers"] = ts_label
+                self._tab_sync_ts_cache["search_printers"] = ts_label
             else:
                 self.cache_db.set_tab_last_sync(sid, ts_label)
                 self.cache_db.set_tab_last_sync("search_cartridges", ts_label)
+                self._tab_sync_ts_cache[sid] = ts_label
+                self._tab_sync_ts_cache["search_cartridges"] = ts_label
         if typo_synced:
             self.cache_db.set_tab_last_sync("typo", ts_label)
+            self._tab_sync_ts_cache["typo"] = ts_label
         if synced_ids or typo_synced:
             self.cache_db.set_tab_last_sync("reports", ts_label)
+            self._tab_sync_ts_cache["reports"] = ts_label
 
         touched_ids = changed_ids | flushed_ids
         if bool(info.get("registry_updated")):
@@ -4064,7 +4097,12 @@ class MainWindow(QMainWindow):
         if bool(info.get("price")):
             self._dirty_tabs.add("price")
             self.cache_db.set_tab_last_sync("price", ts_label)
-            if self.pages_stack.currentWidget() is self.price_tab and self.price_tab._loaded:
+            self._tab_sync_ts_cache["price"] = ts_label
+            if (
+                self.pages_stack.currentWidget() is self.price_tab
+                and self.price_tab._loaded
+                and not self.price_tab.search_edit.hasFocus()
+            ):
                 self._dirty_tabs.discard("price")
                 self.price_tab.refresh_all(preserve_state=True)
         if bool(info.get("catalogs")):

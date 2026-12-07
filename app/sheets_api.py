@@ -420,6 +420,7 @@ class SheetsClient:
         self._client_lock = threading.RLock()
         self.last_changed_file_ids = set()
         self.last_flushed_file_ids = set()
+        self.last_price_changed: bool = False
         self._gc: Optional[Any] = None
         self._cred_path_used: Optional[str] = None
 
@@ -1649,6 +1650,7 @@ class SheetsClient:
     def sync_price_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
         from app.price_data import CATEGORY_BY_LABEL
 
+        self.last_price_changed = False
         # If local edits are waiting to be pushed, do not overwrite them!
         if cache_db.has_pending_price_sync():
             return cache_db.count_price_items()
@@ -1718,7 +1720,18 @@ class SheetsClient:
             )
 
         if parsed_items:
-            _applied, cnt = cache_db.replace_all_price_items_if_clean(parsed_items)
+            p_hash_key = f"price_sheet_hash:{main_table['spreadsheet_id']}"
+            new_p_digest = hashlib.sha256(
+                json.dumps(parsed_items, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            old_p_digest = cache_db.get_meta(p_hash_key, "")
+            if old_p_digest and old_p_digest == new_p_digest and cache_db.count_price_items() == len(parsed_items):
+                self.last_price_changed = False
+                return len(parsed_items)
+            applied, cnt = cache_db.replace_all_price_items_if_clean(parsed_items)
+            if applied:
+                cache_db.set_meta(p_hash_key, new_p_digest)
+                self.last_price_changed = True
             return cnt
         return cache_db.count_price_items()
 

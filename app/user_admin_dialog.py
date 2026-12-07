@@ -1,6 +1,7 @@
 from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -24,8 +25,11 @@ from PySide6.QtWidgets import (
 from app.avatars import AVATAR_BY_ID, AVATAR_CATALOG, render_avatar_icon, render_avatar_pixmap
 from app.cache_db import CacheDB
 from app.config import AppConfig
+from app.updater import parse_version
+from app.version import APP_VERSION
 
 DEFAULT_MASTER_ADMIN_PASSWORD = "55555"
+MIN_REMOTE_UPDATE_VERSION = (0, 1, 72)
 
 
 def verify_master_admin_password(config: AppConfig, parent: Optional[QWidget] = None) -> bool:
@@ -155,13 +159,15 @@ class _AdminEditUserDialog(QDialog):
 
 class UserAdminDialog(QDialog):
     """
-    Master-Admin dialog (password 55555) to view, edit, and delete any workstation user profile
-    across both Google _Профили and live LAN peers.
+    Master-Admin dialog (password 55555) to view, edit, delete workstation user profiles,
+    monitor installed X-Service versions across the office, and trigger remote LAN updates
+    (with a 10-second colleague warning countdown).
     """
 
-    profile_updated = Signal(dict)   # {user_id, user_name, user_avatar}
-    profile_deleted = Signal(str)    # user_id
+    profile_updated = Signal(dict)        # {user_id, user_name, user_avatar}
+    profile_deleted = Signal(str)         # user_id
     refresh_requested = Signal()
+    remote_update_requested = Signal(object)  # List[str] of target UIDs
 
     def __init__(
         self,
@@ -176,25 +182,26 @@ class UserAdminDialog(QDialog):
         self._online_peers_provider = online_peers_provider
         self._rows: List[Dict[str, Any]] = []
 
-        self.setWindowTitle("Мастер-админ — Управление пользователями")
+        self.setWindowTitle(f"Мастер-админ — Управление пользователями и версиями (ваш ПК: v{APP_VERSION})")
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
-        self.resize(700, 440)
-        self.setMinimumSize(600, 380)
+        self.resize(800, 480)
+        self.setMinimumSize(680, 410)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
         hint = QLabel(
-            "Все пользователи из сети и Google-таблицы «_Профили». "
-            "Можно исправить имя/аватарку или удалить дубли — изменения сразу применятся на онлайн-ПК."
+            "Все пользователи из локальной сети и Google-таблицы «_Профили». "
+            "Видна версия X-Сервис на каждом ПК; можно удалённо запустить обновление на выбранном ПК "
+            "или сразу у всех коллег в сети (с предупреждением 10 секунд перед перезапуском)."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("QLabel { color: #2C3E50; font-size: 9pt; background: transparent; border: none; }")
         root.addWidget(hint)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Пользователь", "Статус / IP", "Сетевой ID", "Обновлён"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Пользователь", "Статус / IP", "Версия", "Сетевой ID", "Обновлён"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -206,9 +213,48 @@ class UserAdminDialog(QDialog):
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table.doubleClicked.connect(lambda _idx: self._edit_selected())
         root.addWidget(self.table, 1)
 
+        # Row 1: Remote version updates across office LAN
+        upd_frame = QFrame()
+        upd_frame.setObjectName("AdminRemoteUpdBar")
+        upd_frame.setStyleSheet(
+            "QFrame#AdminRemoteUpdBar { background: #EBF5FB; border: 1px solid #AED6F1; border-radius: 7px; }"
+        )
+        upd_row = QHBoxLayout(upd_frame)
+        upd_row.setContentsMargins(10, 7, 10, 7)
+        upd_row.setSpacing(8)
+
+        self.lbl_upd_summary = QLabel("")
+        self.lbl_upd_summary.setStyleSheet(
+            "QLabel { color: #1B4F72; font-size: 8.9pt; font-weight: 600; background: transparent; border: none; }"
+        )
+
+        self.btn_upd_one = QPushButton("Обновить выбранного")
+        self.btn_upd_one.setFixedHeight(29)
+        self.btn_upd_one.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_upd_one.setToolTip(
+            "Отправить команду обновления на выбранный онлайн-ПК (у коллеги появится предупреждение на 10 сек)"
+        )
+        self.btn_upd_one.clicked.connect(self._update_selected)
+
+        self.btn_upd_all = QPushButton("Обновить всех (онлайн)")
+        self.btn_upd_all.setObjectName("PrimaryBtn")
+        self.btn_upd_all.setFixedHeight(29)
+        self.btn_upd_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_upd_all.setToolTip(
+            "Отправить команду обновления всем онлайн-коллегам по локальной сети (с предупреждением 10 сек)"
+        )
+        self.btn_upd_all.clicked.connect(self._update_all_online)
+
+        upd_row.addWidget(self.lbl_upd_summary, 1)
+        upd_row.addWidget(self.btn_upd_one)
+        upd_row.addWidget(self.btn_upd_all)
+        root.addWidget(upd_frame)
+
+        # Row 2: Profile management actions
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
@@ -217,7 +263,6 @@ class UserAdminDialog(QDialog):
         self.btn_refresh.clicked.connect(self._on_refresh_clicked)
 
         self.btn_edit = QPushButton("Изменить имя / иконку...")
-        self.btn_edit.setObjectName("PrimaryBtn")
         self.btn_edit.setFixedHeight(30)
         self.btn_edit.clicked.connect(self._edit_selected)
 
@@ -246,23 +291,35 @@ class UserAdminDialog(QDialog):
         self.refresh_requested.emit()
         self.reload_users()
 
+    def _read_cached_peer_version(self, uid: str) -> str:
+        try:
+            return str(self.cache_db.get_meta(f"peer_ver:{uid}", "") or "").strip()
+        except Exception:
+            return ""
+
     def reload_users(self) -> None:
+        sel_u = self._selected_user()
+        sel_uid = str(sel_u.get("user_id") or "") if sel_u else ""
+
         my_prof = self.config.get_user_profile()
         my_uid = str(my_prof.get("user_id") or "").strip()
+        my_ver_tuple = parse_version(APP_VERSION)
 
         merged: Dict[str, Dict[str, Any]] = {}
         for row in self.cache_db.get_all_profiles():
             uid = str(row.get("user_id") or "").strip()
             if not uid:
                 continue
+            is_me = uid == my_uid
             merged[uid] = {
                 "user_id": uid,
                 "user_name": str(row.get("user_name") or "").strip() or "Без имени",
                 "user_avatar": str(row.get("user_avatar") or "cap_master").strip(),
                 "updated_at": str(row.get("updated_at") or "").strip(),
-                "online": uid == my_uid,
-                "ip": "Этот ПК" if uid == my_uid else "",
-                "is_self": uid == my_uid,
+                "online": is_me,
+                "ip": "Этот ПК" if is_me else "",
+                "version": APP_VERSION if is_me else self._read_cached_peer_version(uid),
+                "is_self": is_me,
             }
 
         if my_uid and my_uid not in merged:
@@ -273,6 +330,7 @@ class UserAdminDialog(QDialog):
                 "updated_at": "",
                 "online": True,
                 "ip": "Этот ПК",
+                "version": APP_VERSION,
                 "is_self": True,
             }
 
@@ -282,6 +340,9 @@ class UserAdminDialog(QDialog):
             if not uid or uid == my_uid:
                 continue
             cur = merged.get(uid) or {}
+            p_ver = str(p.get("ver") or p.get("version") or "").strip()
+            if not p_ver:
+                p_ver = str(cur.get("version") or self._read_cached_peer_version(uid) or "")
             merged[uid] = {
                 "user_id": uid,
                 "user_name": str(p.get("name") or cur.get("user_name") or "Сотрудник").strip(),
@@ -289,6 +350,7 @@ class UserAdminDialog(QDialog):
                 "updated_at": str(cur.get("updated_at") or ""),
                 "online": True,
                 "ip": str(p.get("ip") or ""),
+                "version": p_ver,
                 "is_self": False,
             }
 
@@ -297,8 +359,28 @@ class UserAdminDialog(QDialog):
             key=lambda x: (0 if x["is_self"] else (1 if x["online"] else 2), x["user_name"].lower(), x["user_id"]),
         )
 
+        online_others = [u for u in self._rows if u["online"] and not u["is_self"]]
+        outdated_online = [
+            u for u in online_others if u["version"] and parse_version(u["version"]) < my_ver_tuple
+        ]
+        if not online_others:
+            self.lbl_upd_summary.setText("Удалённое обновление: сейчас нет других ПК в сети")
+        elif outdated_online:
+            self.lbl_upd_summary.setText(
+                f"В сети коллег: {len(online_others)} · требуют обновления (< v{APP_VERSION}): {len(outdated_online)}"
+            )
+        else:
+            self.lbl_upd_summary.setText(
+                f"В сети коллег: {len(online_others)} · версии актуальны (v{APP_VERSION})"
+            )
+        self.btn_upd_all.setEnabled(len(online_others) > 0)
+
         self.table.setRowCount(len(self._rows))
+        restore_row = -1
         for r_i, u in enumerate(self._rows):
+            if sel_uid and u["user_id"] == sel_uid:
+                restore_row = r_i
+
             name_disp = f"{u['user_name']} (Вы)" if u["is_self"] else u["user_name"]
             it0 = QTableWidgetItem(render_avatar_icon(u["user_avatar"], size=32, online_dot=u["online"]), name_disp)
             self.table.setItem(r_i, 0, it0)
@@ -310,14 +392,136 @@ class UserAdminDialog(QDialog):
             else:
                 st_txt = "○ Не в сети"
             self.table.setItem(r_i, 1, QTableWidgetItem(st_txt))
-            self.table.setItem(r_i, 2, QTableWidgetItem(u["user_id"]))
-            self.table.setItem(r_i, 3, QTableWidgetItem(u["updated_at"] or "—"))
+
+            ver_raw = str(u.get("version") or "").strip().lstrip("vV")
+            if ver_raw:
+                vt = parse_version(ver_raw)
+                if vt >= my_ver_tuple:
+                    it_ver = QTableWidgetItem(f"v{ver_raw}")
+                    it_ver.setForeground(QBrush(QColor("#145A32")))
+                    it_ver.setToolTip("Актуальная версия")
+                else:
+                    it_ver = QTableWidgetItem(f"v{ver_raw} ⬆")
+                    fnt = it_ver.font()
+                    fnt.setBold(True)
+                    it_ver.setFont(fnt)
+                    if vt < MIN_REMOTE_UPDATE_VERSION:
+                        it_ver.setForeground(QBrush(QColor("#922B21")))
+                        it_ver.setToolTip(
+                            f"Устаревшая версия (актуальная v{APP_VERSION}). "
+                            "Удалённое обновление поддерживается начиная с v0.1.72."
+                        )
+                    else:
+                        it_ver.setForeground(QBrush(QColor("#B9770E")))
+                        it_ver.setToolTip(
+                            f"Устаревшая версия (актуальная v{APP_VERSION}) — можно обновить удалённо!"
+                        )
+            else:
+                it_ver = QTableWidgetItem("—")
+                it_ver.setForeground(QBrush(QColor("#7F8C8D")))
+                it_ver.setToolTip("Версия станет видна, когда компьютер выйдет в сеть")
+            it_ver.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(r_i, 2, it_ver)
+
+            self.table.setItem(r_i, 3, QTableWidgetItem(u["user_id"]))
+            self.table.setItem(r_i, 4, QTableWidgetItem(u["updated_at"] or "—"))
+
+        if restore_row >= 0:
+            self.table.selectRow(restore_row)
 
     def _selected_user(self) -> Optional[Dict[str, Any]]:
         row = self.table.currentRow()
         if 0 <= row < len(self._rows):
             return self._rows[row]
         return None
+
+    def _update_selected(self) -> None:
+        u = self._selected_user()
+        if not u:
+            QMessageBox.information(self, "Выбор", "Выберите онлайн-пользователя в таблице.")
+            return
+        if u["is_self"]:
+            QMessageBox.information(
+                self,
+                "Обновление этого ПК",
+                "Для обновления своего ПК используйте «Настройки → Рабочее место → Проверить обновления».",
+            )
+            return
+        if not u["online"]:
+            QMessageBox.information(
+                self,
+                "Пользователь не в сети",
+                f"Компьютер «{u['user_name']}» сейчас не в сети. "
+                "Удалённую команду обновления можно отправить только онлайн-ПК.",
+            )
+            return
+
+        ver_raw = str(u.get("version") or "").strip().lstrip("vV")
+        old_warn = ""
+        if ver_raw and parse_version(ver_raw) < MIN_REMOTE_UPDATE_VERSION:
+            old_warn = (
+                f"\n\nВнимание: на этом ПК сейчас стоит v{ver_raw} (старше v0.1.72) — "
+                "приём удалённых команд появился в v0.1.72, поэтому до v0.1.72 его нужно обновить вручную или батником."
+            )
+
+        ans = QMessageBox.question(
+            self,
+            "Удалённое обновление ПК",
+            f"Отправить команду обновления на компьютер «{u['user_name']}» ({u['ip'] or 'LAN'})?\n\n"
+            "Программа скачает последнюю версию с GitHub, покажет коллеге предупреждение на 10 секунд "
+            "(с возможностью отложить на 1 минуту) и перезапустится." + old_warn,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.remote_update_requested.emit([u["user_id"]])
+        QMessageBox.information(
+            self,
+            "Команда отправлена",
+            f"Команда обновления отправлена на ПК «{u['user_name']}».",
+        )
+
+    def _update_all_online(self) -> None:
+        my_ver_tuple = parse_version(APP_VERSION)
+        online_others = [u for u in self._rows if u["online"] and not u["is_self"]]
+        if not online_others:
+            QMessageBox.information(self, "Нет коллег в сети", "Сейчас в локальной сети нет других открытых ПК.")
+            return
+
+        outdated = [u for u in online_others if (not u["version"]) or parse_version(u["version"]) < my_ver_tuple]
+        if outdated:
+            target_list = outdated
+            scope_note = f"устаревшие онлайн-ПК ({len(outdated)} из {len(online_others)})"
+        else:
+            target_list = online_others
+            scope_note = f"все онлайн-ПК ({len(online_others)} шт., чтобы подтянуть новый релиз с GitHub)"
+
+        names_preview = ", ".join(
+            f"{u['user_name']} (v{u['version']})" if u["version"] else u["user_name"]
+            for u in target_list[:10]
+        )
+        if len(target_list) > 10:
+            names_preview += f" и ещё {len(target_list) - 10}"
+
+        ans = QMessageBox.question(
+            self,
+            "Массовое обновление офиса",
+            f"Запустить удалённое обновление на {scope_note}?\n\n"
+            f"Получатели: {names_preview}\n\n"
+            "На каждом ПК программа скачает последний релиз с GitHub, покажет коллеге "
+            "предупреждение с отсчётом 10 секунд и перезапустится.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        uids = [u["user_id"] for u in target_list]
+        self.remote_update_requested.emit(uids)
+        QMessageBox.information(
+            self,
+            "Команда отправлена",
+            f"Команда удалённого обновления отправлена на {len(uids)} ПК.",
+        )
 
     def _edit_selected(self) -> None:
         u = self._selected_user()
