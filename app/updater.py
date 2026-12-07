@@ -479,14 +479,19 @@ def _verify_zip_integrity(zip_path: Path) -> bool:
         return False
 
 
-def _stage_zip_bundle(zip_path: Path, current_exe_name: str) -> Tuple[Optional[Path], Optional[Path], str]:
+def _stage_zip_bundle(
+    zip_path: Path,
+    current_exe_name: str,
+    work_dir: Optional[Path] = None,
+) -> Tuple[Optional[Path], Optional[Path], str]:
     """
-    Extracts an --onedir ZIP bundle into a clean temp staging directory using Python's built-in zipfile
-    (100% compatible with Windows 7 PowerShell 2.0 and Windows 10/11), normalizes the root EXE filename
-    to match `current_exe_name` (so pinned taskbar icons & shortcuts keep working!), and writes a manifest.
+    Extracts an --onedir ZIP bundle into a clean staging directory (preferring work_dir on the same
+    NTFS volume so Move-Item is atomic & instant and avoids Windows %TEMP% 8.3 short-path mismatches!),
+    normalizes the root EXE filename to match `current_exe_name`, and writes a manifest.
     Returns (stage_container_dir, stage_root_dir, error_msg).
     """
-    stage_container = Path(tempfile.gettempdir()) / f"xservice_upd_stage_{os.getpid()}_{int(time.time())}"
+    base_stage = work_dir if (work_dir is not None and work_dir.exists()) else Path(tempfile.gettempdir())
+    stage_container = (base_stage / f"_xservice_upd_stage_{os.getpid()}_{int(time.time())}").resolve()
     try:
         if stage_container.exists():
             shutil.rmtree(stage_container, ignore_errors=True)
@@ -549,7 +554,14 @@ def _stage_zip_bundle(zip_path: Path, current_exe_name: str) -> Tuple[Optional[P
         rel_files.sort()
         (stage_root / MANIFEST_FILENAME).write_text("\n".join(rel_files), encoding="utf-8")
 
-        return stage_container, stage_root, ""
+        stage_root_res = stage_root.resolve()
+        staged_internal = stage_root_res / "_internal"
+        if staged_internal.exists():
+            py_dlls = list(staged_internal.glob("python3*.dll"))
+            if not py_dlls:
+                shutil.rmtree(stage_container, ignore_errors=True)
+                return None, None, "В распакованном обновлении повреждена папка _internal (нет python3*.dll)."
+        return stage_container.resolve(), stage_root_res, ""
     except Exception as exc:
         shutil.rmtree(stage_container, ignore_errors=True)
         return None, None, f"Не удалось распаковать архив обновления: {exc}"
@@ -671,11 +683,11 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
 
 def _launch_ps_zip_swap(zip_path: Path, relaunch: bool = True) -> Tuple[bool, str]:
     current_exe = Path(sys.executable).resolve()
-    work_dir = current_exe.parent
+    work_dir = current_exe.parent.resolve()
     pid = os.getpid()
     ppid = os.getppid() if hasattr(os, "getppid") else 0
 
-    stage_container, stage_root, err = _stage_zip_bundle(zip_path, current_exe.name)
+    stage_container, stage_root, err = _stage_zip_bundle(zip_path, current_exe.name, work_dir=work_dir)
     if stage_container is None or stage_root is None:
         return False, err or "Не удалось подготовить файлы обновления."
 
@@ -709,68 +721,105 @@ $oldManifest = '{_ps_escape(str(manifest_dst))}'
 $newManifest = '{_ps_escape(str(manifest_src))}'
 $protected = @({protected_ps})
 
+# Resolve real NTFS long paths to eliminate Windows 8.3 short-path (~1) substring bugs forever
+try {{ $stageRoot = (Get-Item -LiteralPath $stageRoot).FullName.TrimEnd('\') }} catch {{}}
+try {{ $workDir = (Get-Item -LiteralPath $workDir).FullName.TrimEnd('\') }} catch {{}}
+
 {_build_wait_pids_ps(pid, ppid)}
 
-# Remove old _internal directory (PyInstaller 6 --onedir runtime) so no stale DLLs remain
-$oldInternal = Join-Path $workDir '_internal'
-if (Test-Path -LiteralPath $oldInternal) {{
-    for ($k = 0; $k -lt 15; $k++) {{
+# Kill any remaining X-Service process running from this exact workDir so _internal isn't locked
+try {{
+    Get-Process -Name 'X-Service*' -ErrorAction SilentlyContinue | ForEach-Object {{
         try {{
-            Remove-Item -LiteralPath $oldInternal -Recurse -Force -ErrorAction Stop
-            break
-        }} catch {{
-            Start-Sleep -Milliseconds 350
+            if ($_.Path -and $_.Path.ToLower().StartsWith($workDir.ToLower())) {{
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }}
+        }} catch {{}}
+    }}
+}} catch {{}}
+Start-Sleep -Milliseconds 350
+
+$stagedInternal = Join-Path $stageRoot '_internal'
+$dstInternal = Join-Path $workDir '_internal'
+$bakInternal = Join-Path $workDir '_internal_upd_bak'
+$swapOk = $true
+
+# Step 1: Atomic swap of _internal directory (instant rename on same volume + automatic rollback!)
+if (Test-Path -LiteralPath $stagedInternal) {{
+    if (Test-Path -LiteralPath $bakInternal) {{
+        Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    $movedOld = $false
+    if (Test-Path -LiteralPath $dstInternal) {{
+        for ($k = 0; $k -lt 25; $k++) {{
+            try {{
+                Move-Item -LiteralPath $dstInternal -Destination $bakInternal -Force -ErrorAction Stop
+                $movedOld = $true
+                break
+            }} catch {{
+                Start-Sleep -Milliseconds 300
+            }}
+        }}
+        if (-not $movedOld) {{
+            $swapOk = $false
+        }}
+    }}
+    if ($swapOk) {{
+        $movedNew = $false
+        for ($k = 0; $k -lt 20; $k++) {{
+            try {{
+                Move-Item -LiteralPath $stagedInternal -Destination $dstInternal -Force -ErrorAction Stop
+                $movedNew = $true
+                break
+            }} catch {{
+                Start-Sleep -Milliseconds 250
+            }}
+        }}
+        if (-not $movedNew) {{
+            # Rollback old _internal immediately so app stays 100% bootable!
+            if ($movedOld -and (Test-Path -LiteralPath $bakInternal) -and (-not (Test-Path -LiteralPath $dstInternal))) {{
+                Move-Item -LiteralPath $bakInternal -Destination $dstInternal -Force -ErrorAction SilentlyContinue
+            }}
+            $swapOk = $false
         }}
     }}
 }}
 
-# Clean obsolete files listed in previous app manifest (never touches protected user data!)
-if ((Test-Path -LiteralPath $oldManifest) -and (Test-Path -LiteralPath $newManifest)) {{
-    $newSet = @{{}}
-    foreach ($ln in (Get-Content -LiteralPath $newManifest)) {{
-        $t = ($ln -as [string]).Trim().ToLower()
-        if ($t) {{ $newSet[$t] = $true }}
-    }}
-    foreach ($ln in (Get-Content -LiteralPath $oldManifest)) {{
-        $rel = ($ln -as [string]).Trim()
-        if (-not $rel) {{ continue }}
-        $low = $rel.ToLower()
-        $top = ($low.Split('\')[0])
+# Step 2: Copy/replace remaining root files (X-Service.exe, manifest, etc.) — never touching protected user data
+if ($swapOk) {{
+    $srcItems = Get-ChildItem -LiteralPath $stageRoot -Recurse | Where-Object {{ -not $_.PSIsContainer }}
+    foreach ($f in $srcItems) {{
+        if ($f.FullName.Length -le $stageRoot.Length) {{ continue }}
+        if (-not $f.FullName.ToLower().StartsWith($stageRoot.ToLower())) {{ continue }}
+        $rel = $f.FullName.Substring($stageRoot.Length).TrimStart('\')
+        $top = ($rel.Split('\')[0]).ToLower()
         if ($protected -contains $top) {{ continue }}
-        if (-not $newSet.ContainsKey($low)) {{
-            $obs = Join-Path $workDir $rel
-            if (Test-Path -LiteralPath $obs) {{
-                Remove-Item -LiteralPath $obs -Force -ErrorAction SilentlyContinue
+        if ($top -eq '_internal') {{ continue }}
+        $dst = Join-Path $workDir $rel
+        $dstDir = Split-Path -Parent $dst
+        if ($dstDir -and (-not (Test-Path -LiteralPath $dstDir))) {{
+            New-Item -ItemType Directory -Path $dstDir -Force -ErrorAction SilentlyContinue | Out-Null
+        }}
+        for ($j = 0; $j -lt 25; $j++) {{
+            try {{
+                Copy-Item -LiteralPath $f.FullName -Destination $dst -Force -ErrorAction Stop
+                break
+            }} catch {{
+                Start-Sleep -Milliseconds 300
             }}
         }}
     }}
 }}
 
-# Copy every staged file into $workDir (PowerShell 2.0 / Win7 safe, zero directory-nesting bugs)
-$srcFiles = Get-ChildItem -LiteralPath $stageRoot -Recurse | Where-Object {{ -not $_.PSIsContainer }}
-foreach ($f in $srcFiles) {{
-    if ($f.FullName.Length -le $stageRoot.Length) {{ continue }}
-    $rel = $f.FullName.Substring($stageRoot.Length).TrimStart('\')
-    $top = ($rel.Split('\')[0]).ToLower()
-    if ($protected -contains $top) {{ continue }}
-    $dst = Join-Path $workDir $rel
-    $dstDir = Split-Path -Parent $dst
-    if ($dstDir -and (-not (Test-Path -LiteralPath $dstDir))) {{
-        New-Item -ItemType Directory -Path $dstDir -Force -ErrorAction SilentlyContinue | Out-Null
+# Cleanup backup & staging only after verifying _internal is intact
+if ($swapOk) {{
+    if (Test-Path -LiteralPath $bakInternal) {{
+        Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
     }}
-    for ($j = 0; $j -lt 20; $j++) {{
-        try {{
-            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force -ErrorAction Stop
-            break
-        }} catch {{
-            Start-Sleep -Milliseconds 300
-        }}
-    }}
+    Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $verFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $attFile -Force -ErrorAction SilentlyContinue
 }}
-
-Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $verFile -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $attFile -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $stageContainer -Recurse -Force -ErrorAction SilentlyContinue
 
 {relaunch_block}
