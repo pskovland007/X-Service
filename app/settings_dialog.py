@@ -1997,7 +1997,12 @@ class SettingsDialog(QDialog):
             return
         self._apply_draft_to_config(save=False)
         self.sheets.reset_client()
-        ok, msg = self.sheets.test_connection(self.printers_draft)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            ok, msg = self.sheets.test_connection(self.printers_draft)
+        finally:
+            QApplication.restoreOverrideCursor()
         prefix = "✅" if ok else "❌"
         QMessageBox.information(self, "Проверка связи (Принтеры)", f"{prefix} {self.printers_draft['name']}: {msg}")
 
@@ -2062,7 +2067,12 @@ class SettingsDialog(QDialog):
             return
         self._apply_draft_to_config(save=False)
         self.sheets.reset_client()
-        ok, msg = self.sheets.test_connection(self.computers_draft)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            ok, msg = self.sheets.test_connection(self.computers_draft)
+        finally:
+            QApplication.restoreOverrideCursor()
         prefix = "✅" if ok else "❌"
         QMessageBox.information(self, "Проверка связи (Компьютеры)", f"{prefix} {self.computers_draft['name']}: {msg}")
 

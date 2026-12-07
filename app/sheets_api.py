@@ -378,7 +378,7 @@ def _retry_on_quota(
 ) -> Any:
     """Automatically retries on Google Sheets API 429/5xx AND transient TCP 10054 / ConnectionReset errors."""
     waits = [32, 45, 62, 65, 65]
-    net_waits = [1, 2, 4]
+    net_waits = [1, 2]
     net_attempts = 0
     for attempt in range(max_retries + 1):
         try:
@@ -418,6 +418,41 @@ class SheetsClient:
         self._gc: Optional[Any] = None
         self._cred_path_used: Optional[str] = None
 
+    @staticmethod
+    def _patch_gspread_session(gc: Any) -> None:
+        """
+        Hardens gspread's underlying requests/AuthorizedSession against Windows 7 / NAT
+        WinError 10054 (stale keep-alive connection resets): closes dead sockets and
+        automatically retries on fresh TCP connections with safe timeouts.
+        """
+        http_cli = getattr(gc, "http_client", None)
+        sess = getattr(http_cli, "session", None) if http_cli is not None else getattr(gc, "session", None)
+        if sess is None or getattr(sess, "_xsvc_patched", False):
+            return
+        orig_request = sess.request
+
+        def _resilient_request(method, url, *args, **kwargs):
+            if "timeout" not in kwargs or kwargs["timeout"] is None:
+                kwargs["timeout"] = (10, 45)
+            waits = (0.6, 1.5, 3.0)
+            for attempt in range(len(waits) + 1):
+                try:
+                    return orig_request(method, url, *args, **kwargs)
+                except Exception as exc:
+                    if not _is_transient_net_error(exc) or attempt >= len(waits):
+                        raise
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                    hdrs = dict(kwargs.get("headers") or {})
+                    hdrs["Connection"] = "close"
+                    kwargs["headers"] = hdrs
+                    time.sleep(waits[attempt])
+
+        sess.request = _resilient_request
+        sess._xsvc_patched = True
+
     def _get_client(self) -> Any:
         with self._lock:
             cred_path = self.config.resolve_credentials_path()
@@ -429,11 +464,20 @@ class SheetsClient:
             if self._gc is None or self._cred_path_used != str(cred_path):
                 creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
                 self._gc = _get_gspread().authorize(creds)
+                self._patch_gspread_session(self._gc)
                 self._cred_path_used = str(cred_path)
             return self._gc
 
     def reset_client(self) -> None:
         with self._lock:
+            if self._gc is not None:
+                try:
+                    hc = getattr(self._gc, "http_client", None)
+                    sess = getattr(hc, "session", None) if hc is not None else getattr(self._gc, "session", None)
+                    if sess is not None:
+                        sess.close()
+                except Exception:
+                    pass
             self._gc = None
             self._cred_path_used = None
 

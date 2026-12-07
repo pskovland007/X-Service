@@ -876,8 +876,9 @@ class ComputersTab(QWidget):
         r2 = QHBoxLayout()
         r2.setSpacing(6)
 
-        self.works_btn = PrinterWorksPopupButton(accent_hex=self.palette_cfg["accent"], parent=self)
+        self.works_btn = PrinterWorksPopupButton("Типовые работы ПК", accent_hex=self.palette_cfg["accent"], parent=self)
         self.works_btn.setMinimumWidth(155)
+        self.works_btn.add_work_requested.connect(self._add_computer_work_inline)
         self.works_btn.selection_changed.connect(self._sync_cost_from_works)
 
         btn_add_work = QPushButton("+")
@@ -1245,14 +1246,11 @@ class ComputersTab(QWidget):
         device = self.device_box.text().strip()
         serial = self.serial_edit.text().strip()
 
-        parts_work = []
-        w_sel = self.works_btn.selected_text().strip()
-        if w_sel:
-            parts_work.append(w_sel)
+        parts_work = list(self.works_btn.formatted_work_parts())
         w_extra = self.work_extra_edit.text().strip()
         if w_extra:
             parts_work.append(w_extra)
-        work = ", ".join(parts_work)
+        work = ", ".join(p for p in parts_work if str(p or "").strip())
 
         if not (client or device or work):
             QMessageBox.warning(self, "Пустая запись", "Укажите хотя бы клиента, устройство или выполненную работу.")
@@ -1333,6 +1331,7 @@ class ComputersTab(QWidget):
         self._custom_gap_rows.clear()
         self.model.set_rows(rows)
         self._apply_row_heights()
+        self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
         if scroll_to_bottom and rows:
             QTimer.singleShot(25, self.table.scrollToBottom)
 
