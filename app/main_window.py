@@ -45,6 +45,8 @@ from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import EmployeeTab, _norm_org_key
 from app.logger import get_logger
+from app.diag_export import install_global_diag_hooks
+from app.net_bypass import stop_local_bypass_proxy
 from app.paths import get_app_dir, get_chat_sound_wav, get_icon_ico, get_icon_png, get_typo_sound_wav
 from app.price_tab import PriceTab
 from app.computers_tab import ComputersTab
@@ -1220,7 +1222,17 @@ class MainWindow(QMainWindow):
         self._tray_toast: Optional[_SilentTrayToast] = None
         self._last_tray_alert_kind: str = ""
         self._last_tray_alert_peer_uid: str = ""
+        install_global_diag_hooks()
         self._log = get_logger("main_window")
+        self._remote_update_requested_by: str = ""
+        self._remote_update_countdown_dlg: Optional[QDialog] = None
+        self._log.info(
+            "Запуск %s v%s | DPI-обход=%s | прокси=%s",
+            APP_NAME,
+            APP_VERSION,
+            bool(config.get("google_dpi_bypass", True)),
+            str(config.get("google_proxy", "") or "нет"),
+        )
         self._search_prefs: Dict[str, Any] = config.get_table_prefs("search", is_search=True)
         self._search_custom_gap_rows = set()
 
@@ -2693,6 +2705,8 @@ class MainWindow(QMainWindow):
         dlg.profile_updated.connect(self._on_admin_edit_user)
         dlg.profile_deleted.connect(self._on_admin_delete_user)
         dlg.refresh_requested.connect(lambda d=dlg: self._refresh_admin_dialog_from_google(d))
+        if hasattr(dlg, "remote_update_requested"):
+            dlg.remote_update_requested.connect(self._on_admin_remote_update_requested)
         self._refresh_admin_dialog_from_google(dlg)
         dlg.exec()
 
@@ -2778,11 +2792,54 @@ class MainWindow(QMainWindow):
         )
         self._refresh_online_avatars()
 
+    def _on_admin_remote_update_requested(self, target_uids: List[str]) -> None:
+        uids = [str(u or "").strip() for u in (target_uids or []) if str(u or "").strip()]
+        if not uids:
+            return
+        my_uid = str(self.config.get_user_id() or "").strip()
+        my_name = str(self.config.get_user_profile().get("user_name") or "Администратор")
+        online = list(self._lan_presence.get_online_peers())
+        sent_cnt = 0
+        if "*" in uids or "ALL" in uids:
+            targets = [p for p in online if str(p.get("uid") or "") != my_uid]
+            if targets:
+                self._lan_chat.broadcast_admin_profile_cmd_async(
+                    targets,
+                    action="remote_update",
+                    target_uid="*",
+                    user_name=my_name,
+                    user_avatar=APP_VERSION,
+                )
+                sent_cnt = len(targets)
+        else:
+            uid_set = set(uids)
+            for p in online:
+                puid = str(p.get("uid") or "").strip()
+                if puid in uid_set and puid != my_uid:
+                    self._lan_chat.broadcast_admin_profile_cmd_async(
+                        [p],
+                        action="remote_update",
+                        target_uid=puid,
+                        user_name=my_name,
+                        user_avatar=APP_VERSION,
+                    )
+                    sent_cnt += 1
+        self._log.info("Отправлена команда удалённого обновления на %d ПК (цели: %s)", sent_cnt, uids)
+        self.statusBar().showMessage(
+            f"Команда обновления отправлена по LAN на {sent_cnt} ПК (с предупреждением 10 сек).",
+            7000,
+        )
+
     def _on_admin_profile_command(self, cmd: Dict[str, Any]) -> None:
         target_uid = str(cmd.get("target_uid") or "").strip()
         action = str(cmd.get("action") or "").strip().lower()
         my_uid = str(self.config.get_user_id() or "").strip()
         if not target_uid:
+            return
+        if action == "remote_update":
+            if target_uid in (my_uid, "*", "ALL"):
+                initiator = str(cmd.get("user_name") or "Администратор").strip()
+                self._handle_remote_update_command(initiator)
             return
         if target_uid != my_uid:
             if action == "delete":
@@ -4086,6 +4143,7 @@ class MainWindow(QMainWindow):
         self._is_online = not offline_likely
         self.progress_bar.setVisible(False)
         self._update_status_indicators()
+        self._log.warning("Ошибка синхронизации (offline=%s): %s", offline_likely, err)
         short_err = (err or "Нет связи с Google").splitlines()[0]
         self.statusBar().showMessage(f"Офлайн / ошибка связи: {short_err}")
         if not silent and self.cache_db.count_pending_ops() == 0:
@@ -4569,15 +4627,136 @@ class MainWindow(QMainWindow):
         )
         checker.download_progress.connect(self._on_update_downloading)
         checker.update_ready.connect(self._on_update_ready)
-        checker.up_to_date.connect(lambda _v: setattr(self, "_update_busy", False))
-        checker.check_failed.connect(lambda _e: setattr(self, "_update_busy", False))
+        checker.up_to_date.connect(self._on_update_up_to_date)
+        checker.check_failed.connect(self._on_update_check_failed)
         self._track_worker(checker)
         checker.start()
+
+    def _on_update_up_to_date(self, _ver: str) -> None:
+        self._update_busy = False
+        if self._remote_update_requested_by:
+            self._remote_update_requested_by = ""
+            self.statusBar().showMessage(f"У вас уже установлена актуальная версия v{APP_VERSION}.", 6000)
+
+    def _on_update_check_failed(self, err: str) -> None:
+        self._update_busy = False
+        if self._remote_update_requested_by:
+            self._log.warning("Удалённое обновление не удалось: %s", err)
+            self._remote_update_requested_by = ""
 
     def _on_update_downloading(self, new_ver: str, pct: int) -> None:
         self.update_label.setText(f"Обнаружена новая версия X-Сервис v{new_ver} — скачивание: {pct}%...")
         self.btn_apply_upd.setVisible(False)
         self.update_banner.setVisible(True)
+
+    def _handle_remote_update_command(self, initiator: str) -> None:
+        self._log.info("Получена команда удалённого обновления от: %s", initiator)
+        self._remote_update_requested_by = initiator or "Администратор"
+        self.statusBar().showMessage(
+            f"{self._remote_update_requested_by} запустил обновление X-Сервис — загрузка новой версии...",
+            9000,
+        )
+        if self._pending_update_path and os.path.exists(self._pending_update_path):
+            ver = self._pending_update_version or "новую"
+            self._show_remote_update_countdown(ver, self._pending_update_path, self._remote_update_requested_by)
+            return
+        if not self._update_busy:
+            self._start_update_check(manual=True)
+
+    def _show_remote_update_countdown(self, new_ver: str, file_path: str, initiator: str) -> None:
+        if self._remote_update_countdown_dlg is not None:
+            try:
+                if self._remote_update_countdown_dlg.isVisible():
+                    return
+            except RuntimeError:
+                pass
+        self._pending_update_path = file_path
+        self._remote_update_requested_by = ""
+
+        # Ensure app is visible or notify via tray so colleague sees the 10-second warning
+        if self.isHidden() or self.isMinimized():
+            self._show_tray_notification(
+                f"Обновление X-Сервис v{new_ver}",
+                f"{initiator} запустил обновление. Перезапуск через 10 секунд.",
+            )
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Обновление {APP_NAME} до v{new_ver}")
+        dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        dlg.setModal(False)
+        dlg.setFixedWidth(440)
+        self._remote_update_countdown_dlg = dlg
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        lbl_info = QLabel(
+            f"<b>{escape(initiator)}</b> запустил обновление <b>{APP_NAME}</b> до версии <b>v{escape(str(new_ver))}</b>.<br><br>"
+            "Завершите текущий ввод — данные и черновики не пропадут."
+        )
+        lbl_info.setWordWrap(True)
+        lay.addWidget(lbl_info)
+
+        secs_left = [10]
+        lbl_cnt = QLabel("Автоматический перезапуск через <b>10 сек.</b>")
+        lbl_cnt.setStyleSheet("QLabel { color: #922B21; font-size: 10.5pt; }")
+        lay.addWidget(lbl_cnt)
+
+        bar = QProgressBar()
+        bar.setRange(0, 10)
+        bar.setValue(10)
+        bar.setFixedHeight(16)
+        lay.addWidget(bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_delay = QPushButton("Отложить на 1 мин")
+        btn_now = QPushButton("Обновить сейчас")
+        btn_now.setObjectName("PrimaryBtn")
+        btn_row.addWidget(btn_delay)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_now)
+        lay.addLayout(btn_row)
+
+        timer = QTimer(dlg)
+        timer.setInterval(1000)
+
+        def _do_now() -> None:
+            timer.stop()
+            dlg.close()
+            self._remote_update_countdown_dlg = None
+            self._apply_update()
+
+        def _do_delay() -> None:
+            timer.stop()
+            dlg.close()
+            self._remote_update_countdown_dlg = None
+            self.statusBar().showMessage(
+                f"Обновление до v{new_ver} отложено на 1 минуту.",
+                8000,
+            )
+            QTimer.singleShot(
+                60000,
+                lambda v=new_ver, fp=file_path, ini=initiator: self._show_remote_update_countdown(v, fp, ini),
+            )
+
+        def _on_tick() -> None:
+            secs_left[0] -= 1
+            if secs_left[0] <= 0:
+                _do_now()
+            else:
+                bar.setValue(secs_left[0])
+                lbl_cnt.setText(f"Автоматический перезапуск через <b>{secs_left[0]} сек.</b>")
+
+        timer.timeout.connect(_on_tick)
+        btn_now.clicked.connect(_do_now)
+        btn_delay.clicked.connect(_do_delay)
+        dlg.rejected.connect(timer.stop)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        timer.start()
 
     def _on_update_ready(self, new_ver: str, file_path: str) -> None:
         self._update_busy = False
@@ -4588,6 +4767,8 @@ class MainWindow(QMainWindow):
         )
         self.btn_apply_upd.setVisible(True)
         self.update_banner.setVisible(True)
+        if self._remote_update_requested_by:
+            self._show_remote_update_countdown(new_ver, file_path, self._remote_update_requested_by)
 
     def _install_update_from_path(self, file_path: str) -> None:
         self._pending_update_path = file_path
@@ -4858,6 +5039,10 @@ class MainWindow(QMainWindow):
             self._lan_presence.stop()
         if getattr(self, "_lan_chat", None) is not None:
             self._lan_chat.stop()
+        try:
+            stop_local_bypass_proxy()
+        except Exception:
+            pass
         for cw in list(getattr(self, "_chat_windows", {}).values()):
             try:
                 cw.close()

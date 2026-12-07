@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTabBar,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -48,6 +49,8 @@ from app.config import (
     set_windows_autostart,
 )
 from app.paths import get_app_dir, get_backups_dir
+from app.diag_export import export_diagnostic_report, reveal_file_in_explorer
+from app.net_bypass import clear_bypass_route_cache, get_bypass_diagnostics
 from app.sheets_api import SheetsClient
 from app.themes import PASTEL_PRESETS, default_theme_for_index, get_theme_palette
 from app.updater import UpdateCheckerThread
@@ -134,16 +137,15 @@ class ArchiveLoadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class _ConnectionTestWorker(QThread):
-    """Runs Google Sheets connection test(s) off the GUI thread so Settings NEVER freezes."""
+class _AllTablesTestWorker(QThread):
+    """Runs unified lightweight connection test for all configured tables in background."""
 
-    progress = Signal(str)
-    finished_result = Signal(str, str)
+    progress = Signal(int, int, str)
+    finished_results = Signal(object)
 
-    def __init__(self, sheets: SheetsClient, title: str, targets: List[Dict[str, Any]], parent=None):
+    def __init__(self, sheets: SheetsClient, targets: List[Dict[str, Any]], parent=None):
         super().__init__(parent)
         self.sheets = sheets
-        self.title = title
         self.targets = [dict(t) for t in targets]
         self._cancelled = False
 
@@ -151,20 +153,73 @@ class _ConnectionTestWorker(QThread):
         self._cancelled = True
 
     def run(self) -> None:
-        lines: List[str] = []
-        total = len(self.targets)
-        for idx, t in enumerate(self.targets, start=1):
-            if self._cancelled:
-                return
-            nm = str(t.get("name") or "Таблица")
-            self.progress.emit(f"Проверка связи ({idx}/{total}): «{nm}»...")
-            ok, msg = self.sheets.test_connection(t)
-            if self._cancelled:
-                return
-            prefix = "✅" if ok else "❌"
-            lines.append(f"{prefix} {nm}: {msg}")
+        res = self.sheets.test_all_connections(
+            self.targets,
+            progress_cb=lambda idx, tot, msg: self.progress.emit(idx, tot, msg),
+            cancel_check=lambda: self._cancelled,
+        )
         if not self._cancelled:
-            self.finished_result.emit(self.title, "\n\n".join(lines))
+            self.finished_results.emit(res)
+
+
+class _UnifiedTestReportDialog(QDialog):
+    """Clean summary dialog for the unified connection test with 1-click log export."""
+
+    def __init__(
+        self,
+        summary_title: str,
+        report_plain: str,
+        report_html: str,
+        on_export_log_cb=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Отчёт проверки связи со всеми таблицами")
+        self.setMinimumSize(620, 420)
+        self._report_plain = report_plain
+        self._on_export_log_cb = on_export_log_cb
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QLabel(summary_title)
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet("QLabel { font-size: 11pt; font-weight: 700; color: #1B4F72; }")
+        lay.addWidget(hdr)
+
+        view = QTextEdit()
+        view.setReadOnly(True)
+        view.setHtml(report_html)
+        view.setStyleSheet(
+            "QTextEdit { background: #FFFFFF; border: 1px solid #CFD8DC; border-radius: 6px; "
+            "padding: 8px; font-size: 9.4pt; }"
+        )
+        lay.addWidget(view, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_export = QPushButton("Выгрузить лог для диагностики")
+        btn_export.clicked.connect(self._do_export)
+        btn_copy = QPushButton("Копировать отчёт")
+        btn_copy.clicked.connect(self._do_copy)
+        btn_close = QPushButton("Закрыть")
+        btn_close.setObjectName("PrimaryBtn")
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_export)
+        btn_row.addWidget(btn_copy)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+        fit_dialog_to_screen(self, 680, 480)
+
+    def _do_copy(self) -> None:
+        QApplication.clipboard().setText(self._report_plain)
+        QMessageBox.information(self, "Скопировано", "Отчёт скопирован в буфер обмена.")
+
+    def _do_export(self) -> None:
+        if self._on_export_log_cb is not None:
+            self._on_export_log_cb(extra_notes=self._report_plain)
 
 
 class TableEditDialog(QDialog):
@@ -747,11 +802,15 @@ class SettingsDialog(QDialog):
         self.btn_install_upd.setObjectName("PrimaryBtn")
         self.btn_install_upd.setVisible(False)
         self.btn_install_upd.clicked.connect(self._install_downloaded_update)
+        self.btn_export_log_work = QPushButton("Выгрузить лог")
+        self.btn_export_log_work.setToolTip("Сохранить файл диагностики X-Service-Log.txt и открыть папку с ним")
+        self.btn_export_log_work.clicked.connect(lambda: self._export_diagnostic_log())
         u_row.addWidget(self.upd_ver_lbl)
         u_row.addSpacing(10)
         u_row.addWidget(self.btn_check_upd)
         u_row.addWidget(self.btn_install_upd)
         u_row.addStretch()
+        u_row.addWidget(self.btn_export_log_work)
         u_lay.addLayout(u_row)
 
         self.upd_progress = QProgressBar()
@@ -905,12 +964,9 @@ class SettingsDialog(QDialog):
         btn_sys_cfg.clicked.connect(self._edit_system_table)
         btn_sys_clear = QPushButton("Отключить")
         btn_sys_clear.clicked.connect(self._clear_system_table)
-        btn_sys_test = QPushButton("Проверить связь")
-        btn_sys_test.clicked.connect(self._test_system_connection)
         sys_btns.addWidget(btn_sys_cfg)
         sys_btns.addWidget(btn_sys_clear)
         sys_btns.addStretch()
-        sys_btns.addWidget(btn_sys_test)
         sys_lay.addLayout(sys_btns)
         t1_layout.addWidget(sys_box)
 
@@ -972,16 +1028,13 @@ class SettingsDialog(QDialog):
         btn_add = QPushButton("+ Добавить таблицу")
         btn_edit = QPushButton("Изменить / Цвет")
         btn_del = QPushButton("Удалить")
-        btn_test = QPushButton("Проверить связь")
         btn_add.clicked.connect(self._add_table)
         btn_edit.clicked.connect(self._edit_table)
         btn_del.clicked.connect(self._del_table)
-        btn_test.clicked.connect(self._test_connections)
         btn_row.addWidget(btn_add)
         btn_row.addWidget(btn_edit)
         btn_row.addWidget(btn_del)
         btn_row.addStretch()
-        btn_row.addWidget(btn_test)
         tbl_lay.addLayout(btn_row)
         t1_layout.addWidget(tbl_box)
 
@@ -1001,13 +1054,10 @@ class SettingsDialog(QDialog):
         btn_prn_xlsx.clicked.connect(self._import_local_printers_excel)
         btn_prn_clear = QPushButton("Отключить")
         btn_prn_clear.clicked.connect(self._clear_printers_table)
-        btn_prn_test = QPushButton("Проверить связь")
-        btn_prn_test.clicked.connect(self._test_printers_connection)
         prn_btns.addWidget(btn_prn_cfg)
         prn_btns.addWidget(btn_prn_xlsx)
         prn_btns.addWidget(btn_prn_clear)
         prn_btns.addStretch()
-        prn_btns.addWidget(btn_prn_test)
         prn_lay.addLayout(prn_btns)
         t1_layout.addWidget(prn_box)
 
@@ -1027,15 +1077,47 @@ class SettingsDialog(QDialog):
         btn_comp_xlsx.clicked.connect(self._import_local_computers_excel)
         btn_comp_clear = QPushButton("Отключить")
         btn_comp_clear.clicked.connect(self._clear_computers_table)
-        btn_comp_test = QPushButton("Проверить связь")
-        btn_comp_test.clicked.connect(self._test_computers_connection)
         comp_btns.addWidget(btn_comp_cfg)
         comp_btns.addWidget(btn_comp_xlsx)
         comp_btns.addWidget(btn_comp_clear)
         comp_btns.addStretch()
-        comp_btns.addWidget(btn_comp_test)
         comp_lay.addLayout(comp_btns)
         t1_layout.addWidget(comp_box)
+
+        # ---- Unified Connection Test + Built-in TLS/DPI Bypass & Optional External Proxy ----
+        net_box = QGroupBox("Проверка связи и обход блокировок Google API")
+        net_lay = QVBoxLayout(net_box)
+        net_lay.setSpacing(7)
+
+        self.chk_dpi_bypass = QCheckBox(
+            "Встроенный обход разрывов TLS / DPI для Google Таблиц (рекомендуется, без Zapret и VPN)"
+        )
+        self.chk_dpi_bypass.setChecked(bool(config.get("google_dpi_bypass", True)))
+        net_lay.addWidget(self.chk_dpi_bypass)
+
+        proxy_row = QHBoxLayout()
+        proxy_row.setSpacing(8)
+        proxy_lbl = QLabel("Внешний прокси (если нужен):")
+        self.proxy_edit = QLineEdit(str(config.get("google_proxy", "") or ""))
+        self.proxy_edit.setPlaceholderText("Пусто = встроенный обход, или http://ip:port")
+        proxy_row.addWidget(proxy_lbl)
+        proxy_row.addWidget(self.proxy_edit, 1)
+        net_lay.addLayout(proxy_row)
+
+        test_all_row = QHBoxLayout()
+        test_all_row.setSpacing(8)
+        self.btn_test_all_tables = QPushButton("Проверить связь со всеми таблицами (единый отчёт)")
+        self.btn_test_all_tables.setObjectName("PrimaryBtn")
+        self.btn_test_all_tables.setFixedHeight(32)
+        self.btn_test_all_tables.clicked.connect(self._test_all_connections)
+        self.btn_export_log_tbl = QPushButton("Выгрузить лог")
+        self.btn_export_log_tbl.setFixedHeight(32)
+        self.btn_export_log_tbl.setToolTip("Сохранить файл диагностики X-Service-Log.txt и открыть папку с ним")
+        self.btn_export_log_tbl.clicked.connect(lambda: self._export_diagnostic_log())
+        test_all_row.addWidget(self.btn_test_all_tables, 1)
+        test_all_row.addWidget(self.btn_export_log_tbl)
+        net_lay.addLayout(test_all_row)
+        t1_layout.addWidget(net_box)
 
         # ---- Auto-propagate Tables Config to all office PCs (LAN + Cloud Registry, zero profile reset!) ----
         lan_box = QGroupBox("Автоперенос таблиц на все ПК офиса (без сброса профилей и чатов)")
@@ -1631,25 +1713,92 @@ class SettingsDialog(QDialog):
         self.system_table_draft = None
         self._refresh_system_table_label()
 
-    def _run_async_connection_test(self, title: str, targets: List[Dict[str, Any]]) -> None:
-        if not targets:
-            return
+    def _export_diagnostic_log(self, extra_notes: str = "") -> None:
+        try:
+            self._apply_draft_to_config(save=False)
+            out_path = export_diagnostic_report(self.config, cache_db=self.cache_db, extra_notes=extra_notes)
+            reveal_file_in_explorer(out_path)
+            QMessageBox.information(
+                self,
+                "Лог для диагностики сохранён",
+                f"Файл создан и открыт в Проводнике:\n{out_path}\n\n"
+                "Ключи доступа, пароли и чаты в файл НЕ попадают — можно смело отправлять для разбора ошибок.",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка выгрузки лога", f"Не удалось сохранить файл диагностики:\n{exc}")
+
+    def _collect_all_test_targets(self) -> List[Dict[str, Any]]:
+        targets: List[Dict[str, Any]] = []
+        cart_sheet = self.year_edit.text().strip() or "2027"
+        prn_sheet = self.printers_sheet_edit.text().strip() or "Принтеры"
+        comp_sheet = self.computers_sheet_edit.text().strip() or "Компьютеры"
+
+        if self.system_table_draft and self.system_table_draft.get("spreadsheet_id"):
+            targets.append(
+                {
+                    "label": f"База X-Сервис ({self.system_table_draft.get('name') or 'Системная'})",
+                    "spreadsheet_id": str(self.system_table_draft.get("spreadsheet_id") or ""),
+                    "expected_sheet": "",
+                    "is_local": False,
+                }
+            )
+        for t in self.tables_draft:
+            if t and t.get("spreadsheet_id"):
+                targets.append(
+                    {
+                        "label": f"Картриджи · {t.get('name') or 'Сотрудник'}",
+                        "spreadsheet_id": str(t.get("spreadsheet_id") or ""),
+                        "expected_sheet": cart_sheet,
+                        "is_local": False,
+                    }
+                )
+        if self.printers_draft and self.printers_draft.get("spreadsheet_id"):
+            sid = str(self.printers_draft.get("spreadsheet_id") or "")
+            targets.append(
+                {
+                    "label": "Принтеры",
+                    "spreadsheet_id": sid,
+                    "expected_sheet": prn_sheet,
+                    "is_local": (sid == "LOCAL_PRINTERS_TEST"),
+                }
+            )
+        if self.computers_draft and self.computers_draft.get("spreadsheet_id"):
+            sid = str(self.computers_draft.get("spreadsheet_id") or "")
+            targets.append(
+                {
+                    "label": "Компьютеры",
+                    "spreadsheet_id": sid,
+                    "expected_sheet": comp_sheet,
+                    "is_local": (sid == "LOCAL_COMPUTERS_TEST"),
+                }
+            )
+        return targets
+
+    def _test_all_connections(self) -> None:
         if self._conn_test_worker is not None and self._conn_test_worker.isRunning():
             return
         self._apply_draft_to_config(save=False)
+        clear_bypass_route_cache()
+        self.sheets.reset_client()
+
+        targets = self._collect_all_test_targets()
+        if not targets:
+            QMessageBox.information(self, "Проверка связи", "Не подключено ни одной Google Таблицы.")
+            return
 
         prog_dlg = QDialog(self)
-        prog_dlg.setWindowTitle(title)
+        prog_dlg.setWindowTitle("Проверка связи со всеми таблицами")
         prog_dlg.setModal(True)
-        prog_dlg.setFixedWidth(400)
+        prog_dlg.setFixedWidth(430)
         pl = QVBoxLayout(prog_dlg)
         pl.setContentsMargins(16, 14, 16, 14)
         pl.setSpacing(10)
-        lbl = QLabel(f"Подключение к Google Таблицам ({len(targets)})...")
+        lbl = QLabel(f"Подключение к Google Таблицам (0/{len(targets)})...")
         lbl.setWordWrap(True)
         bar = QProgressBar()
-        bar.setRange(0, 0)
-        bar.setFixedHeight(16)
+        bar.setRange(0, len(targets))
+        bar.setValue(0)
+        bar.setFixedHeight(18)
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         btn_cancel = QPushButton("Отмена")
@@ -1658,37 +1807,98 @@ class SettingsDialog(QDialog):
         pl.addWidget(bar)
         pl.addLayout(btn_row)
 
-        worker = _ConnectionTestWorker(self.sheets, title, targets, parent=self)
+        worker = _AllTablesTestWorker(self.sheets, targets, parent=self)
         self._conn_test_worker = worker
         self._conn_test_dlg = prog_dlg
+
+        def _on_prog(idx: int, tot: int, text: str) -> None:
+            bar.setRange(0, max(1, tot))
+            bar.setValue(max(0, idx - 1))
+            lbl.setText(text)
 
         def _on_cancel() -> None:
             worker.cancel()
             try:
                 worker.progress.disconnect()
-                worker.finished_result.disconnect()
+                worker.finished_results.disconnect()
             except Exception:
                 pass
             prog_dlg.reject()
 
-        def _on_done(res_title: str, res_text: str) -> None:
+        def _on_done(results: Any) -> None:
+            bar.setValue(bar.maximum())
             if prog_dlg.isVisible():
                 prog_dlg.accept()
             self._conn_test_dlg = None
-            QMessageBox.information(self, res_title, res_text)
+            self._show_unified_test_report(list(results or []))
 
         btn_cancel.clicked.connect(_on_cancel)
         prog_dlg.rejected.connect(worker.cancel)
-        worker.progress.connect(lbl.setText)
-        worker.finished_result.connect(_on_done)
+        worker.progress.connect(_on_prog)
+        worker.finished_results.connect(_on_done)
         worker.start()
         prog_dlg.exec()
 
-    def _test_system_connection(self) -> None:
-        if not self.system_table_draft or not self.system_table_draft.get("spreadsheet_id"):
-            QMessageBox.information(self, "Проверка", "Системная таблица не подключена.")
-            return
-        self._run_async_connection_test("Проверка связи (База X-Сервис)", [self.system_table_draft])
+    def _show_unified_test_report(self, results: List[Dict[str, Any]]) -> None:
+        from html import escape as _esc
+
+        ok_cnt = sum(1 for r in results if r.get("status") == "ok")
+        warn_cnt = sum(1 for r in results if r.get("status") == "warn")
+        err_cnt = sum(1 for r in results if r.get("status") == "error")
+        loc_cnt = sum(1 for r in results if r.get("status") == "local")
+        total = len(results)
+
+        if err_cnt == 0 and warn_cnt == 0:
+            summary_title = f"✅ Все таблицы на связи ({ok_cnt + loc_cnt} из {total} ОК)"
+        elif err_cnt == 0:
+            summary_title = f"⚠️ Связь есть, но есть замечания по листам: ОК — {ok_cnt}, предупреждений — {warn_cnt}"
+        else:
+            summary_title = f"❌ Есть проблемы со связью: ОК — {ok_cnt}, предупреждений — {warn_cnt}, ошибок — {err_cnt}"
+
+        plain_lines: List[str] = [summary_title, ""]
+        html_blocks: List[str] = []
+
+        for r in results:
+            st = str(r.get("status") or "error")
+            lbl = str(r.get("label") or "Таблица")
+            msg = str(r.get("message") or "")
+            if st == "ok":
+                ico, bg, bd, fg = "✅", "#EAFAF1", "#A9DFBF", "#145A32"
+            elif st == "warn":
+                ico, bg, bd, fg = "⚠️", "#FEF9E7", "#F7DC6F", "#7D6608"
+            elif st == "local":
+                ico, bg, bd, fg = "📄", "#EBF5FB", "#AED6F1", "#1B4F72"
+            else:
+                ico, bg, bd, fg = "❌", "#FDEDEC", "#F5B7B1", "#922B21"
+            plain_lines.append(f"{ico} {lbl}: {msg}")
+            html_blocks.append(
+                f"<div style='background:{bg}; border:1px solid {bd}; border-radius:6px; "
+                f"padding:7px 10px; margin-bottom:7px; color:{fg};'>"
+                f"<b>{ico} {_esc(lbl)}</b><br>"
+                f"<span style='color:#2C3E50;'>{_esc(msg).replace(chr(10), '<br>')}</span>"
+                f"</div>"
+            )
+
+        # Append active network route summary from bypass proxy
+        bd_info = get_bypass_diagnostics()
+        routes = bd_info.get("cached_routes") or {}
+        if routes:
+            rt_str = ", ".join(f"{h} → {ip}" for h, ip in sorted(routes.items()))
+            plain_lines.append("")
+            plain_lines.append(f"Маршрут шлюза TLS/DPI: {rt_str}")
+            html_blocks.append(
+                f"<div style='color:#566573; font-size:8.6pt; margin-top:6px;'>"
+                f"<b>Маршрут шлюза TLS/DPI:</b> {_esc(rt_str)}</div>"
+            )
+
+        dlg = _UnifiedTestReportDialog(
+            summary_title=summary_title,
+            report_plain="\n".join(plain_lines),
+            report_html="".join(html_blocks),
+            on_export_log_cb=self._export_diagnostic_log,
+            parent=self,
+        )
+        dlg.exec()
 
     def _broadcast_tables_to_office(self) -> None:
         if not self._ensure_master_admin_unlocked("рассылки настроек таблиц коллегам"):
@@ -1855,7 +2065,7 @@ class SettingsDialog(QDialog):
         if not self.tables_draft:
             QMessageBox.information(self, "Проверка", "Добавьте хотя бы одну Google Таблицу.")
             return
-        self._run_async_connection_test("Результат проверки (Картриджи)", list(self.tables_draft))
+        self._test_all_connections()
 
     def _push_counter(self) -> None:
         self._apply_draft_to_config(save=False)
@@ -2072,7 +2282,7 @@ class SettingsDialog(QDialog):
         if not self.printers_draft or not self.printers_draft.get("spreadsheet_id"):
             QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Принтеры».")
             return
-        self._run_async_connection_test("Проверка связи (Принтеры)", [self.printers_draft])
+        self._test_all_connections()
 
     def _refresh_computers_label(self) -> None:
         if not self.computers_draft or not self.computers_draft.get("spreadsheet_id"):
@@ -2133,7 +2343,7 @@ class SettingsDialog(QDialog):
         if not self.computers_draft or not self.computers_draft.get("spreadsheet_id"):
             QMessageBox.information(self, "Проверка", "Сначала подключите Google Таблицу «Компьютеры».")
             return
-        self._run_async_connection_test("Проверка связи (Компьютеры)", [self.computers_draft])
+        self._test_all_connections()
 
     def _import_local_computers_excel(self) -> None:
         if not self._ensure_master_admin_unlocked("импорта тестового Excel Компьютеров"):
@@ -2399,6 +2609,8 @@ class SettingsDialog(QDialog):
     def _apply_draft_to_config(self, save: bool = True) -> None:
         self._sync_tabs_and_colors_draft()
         self.config.set("credentials_path", self.cred_edit.text().strip() or "credentials.json", autosave=False)
+        self.config.set("google_dpi_bypass", bool(self.chk_dpi_bypass.isChecked()), autosave=False)
+        self.config.set("google_proxy", self.proxy_edit.text().strip(), autosave=False)
         self.config.set_system_table(self.system_table_draft, autosave=False)
         self.config.set("tables", self.tables_draft, autosave=False)
         self.config.set_printers_table(self.printers_draft, autosave=False)

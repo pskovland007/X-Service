@@ -423,56 +423,104 @@ class SheetsClient:
         self._gc: Optional[Any] = None
         self._cred_path_used: Optional[str] = None
 
+    def _resolve_active_proxy_url(self) -> Tuple[str, str]:
+        """
+        Returns (proxy_url, mode_label):
+        1. Explicit external proxy from config (`google_proxy`), if non-empty.
+        2. Built-in local TLS/DPI bypass proxy (`net_bypass`), if `google_dpi_bypass` is enabled (default True).
+        3. Direct connection ("").
+        """
+        custom_proxy = str(self.config.get("google_proxy", "") or "").strip()
+        if custom_proxy:
+            if "://" not in custom_proxy:
+                custom_proxy = "http://" + custom_proxy
+            return custom_proxy, "custom_proxy"
+        if bool(self.config.get("google_dpi_bypass", True)):
+            try:
+                from app.net_bypass import ensure_local_bypass_proxy
+
+                url = ensure_local_bypass_proxy()
+                if url:
+                    return url, "local_dpi_bypass"
+            except Exception as exc:
+                _LOG.warning("Не удалось запустить встроенный TLS/DPI-шлюз: %s", exc)
+        return "", "direct"
+
+    @staticmethod
+    def _apply_proxy_to_session(sess: Any, proxy_url: str) -> None:
+        if sess is None:
+            return
+        try:
+            if proxy_url:
+                sess.proxies = {"http": proxy_url, "https": proxy_url}
+                sess.trust_env = False
+            else:
+                sess.proxies = {}
+                sess.trust_env = True
+        except Exception:
+            pass
+
     @staticmethod
     def _patch_gspread_session(
         gc: Any,
-        connect_timeout: float = 15.0,
-        read_timeout: float = 60.0,
+        timeout_sec: float = 60.0,
         max_reset_retries: int = 2,
+        proxy_url: str = "",
     ) -> None:
         """
-        Hardens gspread's underlying requests/AuthorizedSession against Windows 7 / NAT
-        WinError 10054 AND ensures slow Google Sheets responses never hit a 10s read timeout.
+        Hardens gspread's underlying AuthorizedSession & OAuth refresh session:
+        - Uses a SCALAR timeout (never a short connect tuple like (10, 25) that causes
+          google-auth / urllib3 TLS handshakes to abort at 10.0s!).
+        - Routes both Sheets API and OAuth2 token refresh through the active bypass/custom proxy.
+        - Retries instant socket resets (10054/10053) cleanly without multiplying timeouts.
         """
+        eff_timeout = float(timeout_sec or 60.0)
         http_cli = getattr(gc, "http_client", None)
         if http_cli is not None and hasattr(http_cli, "set_timeout"):
             try:
-                http_cli.set_timeout((connect_timeout, read_timeout))
+                http_cli.set_timeout(eff_timeout)
             except Exception:
                 pass
         elif hasattr(gc, "set_timeout"):
             try:
-                gc.set_timeout((connect_timeout, read_timeout))
+                gc.set_timeout(eff_timeout)
             except Exception:
                 pass
 
         sess = getattr(http_cli, "session", None) if http_cli is not None else getattr(gc, "session", None)
-        if sess is None or getattr(sess, "_xsvc_patched", False):
+        if sess is None:
+            return
+
+        # Apply proxy to both main AuthorizedSession and its internal OAuth refresh session
+        SheetsClient._apply_proxy_to_session(sess, proxy_url)
+        auth_req = getattr(sess, "_auth_request", None)
+        auth_sess = getattr(auth_req, "session", None) if auth_req is not None else None
+        if auth_sess is not None and auth_sess is not sess:
+            SheetsClient._apply_proxy_to_session(auth_sess, proxy_url)
+
+        if getattr(sess, "_xsvc_patched", False):
             return
         orig_request = sess.request
         waits = (0.5, 1.2)[: max(0, int(max_reset_retries))]
 
         def _resilient_request(method, url, *args, **kwargs):
-            # Force healthy connect & read timeouts so no library layer can clamp read timeout to 10s
+            # Always use scalar timeout >= eff_timeout so google-auth never clamps to 10s
             cur_to = kwargs.get("timeout")
             if cur_to is None:
-                kwargs["timeout"] = (connect_timeout, read_timeout)
+                kwargs["timeout"] = eff_timeout
             elif isinstance(cur_to, (int, float)):
-                if float(cur_to) < read_timeout:
-                    kwargs["timeout"] = (max(float(cur_to), connect_timeout), read_timeout)
+                kwargs["timeout"] = max(float(cur_to), eff_timeout)
             elif isinstance(cur_to, tuple) and len(cur_to) == 2:
-                c_t, r_t = cur_to
-                c_eff = connect_timeout if c_t is None else max(float(c_t), connect_timeout)
-                r_eff = read_timeout if r_t is None else max(float(r_t), read_timeout)
-                kwargs["timeout"] = (c_eff, r_eff)
+                vals = [float(x) for x in cur_to if x is not None]
+                kwargs["timeout"] = max(vals + [eff_timeout])
 
             for attempt in range(len(waits) + 1):
                 try:
                     return orig_request(method, url, *args, **kwargs)
                 except Exception as exc:
-                    # Only retry instant socket resets (10054/10053), NEVER multiply long read timeouts!
                     if not _is_socket_reset_error(exc) or attempt >= len(waits):
                         raise
+                    _LOG.warning("Разрыв соединения (%s) при %s — повтор %d/%d", exc, method, attempt + 1, len(waits))
                     try:
                         sess.close()
                     except Exception:
@@ -487,8 +535,7 @@ class SheetsClient:
 
     def _build_fresh_gspread_client(
         self,
-        connect_timeout: float = 15.0,
-        read_timeout: float = 60.0,
+        timeout_sec: float = 60.0,
         max_reset_retries: int = 2,
     ) -> Tuple[Any, str]:
         cred_path = self.config.resolve_credentials_path()
@@ -497,15 +544,17 @@ class SheetsClient:
                 f"Файл ключа не найден:\n{cred_path}\n\n"
                 "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
             )
+        proxy_url, proxy_mode = self._resolve_active_proxy_url()
         creds = _get_credentials_cls().from_service_account_file(str(cred_path), scopes=SCOPES)
         gc = _get_gspread().authorize(creds)
         self._patch_gspread_session(
             gc,
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
+            timeout_sec=timeout_sec,
             max_reset_retries=max_reset_retries,
+            proxy_url=proxy_url,
         )
-        return gc, str(cred_path)
+        _LOG.info("Создан Google Sheets клиент (режим сети: %s, таймаут: %.0f сек)", proxy_mode, float(timeout_sec))
+        return gc, f"{cred_path}|{proxy_mode}|{proxy_url}"
 
     def _get_client(self) -> Any:
         with self._client_lock:
@@ -515,14 +564,15 @@ class SheetsClient:
                     f"Файл ключа не найден:\n{cred_path}\n\n"
                     "Положите credentials.json рядом с X-Service.exe или укажите путь в Настройках."
                 )
-            if self._gc is None or self._cred_path_used != str(cred_path):
-                gc, path_used = self._build_fresh_gspread_client(
-                    connect_timeout=15.0,
-                    read_timeout=60.0,
+            proxy_url, proxy_mode = self._resolve_active_proxy_url()
+            want_sig = f"{cred_path}|{proxy_mode}|{proxy_url}"
+            if self._gc is None or self._cred_path_used != want_sig:
+                gc, sig_used = self._build_fresh_gspread_client(
+                    timeout_sec=60.0,
                     max_reset_retries=2,
                 )
                 self._gc = gc
-                self._cred_path_used = path_used
+                self._cred_path_used = sig_used
             return self._gc
 
     def reset_client(self) -> None:
@@ -555,50 +605,195 @@ class SheetsClient:
                 ) from exc
             raise
 
-    def test_connection(self, table_cfg: Dict[str, Any]) -> Tuple[bool, str]:
+    @staticmethod
+    def _extract_session_from_gc(gc: Any) -> Any:
+        hc = getattr(gc, "http_client", None)
+        if hc is not None and getattr(hc, "session", None) is not None:
+            return hc.session
+        return getattr(gc, "session", None)
+
+    def _fetch_lightweight_meta(self, gc: Any, spreadsheet_id: str, timeout_sec: float = 25.0) -> Tuple[str, List[str]]:
         """
-        Isolated, fast-failing connection test using its own temporary gspread client
-        (never waits on background SyncWorker locks and never hangs for minutes).
+        Fetches ONLY spreadsheet title & worksheet titles via Google Sheets REST v4 `fields` mask
+        (< 1 KB payload even for a 200,000-row workbook!). Falls back to gspread open_by_key if needed.
         """
-        gc = None
-        try:
-            gc, _ = self._build_fresh_gspread_client(
-                connect_timeout=10.0,
-                read_timeout=25.0,
-                max_reset_retries=1,
+        sess = self._extract_session_from_gc(gc)
+        if sess is not None and hasattr(sess, "get"):
+            url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
+            resp = sess.get(
+                url,
+                params={"fields": "properties.title,sheets.properties.title"},
+                timeout=float(timeout_sec),
             )
-            sh = gc.open_by_key(table_cfg["spreadsheet_id"])
-            ws_names = [ws.title for ws in sh.worksheets()]
-            return True, f"ОК: «{sh.title}» (листы: {', '.join(ws_names)})"
-        except Exception as exc:
-            try:
-                api_err_cls = _get_gspread().exceptions.APIError
-                if isinstance(exc, api_err_cls):
-                    email = self.config.read_service_account_email()
-                    if exc.response is not None and exc.response.status_code in (403, 404):
-                        return (
-                            False,
-                            f"Нет доступа к таблице ({table_cfg.get('spreadsheet_id')}).\n"
-                            f"Откройте таблицу на Google Диске → Настройки доступа → добавьте Редактором:\n{email}",
-                        )
-            except Exception:
-                pass
-            msg = str(exc)
-            if _is_transient_net_error(exc):
-                msg += (
-                    "\n\nНет стабильного ответа от sheets.googleapis.com (таймаут или разрыв 10054). "
-                    "Проверьте на этом ПК антивирус (проверку HTTPS), Zapret/прокси или интернет на другом ПК в офисе."
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code == 200:
+                data = resp.json() or {}
+                title = str((data.get("properties") or {}).get("title") or spreadsheet_id)
+                ws_names = [
+                    str((sh.get("properties") or {}).get("title") or "")
+                    for sh in (data.get("sheets") or [])
+                    if str((sh.get("properties") or {}).get("title") or "")
+                ]
+                return title, ws_names
+            if code in (403, 404):
+                email = self.config.read_service_account_email()
+                raise PermissionError(
+                    f"Нет доступа к таблице ({spreadsheet_id}).\n"
+                    f"Откройте таблицу на Google Диске → Настройки доступа → добавьте Редактором: {email}"
                 )
-            return False, msg
+            if code == 400:
+                body_txt = str(getattr(resp, "text", "") or "")
+                if "not supported for this document" in body_txt.lower():
+                    raise ValueError(
+                        "Файл загружен как обычный .xlsx (Excel), а не Google Таблица! "
+                        "Откройте его на Google Диске → Файл → Сохранить как таблицу Google и вставьте новую ссылку."
+                    )
+            body_snip = str(getattr(resp, "text", "") or "")[:240]
+            raise RuntimeError(f"HTTP {code}: {body_snip}")
+
+        sh = gc.open_by_key(spreadsheet_id)
+        ws_names = [ws.title for ws in sh.worksheets()]
+        return str(sh.title), ws_names
+
+    def test_all_connections(
+        self,
+        items: List[Dict[str, Any]],
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Tests all configured tables in ONE fast pass using a single shared OAuth token &
+        lightweight <1 KB metadata requests, verifying expected active sheets as well.
+        Each item in `items` has: {label, spreadsheet_id, expected_sheet (optional), is_local (optional)}.
+        """
+        results: List[Dict[str, Any]] = []
+        total = len(items)
+        if total == 0:
+            return results
+
+        gc = None
+        init_err = ""
+        try:
+            if any(not it.get("is_local") for it in items):
+                gc, _ = self._build_fresh_gspread_client(timeout_sec=25.0, max_reset_retries=1)
+        except Exception as exc:
+            init_err = str(exc)
+            _LOG.warning("Ошибка инициализации Google клиента для проверки связи: %s", init_err)
+
+        try:
+            for idx, it in enumerate(items, start=1):
+                if cancel_check is not None and cancel_check():
+                    break
+                label = str(it.get("label") or it.get("name") or "Таблица")
+                sid = str(it.get("spreadsheet_id") or "").strip()
+                expected = str(it.get("expected_sheet") or "").strip()
+                if progress_cb is not None:
+                    progress_cb(idx, total, f"Проверка ({idx}/{total}): «{label}»...")
+
+                if it.get("is_local"):
+                    results.append(
+                        {
+                            "label": label,
+                            "status": "local",
+                            "ms": 0,
+                            "title": label,
+                            "sheets": [],
+                            "expected_sheet": expected,
+                            "message": "Локальный тестовый режим (Excel без Google Диска)",
+                        }
+                    )
+                    continue
+
+                if init_err:
+                    results.append(
+                        {
+                            "label": label,
+                            "status": "error",
+                            "ms": 0,
+                            "title": "",
+                            "sheets": [],
+                            "expected_sheet": expected,
+                            "message": init_err,
+                        }
+                    )
+                    continue
+
+                t0 = time.monotonic()
+                try:
+                    title, ws_names = self._fetch_lightweight_meta(gc, sid, timeout_sec=25.0)
+                    ms = int((time.monotonic() - t0) * 1000)
+                    _LOG.info("Тест связи ОК: %s -> «%s» (%d мс, листов: %d)", label, title, ms, len(ws_names))
+                    if expected and expected not in ws_names:
+                        results.append(
+                            {
+                                "label": label,
+                                "status": "warn",
+                                "ms": ms,
+                                "title": title,
+                                "sheets": ws_names,
+                                "expected_sheet": expected,
+                                "message": (
+                                    f"«{title}» доступна ({ms} мс), но нет активного листа «{expected}»! "
+                                    f"Есть листы: {', '.join(ws_names[:10])}"
+                                ),
+                            }
+                        )
+                    else:
+                        sheets_preview = ", ".join(ws_names[:8]) + ("..." if len(ws_names) > 8 else "")
+                        extra_ok = f", лист «{expected}» найден" if expected else ""
+                        results.append(
+                            {
+                                "label": label,
+                                "status": "ok",
+                                "ms": ms,
+                                "title": title,
+                                "sheets": ws_names,
+                                "expected_sheet": expected,
+                                "message": f"«{title}» ({ms} мс{extra_ok}; листы: {sheets_preview})",
+                            }
+                        )
+                except Exception as exc:
+                    ms = int((time.monotonic() - t0) * 1000)
+                    msg = str(exc)
+                    _LOG.warning("Тест связи ОШИБКА: %s (%d мс): %s", label, ms, msg)
+                    results.append(
+                        {
+                            "label": label,
+                            "status": "error",
+                            "ms": ms,
+                            "title": "",
+                            "sheets": [],
+                            "expected_sheet": expected,
+                            "message": msg,
+                        }
+                    )
         finally:
             if gc is not None:
                 try:
-                    hc = getattr(gc, "http_client", None)
-                    sess = getattr(hc, "session", None) if hc is not None else getattr(gc, "session", None)
+                    sess = self._extract_session_from_gc(gc)
                     if sess is not None:
                         sess.close()
                 except Exception:
                     pass
+        return results
+
+    def test_connection(self, table_cfg: Dict[str, Any]) -> Tuple[bool, str]:
+        """Backward-compatible single-table connection test using lightweight metadata request."""
+        res = self.test_all_connections(
+            [
+                {
+                    "label": str(table_cfg.get("name") or "Таблица"),
+                    "spreadsheet_id": str(table_cfg.get("spreadsheet_id") or ""),
+                    "expected_sheet": "",
+                    "is_local": False,
+                }
+            ]
+        )
+        if not res:
+            return False, "Проверка отменена."
+        r0 = res[0]
+        ok = r0["status"] in ("ok", "warn", "local")
+        return ok, str(r0.get("message") or "")
 
     def ensure_active_sheet(self, sh: Any, active_year: str) -> Any:
         try:
