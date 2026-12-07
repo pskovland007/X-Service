@@ -1366,12 +1366,22 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self.resize(w, h)
+        try:
+            scr = QApplication.primaryScreen()
+            avail = scr.availableGeometry() if scr is not None else None
+        except Exception:
+            avail = None
         if "x" in geom and "y" in geom:
             try:
                 gx, gy = int(geom["x"]), int(geom["y"])
-                screens = QApplication.screens()
-                if any(s.availableGeometry().contains(gx + 60, gy + 40) for s in screens):
+                if avail is not None:
+                    gx = max(avail.left(), min(gx, avail.right() - min(w, avail.width()) + 1))
+                    gy = max(avail.top(), min(gy, avail.bottom() - min(h, avail.height()) + 1))
                     self.move(gx, gy)
+                else:
+                    screens = QApplication.screens()
+                    if any(s.availableGeometry().contains(gx + 60, gy + 40) for s in screens):
+                        self.move(gx, gy)
             except Exception:
                 pass
         if geom.get("maximized"):
@@ -1542,6 +1552,7 @@ class MainWindow(QMainWindow):
         pane_lay.setSpacing(0)
 
         self.pages_stack = QStackedWidget()
+        self.pages_stack.setMinimumWidth(640)
         pane_lay.addWidget(self.pages_stack, 1)
         tabs_shell_lay.addWidget(self.tabs_pane, 1)
         root.addWidget(tabs_shell, 1)

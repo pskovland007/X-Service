@@ -343,12 +343,16 @@ class ReportsTab(QWidget):
         root.setContentsMargins(12, 10, 12, 8)
         root.setSpacing(10)
 
-        # ---- Top Toolbar Card ----
+        # ---- Top Toolbar Card (2 compact rows so MainWindow fits 1024-1280px monitors cleanly!) ----
         top_card = QFrame()
         top_card.setObjectName("ReportCard")
-        tb = QHBoxLayout(top_card)
-        tb.setContentsMargins(12, 8, 12, 8)
-        tb.setSpacing(8)
+        tb_root = QVBoxLayout(top_card)
+        tb_root.setContentsMargins(10, 7, 10, 7)
+        tb_root.setSpacing(6)
+        tb_row1 = QHBoxLayout()
+        tb_row1.setSpacing(8)
+        tb_row2 = QHBoxLayout()
+        tb_row2.setSpacing(8)
 
         # Section pills: Картриджи | Техника (BOTH active!)
         sec_frame = QFrame()
@@ -444,13 +448,16 @@ class ReportsTab(QWidget):
         btn_print.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_print.clicked.connect(self._open_print_preview)
 
-        tb.addWidget(sec_frame)
-        tb.addWidget(mode_frame)
-        tb.addWidget(self.month_combo)
-        tb.addWidget(self.year_combo)
-        tb.addWidget(self.file_combo)
-        tb.addStretch(1)
-        tb.addWidget(btn_print)
+        tb_row1.addWidget(sec_frame)
+        tb_row1.addStretch(1)
+        tb_row1.addWidget(btn_print)
+        tb_row2.addWidget(mode_frame)
+        tb_row2.addWidget(self.month_combo)
+        tb_row2.addWidget(self.year_combo)
+        tb_row2.addWidget(self.file_combo)
+        tb_row2.addStretch(1)
+        tb_root.addLayout(tb_row1)
+        tb_root.addLayout(tb_row2)
         root.addWidget(top_card)
 
         # ---- Scrollable Analytics Body ----

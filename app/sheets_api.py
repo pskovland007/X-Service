@@ -350,17 +350,52 @@ def _extract_api_status(exc: Exception) -> int:
     return 0
 
 
+def _is_transient_net_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)):
+        return True
+    s = str(exc).lower()
+    return any(
+        tok in s
+        for tok in (
+            "10054",
+            "10053",
+            "connection aborted",
+            "connection reset",
+            "remotedisconnected",
+            "remote end closed",
+            "eof occurred in violation of protocol",
+            "read timed out",
+            "temporarily unavailable",
+        )
+    )
+
+
 def _retry_on_quota(
     fn: Callable[[], Any],
     progress_cb: Optional[Callable[[str], None]] = None,
     max_retries: int = 5,
+    on_net_reset: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """Automatically waits and retries on Google Sheets API 429 Quota Exceeded / 5xx errors."""
+    """Automatically retries on Google Sheets API 429/5xx AND transient TCP 10054 / ConnectionReset errors."""
     waits = [32, 45, 62, 65, 65]
+    net_waits = [1, 2, 4]
+    net_attempts = 0
     for attempt in range(max_retries + 1):
         try:
             return fn()
         except Exception as exc:
+            if _is_transient_net_error(exc) and net_attempts < len(net_waits):
+                wait_n = net_waits[net_attempts]
+                net_attempts += 1
+                if on_net_reset is not None:
+                    try:
+                        on_net_reset()
+                    except Exception:
+                        pass
+                if progress_cb:
+                    progress_cb(f"Разрыв связи (10054) — повторное подключение через {wait_n} сек...")
+                time.sleep(wait_n)
+                continue
             status = _extract_api_status(exc)
             is_quota = (status == 429) or ("quota exceeded" in str(exc).lower()) or (status in (500, 502, 503))
             if not is_quota or attempt >= max_retries:
@@ -403,9 +438,11 @@ class SheetsClient:
             self._cred_path_used = None
 
     def open_spreadsheet(self, spreadsheet_id: str) -> Any:
-        gc = self._get_client()
         try:
-            return _retry_on_quota(lambda: gc.open_by_key(spreadsheet_id))
+            return _retry_on_quota(
+                lambda: self._get_client().open_by_key(spreadsheet_id),
+                on_net_reset=self.reset_client,
+            )
         except _get_gspread().exceptions.APIError as exc:
             email = self.config.read_service_account_email()
             if exc.response is not None and exc.response.status_code in (403, 404):
@@ -418,10 +455,20 @@ class SheetsClient:
     def test_connection(self, table_cfg: Dict[str, Any]) -> Tuple[bool, str]:
         try:
             sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
-            ws_names = [ws.title for ws in sh.worksheets()]
+            ws_names = _retry_on_quota(
+                lambda: [ws.title for ws in sh.worksheets()],
+                on_net_reset=self.reset_client,
+            )
             return True, f"ОК: «{sh.title}» (листы: {', '.join(ws_names)})"
         except Exception as exc:
-            return False, str(exc)
+            msg = str(exc)
+            if _is_transient_net_error(exc):
+                msg += (
+                    "\n\nСоединение с Google API разорвано (10054). "
+                    "На Windows 7 это чаще всего вызывает проверка HTTPS в антивирусе, "
+                    "провайдер/DPI (проверьте Zapret/прокси) или сбитая дата/время на ПК."
+                )
+            return False, msg
 
     def ensure_active_sheet(self, sh: Any, active_year: str) -> Any:
         try:

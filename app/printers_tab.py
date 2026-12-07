@@ -2123,16 +2123,16 @@ class PrintersSearchTab(QWidget):
         )
         self.search_edit.textChanged.connect(lambda _: self._debounce.start())
 
-        self.source_combo = UnifiedSelectBox(min_width=116, accent_hex="#2874A6")
+        self.source_combo = UnifiedSelectBox(min_width=96, accent_hex="#2874A6")
         self.source_combo.addItem("Вся техника", "all")
         self.source_combo.addItem("Принтеры", "printers")
         self.source_combo.addItem("Компьютеры", "computers")
         self.source_combo.currentIndexChanged.connect(self.run_search)
 
-        self.sheet_combo = UnifiedSelectBox(min_width=105, accent_hex="#2874A6")
+        self.sheet_combo = UnifiedSelectBox(min_width=88, accent_hex="#2874A6")
         self.sheet_combo.currentIndexChanged.connect(self.run_search)
 
-        self.master_combo = UnifiedSelectBox(min_width=110, accent_hex="#2874A6")
+        self.master_combo = UnifiedSelectBox(min_width=92, accent_hex="#2874A6")
         self.master_combo.currentIndexChanged.connect(self.run_search)
 
         btn_info = QPushButton("ℹ Инфо")
@@ -2144,7 +2144,6 @@ class PrintersSearchTab(QWidget):
         btn_print.clicked.connect(self._print_results)
 
         row.addWidget(self.search_edit, 1)
-        row.addWidget(QLabel("Раздел:"))
         row.addWidget(self.source_combo)
         row.addWidget(QLabel("Лист:"))
         row.addWidget(self.sheet_combo)

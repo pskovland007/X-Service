@@ -840,23 +840,23 @@ class ComputersTab(QWidget):
         r1.setSpacing(6)
 
         self.client_box = LiveSearchBox(placeholder="Клиент (или Физ. лицо)")
-        self.client_box.setMinimumWidth(165)
+        self.client_box.setMinimumWidth(105)
 
         self.receipt_edit = QLineEdit()
         self.receipt_edit.setFixedHeight(28)
-        self.receipt_edit.setFixedWidth(92)
+        self.receipt_edit.setFixedWidth(74)
         self.receipt_edit.setPlaceholderText("а00...")
 
-        self.dev_type_box = UnifiedSelectBox(min_width=135, accent_hex=self.palette_cfg["accent"])
+        self.dev_type_box = UnifiedSelectBox(min_width=78, accent_hex=self.palette_cfg["accent"])
         for t in COMPUTER_DEVICE_TYPES:
             self.dev_type_box.addItem(t, t)
 
         self.device_box = LiveSearchBox(placeholder="Устройство (Asus VivoBook, ПК, ИБП APC...)")
-        self.device_box.setMinimumWidth(190)
+        self.device_box.setMinimumWidth(115)
 
         self.serial_edit = QLineEdit()
         self.serial_edit.setFixedHeight(28)
-        self.serial_edit.setFixedWidth(135)
+        self.serial_edit.setFixedWidth(96)
         self.serial_edit.setPlaceholderText("S/n")
         self.serial_edit.editingFinished.connect(self._lookup_serial)
 
@@ -877,7 +877,7 @@ class ComputersTab(QWidget):
         r2.setSpacing(6)
 
         self.works_btn = PrinterWorksPopupButton(accent_hex=self.palette_cfg["accent"], parent=self)
-        self.works_btn.setMinimumWidth(250)
+        self.works_btn.setMinimumWidth(155)
         self.works_btn.selection_changed.connect(self._sync_cost_from_works)
 
         btn_add_work = QPushButton("+")
@@ -903,11 +903,11 @@ class ComputersTab(QWidget):
 
         self.date_edit = UnifiedDatePicker(accent_hex=self.palette_cfg["accent"])
         self.date_edit.setDate(QDate.currentDate())
-        self.date_edit.setFixedWidth(114)
+        self.date_edit.setFixedWidth(98)
 
         self.master1_box = UnifiedSelectBox(min_width=98, accent_hex=self.palette_cfg["accent"])
 
-        self.master2_box = UnifiedSelectBox(min_width=94, accent_hex="#C0392B")
+        self.master2_box = UnifiedSelectBox(min_width=76, accent_hex="#C0392B")
         self.master2_box.setToolTip("Сторонний (2-й) мастер — при выборе открывается поле выплаты «Отдать 2-му»")
         self.master2_box.currentIndexChanged.connect(self._on_ext_master_changed)
 
@@ -918,7 +918,7 @@ class ComputersTab(QWidget):
         self.ext_payout_spin.setSingleStep(500)
         self.ext_payout_spin.setSuffix(" ₽")
         self.ext_payout_spin.setFixedHeight(28)
-        self.ext_payout_spin.setFixedWidth(98)
+        self.ext_payout_spin.setFixedWidth(82)
         self.ext_payout_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.ext_payout_spin.valueChanged.connect(self._update_financial_hints)
         self.ext_payout_lbl.setVisible(False)
@@ -926,7 +926,7 @@ class ComputersTab(QWidget):
 
         self.cost_edit = QLineEdit()
         self.cost_edit.setFixedHeight(28)
-        self.cost_edit.setFixedWidth(98)
+        self.cost_edit.setFixedWidth(82)
         self.cost_edit.setPlaceholderText("Итого ₽")
         self.cost_edit.textChanged.connect(self._update_financial_hints)
 
@@ -972,7 +972,7 @@ class ComputersTab(QWidget):
         tb = QHBoxLayout()
         tb.setSpacing(6)
 
-        self.sheet_combo = UnifiedSelectBox(min_width=115, accent_hex=self.palette_cfg["accent"])
+        self.sheet_combo = UnifiedSelectBox(min_width=92, accent_hex=self.palette_cfg["accent"])
         self.sheet_combo.currentTextChanged.connect(self._on_sheet_changed)
 
         self.search_edit = QLineEdit()

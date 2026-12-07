@@ -1140,7 +1140,7 @@ class SettingsDialog(QDialog):
         self.catalog_tab.toners_changed.connect(self.toners_updated.emit)
         self.catalog_tab.typo_services_changed.connect(self.typo_services_updated.emit)
         self.catalog_tab.price_changed.connect(self.price_updated.emit)
-        self._pages.addWidget(self.catalog_tab)
+        self._pages.addWidget(_wrap_scroll(self.catalog_tab))
 
         # ==================== Page 4: Бэкап (Dedicated tab!) ====================
         tab_bkp = QWidget()
@@ -1216,7 +1216,7 @@ class SettingsDialog(QDialog):
         self._refresh_local_files_list(rebuild_colors=False)
         self._rebuild_tabs_and_colors_table()
         self._switch_nav_page(0)
-        fit_dialog_to_screen(self, 920, 650, parent=parent, min_w=680, min_h=480)
+        fit_dialog_to_screen(self, 880, 610, parent=parent, min_w=640, min_h=420)
 
     def _jump_to_masters_catalog(self) -> None:
         self._switch_nav_page(3)
