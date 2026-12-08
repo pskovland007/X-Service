@@ -371,6 +371,7 @@ class ComputerInfoDialog(QDialog):
 
         self.ed_serial = QLineEdit(str(rec.get("serial") or ""))
         self.ed_work = QLineEdit(str(rec.get("work") or ""))
+        self.ed_work.textEdited.connect(self._on_edit_work_changed)
         self.ed_date = UnifiedDatePicker(accent_hex="#B9770E")
         qd = parse_flexible_date(str(rec.get("date_str") or ""))
         self.ed_date.setDate(qd if qd else QDate.currentDate())
@@ -444,6 +445,14 @@ class ComputerInfoDialog(QDialog):
         btns.addWidget(btn_save)
         lay.addLayout(btns)
         return page
+
+    def _on_edit_work_changed(self, text: str) -> None:
+        w_tot, w_unk, w_cnt = extract_prices_from_work_text(text)
+        if w_cnt > 0 and (w_tot > 0 or w_unk):
+            val_str = (str(w_tot) if w_tot > 0 else "") + ("+?" if w_unk else "")
+            if val_str == "+?" or not val_str:
+                val_str = "?"
+            self.ed_cost.setText(val_str)
 
     def _sync_edit_payout_state(self) -> None:
         has_ext = bool(str(self.ed_ext_master.currentData() or "").strip())

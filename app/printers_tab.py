@@ -116,7 +116,7 @@ def format_rub_int(val: int) -> str:
     return f"{n:,} ₽".replace(",", " ")
 
 
-_WORK_PAREN_PRICE_RE = re.compile(r"\(\s*(\d[\d\s]*|\?)\s*\)")
+_WORK_PAREN_PRICE_RE = re.compile(r"\(\s*(\d[\d\s]*|\?)\s*(?:₽|руб\.?|р\.?)?\s*\)", re.IGNORECASE)
 
 
 def extract_prices_from_work_text(work_text: str) -> Tuple[int, bool, int]:
@@ -468,6 +468,7 @@ class PrinterInfoDialog(QDialog):
         self.ed_counter.setFixedHeight(28)
         self.ed_work = QLineEdit(str(self.record.get("work") or ""))
         self.ed_work.setFixedHeight(28)
+        self.ed_work.textEdited.connect(self._on_edit_work_changed)
         self.ed_master = QLineEdit(str(self.record.get("master") or ""))
         self.ed_master.setFixedHeight(28)
         self.ed_master.setPlaceholderText("Один мастер или двое через запятую")
@@ -522,6 +523,14 @@ class PrinterInfoDialog(QDialog):
         if ans == QMessageBox.StandardButton.Yes:
             self.delete_requested.emit(dict(self.record))
             self.accept()
+
+    def _on_edit_work_changed(self, text: str) -> None:
+        w_tot, w_unk, w_cnt = extract_prices_from_work_text(text)
+        if w_cnt > 0 and (w_tot > 0 or w_unk):
+            val_str = (str(w_tot) if w_tot > 0 else "") + ("+?" if w_unk else "")
+            if val_str == "+?" or not val_str:
+                val_str = "?"
+            self.ed_cost.setText(val_str)
 
     def _save_edits(self) -> None:
         client = self.ed_client.text().strip()
@@ -1273,7 +1282,9 @@ class PrintersTab(QWidget):
         grand = p_sum + e_sum
         has_unk = p_unk or e_unk
         if grand > 0 or has_unk:
-            val_str = str(grand) + ("+?" if has_unk else "")
+            val_str = (str(grand) if grand > 0 else "") + ("+?" if has_unk else "")
+            if val_str == "+?" or not val_str:
+                val_str = "?"
             self.cost_edit.blockSignals(True)
             self.cost_edit.setText(val_str)
             self.cost_edit.blockSignals(False)

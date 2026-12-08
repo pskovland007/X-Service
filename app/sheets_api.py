@@ -1581,6 +1581,13 @@ class SheetsClient:
         except Exception:
             row_num = 0
 
+        # Explicitly clear inherited green fill in Column A on newly appended unbilled rows
+        if row_num >= 2 and not record.get("billed"):
+            try:
+                self._reset_row_col_a_white(sh, ws, row_num)
+            except Exception as bg_exc:
+                _LOG.warning("Не удалось сбросить цвет ячейки A%d: %s", row_num, bg_exc)
+
         # Auxiliary _Детали write MUST NEVER roll back or re-trigger the already-committed main row!
         try:
             self._upsert_details_row(sh, active_year, row_num, record, is_new_row=True)
@@ -1730,6 +1737,38 @@ class SheetsClient:
         except Exception:
             pass
 
+    def _reset_row_col_a_white(self, sh: Any, ws: Any, row_num: int) -> None:
+        """
+        Explicitly sets Column A background to pure white on newly appended unbilled rows
+        so Google Sheets NEVER inherits green 'Счёт выставлен' fill from the row above.
+        """
+        rn = int(row_num or 0)
+        if rn < 2:
+            return
+        sheet_id = getattr(ws, "id", None)
+        if sheet_id is None:
+            return
+        white = {"red": 1.0, "green": 1.0, "blue": 1.0}
+        req = {
+            "repeatCell": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": rn - 1,
+                    "endRowIndex": rn,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 1,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": white,
+                        "backgroundColorStyle": {"rgbColor": white},
+                    }
+                },
+                "fields": "userEnteredFormat(backgroundColor,backgroundColorStyle)",
+            }
+        }
+        _retry_on_quota(lambda: sh.batch_update({"requests": [req]}))
+
     def set_rows_billed(
         self,
         table_cfg: Dict[str, Any],
@@ -1741,7 +1780,7 @@ class SheetsClient:
         if not valid_rows:
             return
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
-        ws = sh.worksheet(sheet_name)
+        ws = self._get_cached_worksheet(sh, sheet_name)
         sheet_id = ws.id
 
         if billed:
@@ -1761,8 +1800,13 @@ class SheetsClient:
                             "startColumnIndex": 0,
                             "endColumnIndex": 1,
                         },
-                        "cell": {"userEnteredFormat": {"backgroundColor": color}},
-                        "fields": "userEnteredFormat.backgroundColor",
+                        "cell": {
+                            "userEnteredFormat": {
+                                "backgroundColor": color,
+                                "backgroundColorStyle": {"rgbColor": color},
+                            }
+                        },
+                        "fields": "userEnteredFormat(backgroundColor,backgroundColorStyle)",
                     }
                 }
             )
@@ -3218,6 +3262,11 @@ class SheetsClient:
                 value_input_option="USER_ENTERED",
             )
         )
+        if target_row >= 2 and not record.get("billed"):
+            try:
+                self._reset_row_col_a_white(sh, ws, target_row)
+            except Exception as bg_exc:
+                _LOG.warning("Не удалось сбросить цвет ячейки A%d (принтеры): %s", target_row, bg_exc)
         return target_row
 
     def update_printer_record(
@@ -3612,6 +3661,11 @@ class SheetsClient:
                 row_num = int(m.group(1))
         except Exception:
             row_num = 0
+        if row_num >= 2 and not record.get("billed"):
+            try:
+                self._reset_row_col_a_white(sh, ws, row_num)
+            except Exception as bg_exc:
+                _LOG.warning("Не удалось сбросить цвет ячейки A%d (компьютеры): %s", row_num, bg_exc)
         return row_num
 
     def update_computer_record(

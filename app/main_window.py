@@ -1384,6 +1384,12 @@ class MainWindow(QMainWindow):
         self.price_tab.apply_admin_mode()
         self._lan_presence.start()
 
+        if not prof["configured"] and not getattr(self.config, "cloned_machine_reset", False):
+            saved_uname = str(self.config.get("user_name", "") or "").strip()
+            if saved_uname and saved_uname.lower() not in ("вы", "сотрудник", "user", "пользователь", "без имени"):
+                self.config.set("profile_configured", True)
+                prof["configured"] = True
+
         if prof["configured"]:
             self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
             self._sync_default_master_from_profile()
