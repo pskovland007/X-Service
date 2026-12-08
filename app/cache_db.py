@@ -20,23 +20,26 @@ def is_individual_client(name: str) -> bool:
 
 
 def _resolve_canonical_name(raw: str, rename_map: Dict[str, str]) -> str:
-    """Resolves a name through chained rename_map rules (case-insensitive keys) with cycle protection."""
+    """Resolves a name through chained rename_map rules (case-insensitive keys, preserving canonical case)."""
     val = str(raw or "").strip()
     if not val or not rename_map:
         return val
-    seen = set()
+    seen_low = set()
     cur = val
     for _ in range(12):
         low = cur.lower()
-        if low in seen:
-            break
-        seen.add(low)
         nxt = rename_map.get(low)
         if not nxt:
             break
         nxt_clean = str(nxt).strip()
-        if not nxt_clean or nxt_clean.lower() == low:
+        if not nxt_clean:
             break
+        if nxt_clean.lower() == low:
+            cur = nxt_clean
+            break
+        if low in seen_low:
+            break
+        seen_low.add(low)
         cur = nxt_clean
     return cur
 
@@ -415,6 +418,217 @@ class CacheDB:
             if updates:
                 conn.executemany("UPDATE records SET date_str = ? WHERE date_str = ?", updates)
 
+            # Collapse any legacy case-only duplicates (e.g. '85A' + '85a', 'ML2850' + 'ml2850')
+            # and enforce case-insensitive uniqueness at the SQLite index level.
+            self._deduplicate_catalogs_case_insensitive_locked(conn)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_orgs_lower_uniq ON catalog_orgs(org_lower)")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_models_lower_uniq ON catalog_models(model_lower)")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_devices_lower_uniq ON catalog_devices(device_lower)")
+
+    @staticmethod
+    def _case_winner_score(name: str, usage_count: int, canonical_target: str = "") -> Tuple[int, int, int, int, str]:
+        exact_rule = 1 if (canonical_target and name == canonical_target) else 0
+        has_upper = 1 if any(ch.isupper() for ch in name) else 0
+        upper_cnt = sum(1 for ch in name if ch.isupper())
+        return (exact_rule, has_upper, int(usage_count or 0), upper_cnt, name)
+
+    def _deduplicate_catalogs_case_insensitive_locked(
+        self,
+        conn: sqlite3.Connection,
+        rules: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Merges any rows in catalog_orgs, catalog_models, and catalog_devices that differ ONLY in letter case
+        (e.g. '85A' + '85a', 'ML2850' + 'ml2850', 'Поликлиника' + 'поликлиника').
+        """
+        eff_rules = rules if isinstance(rules, dict) else self._load_catalog_rules_locked(conn)
+        org_ren = dict(eff_rules.get("org_renames") or {})
+        mod_ren = dict(eff_rules.get("model_renames") or {})
+        changed = False
+
+        # 1. catalog_orgs
+        dup_orgs = conn.execute(
+            "SELECT org_lower FROM catalog_orgs GROUP BY org_lower HAVING COUNT(*) > 1"
+        ).fetchall()
+        for dr in dup_orgs:
+            ol = str(dr["org_lower"] or "")
+            rows = conn.execute(
+                "SELECT org, usage_count FROM catalog_orgs WHERE org_lower = ?",
+                (ol,),
+            ).fetchall()
+            if len(rows) < 2:
+                continue
+            canon = _resolve_canonical_name(str(rows[0]["org"] or ""), org_ren) if ol in org_ren else ""
+            winner_row = max(
+                rows,
+                key=lambda r: self._case_winner_score(str(r["org"] or ""), int(r["usage_count"] or 0), canon),
+            )
+            win_name = canon if (canon and canon.lower() == ol) else str(winner_row["org"] or "")
+            max_cnt = max(1, max(int(r["usage_count"] or 0) for r in rows))
+            conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ?", (ol,))
+            if win_name and not is_individual_client(win_name):
+                conn.execute(
+                    "INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)",
+                    (win_name, win_name.lower(), max_cnt),
+                )
+            changed = True
+
+        # 2. catalog_models
+        dup_mods = conn.execute(
+            "SELECT model_lower FROM catalog_models GROUP BY model_lower HAVING COUNT(*) > 1"
+        ).fetchall()
+        for dr in dup_mods:
+            ml = str(dr["model_lower"] or "")
+            rows = conn.execute(
+                "SELECT model, is_inkjet, usage_count FROM catalog_models WHERE model_lower = ?",
+                (ml,),
+            ).fetchall()
+            if len(rows) < 2:
+                continue
+            canon = _resolve_canonical_name(str(rows[0]["model"] or ""), mod_ren) if ml in mod_ren else ""
+            winner_row = max(
+                rows,
+                key=lambda r: self._case_winner_score(str(r["model"] or ""), int(r["usage_count"] or 0), canon),
+            )
+            win_name = canon if (canon and canon.lower() == ml) else str(winner_row["model"] or "")
+            win_ink = int(winner_row["is_inkjet"] or 0)
+            max_cnt = max(1, max(int(r["usage_count"] or 0) for r in rows))
+            conn.execute("DELETE FROM catalog_models WHERE model_lower = ?", (ml,))
+            if win_name:
+                conn.execute(
+                    "INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, ?)",
+                    (win_name, win_name.lower(), win_ink, max_cnt),
+                )
+            changed = True
+
+        # 3. catalog_devices
+        dup_devs = conn.execute(
+            "SELECT device_lower FROM catalog_devices GROUP BY device_lower HAVING COUNT(*) > 1"
+        ).fetchall()
+        for dr in dup_devs:
+            dl = str(dr["device_lower"] or "")
+            rows = conn.execute(
+                "SELECT device, usage_count FROM catalog_devices WHERE device_lower = ?",
+                (dl,),
+            ).fetchall()
+            if len(rows) < 2:
+                continue
+            winner_row = max(
+                rows,
+                key=lambda r: self._case_winner_score(str(r["device"] or ""), int(r["usage_count"] or 0), ""),
+            )
+            win_name = str(winner_row["device"] or "")
+            max_cnt = max(1, max(int(r["usage_count"] or 0) for r in rows))
+            conn.execute("DELETE FROM catalog_devices WHERE device_lower = ?", (dl,))
+            if win_name:
+                conn.execute(
+                    "INSERT INTO catalog_devices (device, device_lower, usage_count) VALUES (?, ?, ?)",
+                    (win_name, win_name.lower(), max_cnt),
+                )
+            changed = True
+
+        return changed
+
+    def _upsert_catalog_org_locked(
+        self,
+        conn: sqlite3.Connection,
+        org: str,
+        add_count: int = 0,
+        overwrite_case: bool = False,
+    ) -> None:
+        val = str(org or "").strip()
+        if not val or is_individual_client(val):
+            return
+        ol = val.lower()
+        row = conn.execute("SELECT org, usage_count FROM catalog_orgs WHERE org_lower = ? LIMIT 1", (ol,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)",
+                (val, ol, max(1, int(add_count or 1))),
+            )
+            return
+        cur_name = str(row["org"] or "")
+        cur_cnt = int(row["usage_count"] or 0)
+        new_cnt = max(1, cur_cnt + int(add_count or 0))
+        if overwrite_case and cur_name != val:
+            conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ?", (ol,))
+            conn.execute(
+                "INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)",
+                (val, ol, new_cnt),
+            )
+        elif add_count:
+            conn.execute("UPDATE catalog_orgs SET usage_count = ? WHERE org_lower = ?", (new_cnt, ol))
+
+    def _upsert_catalog_model_locked(
+        self,
+        conn: sqlite3.Connection,
+        model: str,
+        is_inkjet: Optional[int] = None,
+        add_count: int = 0,
+        overwrite_case: bool = False,
+        update_inkjet: bool = False,
+    ) -> None:
+        val = str(model or "").strip()
+        if not val:
+            return
+        ml = val.lower()
+        row = conn.execute(
+            "SELECT model, is_inkjet, usage_count FROM catalog_models WHERE model_lower = ? LIMIT 1",
+            (ml,),
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, ?)",
+                (val, ml, int(is_inkjet or 0), max(1, int(add_count or 1))),
+            )
+            return
+        cur_name = str(row["model"] or "")
+        cur_ink = int(row["is_inkjet"] or 0)
+        cur_cnt = int(row["usage_count"] or 0)
+        new_ink = int(is_inkjet) if (update_inkjet and is_inkjet is not None) else cur_ink
+        new_cnt = max(1, cur_cnt + int(add_count or 0))
+        if overwrite_case and cur_name != val:
+            conn.execute("DELETE FROM catalog_models WHERE model_lower = ?", (ml,))
+            conn.execute(
+                "INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, ?)",
+                (val, ml, new_ink, new_cnt),
+            )
+        elif (update_inkjet and is_inkjet is not None and new_ink != cur_ink) or add_count:
+            conn.execute(
+                "UPDATE catalog_models SET is_inkjet = ?, usage_count = ? WHERE model_lower = ?",
+                (new_ink, new_cnt, ml),
+            )
+
+    def _upsert_catalog_device_locked(
+        self,
+        conn: sqlite3.Connection,
+        device: str,
+        add_count: int = 0,
+        overwrite_case: bool = False,
+    ) -> None:
+        val = str(device or "").strip()
+        if not val:
+            return
+        dl = val.lower()
+        row = conn.execute("SELECT device, usage_count FROM catalog_devices WHERE device_lower = ? LIMIT 1", (dl,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO catalog_devices (device, device_lower, usage_count) VALUES (?, ?, ?)",
+                (val, dl, max(1, int(add_count or 1))),
+            )
+            return
+        cur_name = str(row["device"] or "")
+        cur_cnt = int(row["usage_count"] or 0)
+        new_cnt = max(1, cur_cnt + int(add_count or 0))
+        if overwrite_case and cur_name != val:
+            conn.execute("DELETE FROM catalog_devices WHERE device_lower = ?", (dl,))
+            conn.execute(
+                "INSERT INTO catalog_devices (device, device_lower, usage_count) VALUES (?, ?, ?)",
+                (val, dl, new_cnt),
+            )
+        elif add_count:
+            conn.execute("UPDATE catalog_devices SET usage_count = ? WHERE device_lower = ?", (new_cnt, dl))
+
     def _apply_catalog_renames_to_records_locked(
         self,
         conn: sqlite3.Connection,
@@ -422,15 +636,20 @@ class CacheDB:
         mod_ren: Dict[str, str],
     ) -> None:
         """
-        Retroactively normalizes merged client & cartridge names in local cache tables
-        (without touching Google Sheets!) so search and reports unify all merged records.
+        Retroactively normalizes merged client & cartridge names (including case-only renames like '85a' -> '85A')
+        in local cache tables without touching Google Sheets, so search and reports unify all merged records.
         """
         if org_ren:
             by_target: Dict[str, List[str]] = {}
+            case_only_orgs: List[Tuple[str, str]] = []
             for old_l in list(org_ren.keys()):
                 tgt = _resolve_canonical_name(old_l, org_ren)
-                if tgt and old_l != tgt.lower():
+                if not tgt:
+                    continue
+                if old_l != tgt.lower():
                     by_target.setdefault(tgt, []).append(old_l)
+                else:
+                    case_only_orgs.append((tgt, old_l))
             for tgt, src_lows in by_target.items():
                 tgt_low = tgt.lower()
                 for i in range(0, len(src_lows), 200):
@@ -452,12 +671,22 @@ class CacheDB:
                         f"UPDATE typo_orders SET client = ? WHERE LOWER(client) IN ({ph})",
                         [tgt] + chunk,
                     )
+            for tgt, low in case_only_orgs:
+                conn.execute("UPDATE records SET org = ? WHERE org_lower = ? AND org != ?", (tgt, low, tgt))
+                conn.execute("UPDATE printer_records SET client = ? WHERE client_lower = ? AND client != ?", (tgt, low, tgt))
+                conn.execute("UPDATE computer_records SET client = ? WHERE client_lower = ? AND client != ?", (tgt, low, tgt))
+                conn.execute("UPDATE typo_orders SET client = ? WHERE LOWER(client) = ? AND client != ?", (tgt, low, tgt))
         if mod_ren:
             by_target_m: Dict[str, List[str]] = {}
+            case_only_mods: List[Tuple[str, str]] = []
             for old_l in list(mod_ren.keys()):
                 tgt = _resolve_canonical_name(old_l, mod_ren)
-                if tgt and old_l != tgt.lower():
+                if not tgt:
+                    continue
+                if old_l != tgt.lower():
                     by_target_m.setdefault(tgt, []).append(old_l)
+                else:
+                    case_only_mods.append((tgt, old_l))
             for tgt, src_lows in by_target_m.items():
                 tgt_low = tgt.lower()
                 for i in range(0, len(src_lows), 200):
@@ -467,6 +696,8 @@ class CacheDB:
                         f"UPDATE records SET cartridge = ?, cartridge_lower = ? WHERE cartridge_lower IN ({ph})",
                         [tgt, tgt_low] + chunk,
                     )
+            for tgt, low in case_only_mods:
+                conn.execute("UPDATE records SET cartridge = ? WHERE cartridge_lower = ? AND cartridge != ?", (tgt, low, tgt))
 
     def _expand_query_aliases_locked(
         self,
@@ -659,14 +890,37 @@ class CacheDB:
             )
 
             if org_counts:
+                best_orgs: Dict[str, Tuple[str, int]] = {}
+                for o, cnt in org_counts.items():
+                    ol = o.lower()
+                    if ol not in best_orgs:
+                        best_orgs[ol] = (o, cnt)
+                    else:
+                        prev_o, prev_c = best_orgs[ol]
+                        tot_c = prev_c + cnt
+                        win_o = o if self._case_winner_score(o, cnt) > self._case_winner_score(prev_o, prev_c) else prev_o
+                        best_orgs[ol] = (win_o, tot_c)
                 conn.executemany(
                     "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)",
-                    [(o, o.lower(), cnt) for o, cnt in org_counts.items()],
+                    [(o, ol, cnt) for ol, (o, cnt) in best_orgs.items()],
                 )
             if model_counts:
+                best_mods: Dict[str, Tuple[str, int, int]] = {}
+                for m, cnt in model_counts.items():
+                    ml = m.lower()
+                    ink = int(model_inkjet.get(m, 0))
+                    if ml not in best_mods:
+                        best_mods[ml] = (m, ink, cnt)
+                    else:
+                        prev_m, prev_ink, prev_c = best_mods[ml]
+                        tot_c = prev_c + cnt
+                        if self._case_winner_score(m, cnt) > self._case_winner_score(prev_m, prev_c):
+                            best_mods[ml] = (m, ink, tot_c)
+                        else:
+                            best_mods[ml] = (prev_m, prev_ink, tot_c)
                 conn.executemany(
                     "INSERT OR IGNORE INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, ?)",
-                    [(m, m.lower(), int(model_inkjet.get(m, 0)), cnt) for m, cnt in model_counts.items()],
+                    [(m, ml, ink, cnt) for ml, (m, ink, cnt) in best_mods.items()],
                 )
 
             self._recalculate_catalog_counts(conn)
@@ -736,25 +990,9 @@ class CacheDB:
             local_id = int(cur.lastrowid)
 
             if org and not is_individual_client(org):
-                conn.execute(
-                    """
-                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + 1
-                    """,
-                    (org, org.lower()),
-                )
+                self._upsert_catalog_org_locked(conn, org, add_count=1, overwrite_case=False)
             if cart:
-                conn.execute(
-                    """
-                    INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
-                    VALUES (?, ?, ?, 1)
-                    ON CONFLICT(model) DO UPDATE SET
-                        is_inkjet = excluded.is_inkjet,
-                        usage_count = catalog_models.usage_count + 1
-                    """,
-                    (cart, cart.lower(), is_inkjet),
-                )
+                self._upsert_catalog_model_locked(conn, cart, is_inkjet=is_inkjet, add_count=1, overwrite_case=False, update_inkjet=True)
             return local_id
 
     def mark_record_synced(
@@ -1177,22 +1415,19 @@ class CacheDB:
 
     def rename_org(self, old_org: str, new_org: str) -> None:
         new_clean = (new_org or "").strip()
+        old_clean = (old_org or "").strip()
         if not new_clean:
             return
         with self._connect() as conn:
-            row = conn.execute("SELECT usage_count FROM catalog_orgs WHERE org = ?", (old_org,)).fetchone()
+            row = conn.execute("SELECT usage_count FROM catalog_orgs WHERE org_lower = ?", (old_clean.lower(),)).fetchone()
             cnt = int(row["usage_count"]) if row else 1
-            conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (old_org,))
-            conn.execute(
-                """
-                INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)
-                ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + excluded.usage_count
-                """,
-                (new_clean, new_clean.lower(), cnt),
-            )
-            if old_org.strip().lower() != new_clean.lower():
-                self._apply_catalog_renames_to_records_locked(conn, {old_org.strip().lower(): new_clean}, {})
-        self.record_org_rule(rename_map={old_org: new_clean})
+            conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ?", (old_clean.lower(),))
+            self._upsert_catalog_org_locked(conn, new_clean, add_count=cnt, overwrite_case=True)
+            if old_clean != new_clean:
+                self._apply_catalog_renames_to_records_locked(conn, {old_clean.lower(): new_clean}, {})
+            self._recalculate_catalog_counts(conn)
+        if old_clean != new_clean:
+            self.record_org_rule(rename_map={old_clean: new_clean})
 
     def get_all_orgs_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
         order = "ORDER BY usage_count DESC, org_lower ASC" if by_frequency else "ORDER BY org_lower ASC"
@@ -1231,13 +1466,7 @@ class CacheDB:
                     total_add += int(row["usage_count"] or 0)
                     conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (s_clean,))
                     merged += 1
-            conn.execute(
-                """
-                INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, ?)
-                ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + excluded.usage_count
-                """,
-                (target, target.lower(), max(1, total_add)),
-            )
+            self._upsert_catalog_org_locked(conn, target, add_count=max(0, total_add), overwrite_case=True)
             # Also unify client name in local records so reports & statistics keep every single merged entry!
             src_lows = sorted({str(s or "").strip().lower() for s in (source_orgs or []) if str(s or "").strip() and str(s or "").strip() != target})
             if src_lows:
@@ -1258,8 +1487,15 @@ class CacheDB:
                     f"UPDATE typo_orders SET client = ? WHERE LOWER(client) IN ({ph})",
                     [target] + src_lows,
                 )
+            self._recalculate_catalog_counts(conn)
         if merged > 0:
-            self.record_org_rule(rename_map={str(s).strip(): target for s in (source_orgs or []) if str(s or "").strip()})
+            self.record_org_rule(
+                rename_map={
+                    str(s).strip(): target
+                    for s in (source_orgs or [])
+                    if str(s or "").strip() and str(s or "").strip() != target
+                }
+            )
         return merged
 
     def get_all_models(self, by_frequency: bool = True) -> List[Tuple[str, int]]:
@@ -1292,39 +1528,37 @@ class CacheDB:
         if not val:
             return
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
-                VALUES (?, ?, ?, 1)
-                ON CONFLICT(model) DO UPDATE SET
-                    model_lower = excluded.model_lower,
-                    is_inkjet = excluded.is_inkjet
-                """,
-                (val, val.lower(), 1 if is_inkjet else 0),
+            self._upsert_catalog_model_locked(
+                conn,
+                val,
+                is_inkjet=(1 if is_inkjet else 0),
+                add_count=0,
+                overwrite_case=True,
+                update_inkjet=True,
             )
 
     def rename_model(self, old_model: str, new_model: str, is_inkjet: bool) -> None:
         new_clean = (new_model or "").strip()
+        old_clean = (old_model or "").strip()
         if not new_clean:
             return
         with self._connect() as conn:
-            row = conn.execute("SELECT usage_count FROM catalog_models WHERE model = ?", (old_model,)).fetchone()
+            row = conn.execute("SELECT usage_count FROM catalog_models WHERE model_lower = ?", (old_clean.lower(),)).fetchone()
             cnt = int(row["usage_count"]) if row else 1
-            conn.execute("DELETE FROM catalog_models WHERE model = ?", (old_model,))
-            conn.execute(
-                """
-                INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(model) DO UPDATE SET
-                    is_inkjet = excluded.is_inkjet,
-                    usage_count = catalog_models.usage_count + excluded.usage_count
-                """,
-                (new_clean, new_clean.lower(), 1 if is_inkjet else 0, cnt),
+            conn.execute("DELETE FROM catalog_models WHERE model_lower = ?", (old_clean.lower(),))
+            self._upsert_catalog_model_locked(
+                conn,
+                new_clean,
+                is_inkjet=(1 if is_inkjet else 0),
+                add_count=cnt,
+                overwrite_case=True,
+                update_inkjet=True,
             )
-            if old_model.strip().lower() != new_clean.lower():
-                self._apply_catalog_renames_to_records_locked(conn, {}, {old_model.strip().lower(): new_clean})
-        if old_model.strip().lower() != new_clean.lower():
-            self.record_model_rule(rename_map={old_model: new_clean})
+            if old_clean != new_clean:
+                self._apply_catalog_renames_to_records_locked(conn, {}, {old_clean.lower(): new_clean})
+            self._recalculate_catalog_counts(conn)
+        if old_clean != new_clean:
+            self.record_model_rule(rename_map={old_clean: new_clean})
 
     def get_all_models_with_counts(self, by_frequency: bool = True) -> List[Tuple[str, int, int]]:
         order = "ORDER BY usage_count DESC, model_lower ASC" if by_frequency else "ORDER BY model_lower ASC"
@@ -1379,16 +1613,13 @@ class CacheDB:
                     conn.execute("DELETE FROM catalog_models WHERE model = ?", (s_clean,))
                     merged += 1
 
-            conn.execute(
-                """
-                INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(model) DO UPDATE SET
-                    model_lower = excluded.model_lower,
-                    is_inkjet = excluded.is_inkjet,
-                    usage_count = catalog_models.usage_count + excluded.usage_count
-                """,
-                (target, target.lower(), int(ink_val or 0), max(1, total_add)),
+            self._upsert_catalog_model_locked(
+                conn,
+                target,
+                is_inkjet=(int(ink_val) if ink_val is not None else 0),
+                add_count=max(0, total_add),
+                overwrite_case=True,
+                update_inkjet=(ink_val is not None),
             )
 
             # Update local records so statistics and reports preserve exact total counts under target model!
@@ -1405,6 +1636,7 @@ class CacheDB:
                     f"UPDATE records SET cartridge = ?, cartridge_lower = ? WHERE cartridge_lower IN ({ph})",
                     [target, target.lower()] + src_lows,
                 )
+            self._recalculate_catalog_counts(conn)
 
         if merged > 0:
             self.record_model_rule(
@@ -2996,23 +3228,9 @@ class CacheDB:
             local_id = int(cur.lastrowid)
 
             if client and not is_individual_client(client) and not client.lower().startswith(("а0", "a0", "фл")):
-                conn.execute(
-                    """
-                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + 1
-                    """,
-                    (client, client.lower()),
-                )
+                self._upsert_catalog_org_locked(conn, client, add_count=1, overwrite_case=False)
             if device:
-                conn.execute(
-                    """
-                    INSERT INTO catalog_devices (device, device_lower, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(device) DO UPDATE SET usage_count = catalog_devices.usage_count + 1
-                    """,
-                    (device, device.lower()),
-                )
+                self._upsert_catalog_device_locked(conn, device, add_count=1, overwrite_case=False)
             return local_id
 
     def mark_printer_record_synced(
@@ -3389,21 +3607,9 @@ class CacheDB:
             )
             new_id = int(cur.lastrowid)
             if org and not is_individual_client(org):
-                conn.execute(
-                    """
-                    INSERT INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)
-                    ON CONFLICT(org) DO UPDATE SET usage_count = catalog_orgs.usage_count + 1
-                    """,
-                    (org, org.lower()),
-                )
+                self._upsert_catalog_org_locked(conn, org, add_count=1, overwrite_case=False)
             if cart:
-                conn.execute(
-                    """
-                    INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, 1)
-                    ON CONFLICT(model) DO UPDATE SET usage_count = catalog_models.usage_count + 1
-                    """,
-                    (cart, cart.lower(), is_ink),
-                )
+                self._upsert_catalog_model_locked(conn, cart, is_inkjet=is_ink, add_count=1, overwrite_case=False, update_inkjet=False)
             return new_id
 
     def get_buffer_batches(self, file_id: str) -> List[Dict[str, Any]]:
@@ -3608,9 +3814,10 @@ class CacheDB:
                 if dl:
                     del_set.add(dl)
             for old_o, new_o in (rename_map or {}).items():
-                ol = str(old_o or "").strip().lower()
+                old_clean = str(old_o or "").strip()
+                ol = old_clean.lower()
                 nc = str(new_o or "").strip()
-                if ol and nc and ol != nc.lower():
+                if ol and nc and (ol != nc.lower() or old_clean != nc):
                     ren[ol] = nc
                     del_set.discard(nc.lower())
             rules["deleted_orgs"] = sorted(del_set)[-2000:]
@@ -3627,9 +3834,10 @@ class CacheDB:
                 if dl:
                     del_set.add(dl)
             for old_m, new_m in (rename_map or {}).items():
-                ol = str(old_m or "").strip().lower()
+                old_clean = str(old_m or "").strip()
+                ol = old_clean.lower()
                 nc = str(new_m or "").strip()
-                if ol and nc and ol != nc.lower():
+                if ol and nc and (ol != nc.lower() or old_clean != nc):
                     ren[ol] = nc
                     del_set.discard(nc.lower())
             rules["deleted_models"] = sorted(del_set)[-2000:]
@@ -3693,63 +3901,70 @@ class CacheDB:
                         mod_ren[kl] = vc
 
             for raw_org in snap.get("orgs") or []:
-                o = str(raw_org or "").strip()
+                o = _resolve_canonical_name(str(raw_org or "").strip(), org_ren)
                 if not o or is_individual_client(o):
                     continue
                 ol = o.lower()
-                if ol in org_ren:
-                    o = org_ren[ol]
-                    ol = o.lower()
                 if ol in del_orgs:
                     continue
-                conn.execute(
-                    "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
-                    (o, ol),
-                )
+                self._upsert_catalog_org_locked(conn, o, add_count=0, overwrite_case=(ol in org_ren))
 
             for old_l, target_name in org_ren.items():
-                conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ? AND org_lower != ?", (old_l, target_name.lower()))
-                if target_name and not is_individual_client(target_name):
-                    conn.execute(
-                        "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
-                        (target_name, target_name.lower()),
-                    )
+                tgt_res = _resolve_canonical_name(target_name, org_ren)
+                if not tgt_res:
+                    continue
+                if old_l != tgt_res.lower():
+                    conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ?", (old_l,))
+                conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ? AND org != ?", (tgt_res.lower(), tgt_res))
+                if not is_individual_client(tgt_res) and tgt_res.lower() not in del_orgs:
+                    self._upsert_catalog_org_locked(conn, tgt_res, add_count=0, overwrite_case=True)
             for dl in del_orgs:
                 conn.execute("DELETE FROM catalog_orgs WHERE org_lower = ?", (dl,))
 
             for item in snap.get("models") or []:
                 if isinstance(item, (list, tuple)) and len(item) >= 1:
-                    m_name = str(item[0] or "").strip()
+                    m_name = _resolve_canonical_name(str(item[0] or "").strip(), mod_ren)
                     is_ink = 1 if (len(item) >= 2 and int(item[1] or 0)) else 0
                 else:
-                    m_name = str(item or "").strip()
+                    m_name = _resolve_canonical_name(str(item or "").strip(), mod_ren)
                     is_ink = 0
                 if not m_name:
                     continue
                 ml = m_name.lower()
-                if ml in mod_ren:
-                    m_name = mod_ren[ml]
-                    ml = m_name.lower()
                 if ml in del_models:
                     continue
-                conn.execute(
-                    "INSERT INTO catalog_models (model, model_lower, is_inkjet, usage_count) VALUES (?, ?, ?, 1) "
-                    "ON CONFLICT(model) DO UPDATE SET is_inkjet = excluded.is_inkjet",
-                    (m_name, ml, is_ink),
+                self._upsert_catalog_model_locked(
+                    conn,
+                    m_name,
+                    is_inkjet=is_ink,
+                    add_count=0,
+                    overwrite_case=(ml in mod_ren),
+                    update_inkjet=True,
                 )
 
             for old_l, target_name in mod_ren.items():
-                conn.execute("DELETE FROM catalog_models WHERE model_lower = ? AND model_lower != ?", (old_l, target_name.lower()))
+                tgt_res = _resolve_canonical_name(target_name, mod_ren)
+                if not tgt_res:
+                    continue
+                if old_l != tgt_res.lower():
+                    conn.execute("DELETE FROM catalog_models WHERE model_lower = ?", (old_l,))
+                conn.execute("DELETE FROM catalog_models WHERE model_lower = ? AND model != ?", (tgt_res.lower(), tgt_res))
+                if tgt_res.lower() not in del_models:
+                    self._upsert_catalog_model_locked(
+                        conn,
+                        tgt_res,
+                        is_inkjet=None,
+                        add_count=0,
+                        overwrite_case=True,
+                        update_inkjet=False,
+                    )
             for dl in del_models:
                 conn.execute("DELETE FROM catalog_models WHERE model_lower = ?", (dl,))
 
             for raw_dev in snap.get("devices") or []:
                 d = str(raw_dev or "").strip()
                 if d:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO catalog_devices (device, device_lower, usage_count) VALUES (?, ?, 1)",
-                        (d, d.lower()),
-                    )
+                    self._upsert_catalog_device_locked(conn, d, add_count=0, overwrite_case=False)
 
             merged_rules = {
                 "deleted_orgs": sorted(del_orgs)[-2000:],
@@ -3759,6 +3974,7 @@ class CacheDB:
                 "deleted_devices": list(rem_rules.get("deleted_devices") or local_rules.get("deleted_devices") or []),
                 "updated_ts": max(float(local_rules.get("updated_ts") or 0.0), float(rem_rules.get("updated_ts") or 0.0)),
             }
+            self._deduplicate_catalogs_case_insensitive_locked(conn, merged_rules)
             self._apply_catalog_renames_to_records_locked(conn, org_ren, mod_ren)
             self._recalculate_catalog_counts(conn)
             self._save_catalog_rules_locked(conn, merged_rules)
@@ -3995,23 +4211,9 @@ class CacheDB:
             for org_nm, cnt in org_counts.items():
                 if org_nm.lower() in del_orgs:
                     continue
-                conn.execute(
-                    """
-                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(org) DO UPDATE SET usage_count = usage_count + excluded.usage_count
-                    """,
-                    (org_nm, org_nm.lower(), int(cnt)),
-                )
+                self._upsert_catalog_org_locked(conn, org_nm, add_count=int(cnt), overwrite_case=False)
             for dev_nm, cnt in dev_counts.items():
-                conn.execute(
-                    """
-                    INSERT INTO catalog_devices (device, device_lower, usage_count)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(device) DO UPDATE SET usage_count = usage_count + excluded.usage_count
-                    """,
-                    (dev_nm, dev_nm.lower(), int(cnt)),
-                )
+                self._upsert_catalog_device_locked(conn, dev_nm, add_count=int(cnt), overwrite_case=False)
             self._recalculate_device_counts(conn)
         return len(rows_to_insert)
 
@@ -4063,23 +4265,9 @@ class CacheDB:
                 ),
             )
             if client and not is_individual_client(client) and not client.lower().startswith("а00"):
-                conn.execute(
-                    """
-                    INSERT INTO catalog_orgs (org, org_lower, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(org) DO UPDATE SET usage_count = usage_count + 1
-                    """,
-                    (client, client.lower()),
-                )
+                self._upsert_catalog_org_locked(conn, client, add_count=1, overwrite_case=False)
             if device:
-                conn.execute(
-                    """
-                    INSERT INTO catalog_devices (device, device_lower, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(device) DO UPDATE SET usage_count = usage_count + 1
-                    """,
-                    (device, device.lower()),
-                )
+                self._upsert_catalog_device_locked(conn, device, add_count=1, overwrite_case=False)
             return int(cur.lastrowid)
 
     def mark_computer_record_synced(
@@ -4177,14 +4365,7 @@ class CacheDB:
                     target_id = int(found["id"])
                     conn.execute(sql_set, vals + (target_id,))
             if device:
-                conn.execute(
-                    """
-                    INSERT INTO catalog_devices (device, device_lower, usage_count)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(device) DO UPDATE SET usage_count = usage_count + 1
-                    """,
-                    (device, device.lower()),
-                )
+                self._upsert_catalog_device_locked(conn, device, add_count=1, overwrite_case=False)
             return target_id
 
     def get_computer_record_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
