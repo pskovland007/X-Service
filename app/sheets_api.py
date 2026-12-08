@@ -380,16 +380,22 @@ def _retry_on_quota(
     progress_cb: Optional[Callable[[str], None]] = None,
     max_retries: int = 5,
     on_net_reset: Optional[Callable[[], None]] = None,
+    retry_on_reset: bool = True,
+    retry_on_5xx: bool = True,
 ) -> Any:
-    """Automatically retries on Google Sheets API 429/5xx, plus at most 1 clean reconnect on socket reset."""
+    """
+    Automatically retries on Google Sheets API 429 (and optionally 5xx / socket reset).
+    For non-idempotent append_row calls, pass retry_on_reset=False, retry_on_5xx=False so a
+    dropped response after commit never blindly inserts a duplicate row!
+    """
     waits = [32, 45, 62, 65, 65]
     net_retried = False
     for attempt in range(max_retries + 1):
         try:
             return fn()
         except Exception as exc:
-            # Never multiply timeout waits; only do 1 quick reconnect on instant socket reset
-            if _is_socket_reset_error(exc) and not net_retried:
+            # Never multiply timeout waits; only do 1 quick reconnect on instant socket reset (if allowed)
+            if retry_on_reset and _is_socket_reset_error(exc) and not net_retried:
                 net_retried = True
                 if on_net_reset is not None:
                     try:
@@ -401,7 +407,11 @@ def _retry_on_quota(
                 time.sleep(0.8)
                 continue
             status = _extract_api_status(exc)
-            is_quota = (status == 429) or ("quota exceeded" in str(exc).lower()) or (status in (500, 502, 503))
+            is_quota = (
+                (status == 429)
+                or ("quota exceeded" in str(exc).lower())
+                or (retry_on_5xx and status in (500, 502, 503))
+            )
             if not is_quota or attempt >= max_retries:
                 raise
             wait_sec = waits[min(attempt, len(waits) - 1)]
@@ -1350,16 +1360,52 @@ class SheetsClient:
             pass
         return False
 
-    def _find_last_effective_org_and_date(self, ws: Any) -> Tuple[str, str]:
+    @staticmethod
+    def _norm_client_cmp(name: str) -> str:
+        s = str(name or "").strip()
+        if not s:
+            return ""
+        return "__fl__" if is_individual_client(s) else s.lower()
+
+    def _inspect_cartridge_sheet_tail(
+        self, ws: Any, tail_limit: int = 30
+    ) -> Tuple[str, str, List[Dict[str, Any]]]:
         values = _retry_on_quota(lambda: ws.get("A2:F", value_render_option="FORMATTED_VALUE")) or []
+        slash_ord = detect_slash_date_order(r[5] for r in values if len(r) > 5 and r[5])
         last_org = ""
         last_date = ""
-        for row in values:
+        recent: List[Dict[str, Any]] = []
+        for idx, row in enumerate(values, start=2):
             padded = list(row) + [""] * max(0, 6 - len(row))
-            if padded[0].strip():
-                last_org = padded[0].strip()
-            if padded[5].strip():
-                last_date = normalize_date_str(padded[5])
+            org_raw = padded[0].strip()
+            cart = _clean_num_str(padded[1])
+            num = _clean_num_str(padded[2])
+            work = padded[3].strip()
+            master = padded[4].strip()
+            date_raw = normalize_date_str(padded[5], slash_order=slash_ord)
+            if org_raw:
+                last_org = org_raw
+            if date_raw:
+                last_date = date_raw
+            if not (org_raw or cart or num or work):
+                continue
+            recent.append(
+                {
+                    "row_num": idx,
+                    "org": org_raw or last_org,
+                    "cartridge": cart,
+                    "number": num,
+                    "work": work,
+                    "master": master,
+                    "date_str": date_raw or last_date,
+                }
+            )
+            if len(recent) > tail_limit:
+                recent.pop(0)
+        return last_org, last_date, recent
+
+    def _find_last_effective_org_and_date(self, ws: Any) -> Tuple[str, str]:
+        last_org, last_date, _recent = self._inspect_cartridge_sheet_tail(ws, tail_limit=1)
         return last_org, last_date
 
     def append_work_record(
@@ -1367,13 +1413,58 @@ class SheetsClient:
         table_cfg: Dict[str, Any],
         record: Dict[str, Any],
         active_year: str = "2027",
+        is_retry: bool = False,
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
 
-        last_org, last_date = self._find_last_effective_org_and_date(ws)
+        last_org, last_date, recent_rows = self._inspect_cartridge_sheet_tail(ws, tail_limit=30)
         rec_org = str(record.get("org", "")).strip()
+        rec_cart = _clean_num_str(str(record.get("cartridge", "")))
+        rec_num = _clean_num_str(str(record.get("number", "")))
+        rec_work_cloud = format_work_for_cloud(record).strip()
+        rec_work_raw = str(record.get("work", "")).strip()
+        rec_master = str(record.get("master", "")).strip()
         rec_date = normalize_date_str(str(record.get("date_str", "")))
+
+        # Idempotent duplicate protection:
+        # - On any retry (attempts > 0): check ALL cartridges (both numbered & unnumbered inkjet)
+        # - On first attempt: check ONLY numbered cartridges (unique serial № cannot appear twice in same order/day),
+        #   so two intentional identical unnumbered inkjet cartridges still append cleanly!
+        if is_retry or rec_num:
+            want_org = self._norm_client_cmp(rec_org)
+            want_cart = rec_cart.lower()
+            want_num = rec_num.lower()
+            want_works = {w.lower() for w in (rec_work_cloud, rec_work_raw) if w}
+            want_master = rec_master.lower()
+            for r_tail in reversed(recent_rows):
+                if rec_date and r_tail["date_str"] != rec_date:
+                    continue
+                if self._norm_client_cmp(r_tail["org"]) != want_org:
+                    continue
+                if r_tail["cartridge"].lower() != want_cart:
+                    continue
+                if r_tail["number"].lower() != want_num:
+                    continue
+                if want_master and r_tail["master"].lower() != want_master:
+                    continue
+                tail_w = r_tail["work"].lower()
+                if want_works and tail_w not in want_works and not any(tail_w.startswith(w) for w in want_works):
+                    continue
+                existing_rn = int(r_tail["row_num"])
+                _LOG.warning(
+                    "Защита от дубля (картриджи): запись «%s / %s №%s» уже есть в строке %d — повторная запись пропущена (is_retry=%s)",
+                    rec_org,
+                    rec_cart,
+                    rec_num or "—",
+                    existing_rn,
+                    is_retry,
+                )
+                try:
+                    self._upsert_details_row(sh, active_year, existing_rn, record)
+                except Exception as det_exc:
+                    _LOG.warning("Не удалось обновить _Детали для строки %d: %s", existing_rn, det_exc)
+                return existing_rn
 
         same_day = bool(last_date and rec_date and last_date == rec_date)
         org_explicit_flag = record.get("org_explicit", -1)
@@ -1396,12 +1487,17 @@ class SheetsClient:
             sheet_org,
             record.get("cartridge", ""),
             record.get("number", ""),
-            format_work_for_cloud(record),
+            rec_work_cloud,
             record.get("master", ""),
             sheet_date,
         ]
 
-        resp = _retry_on_quota(lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:F1"))
+        # Never blindly retry append_row on socket reset or 5xx: let the queue retry with tail dedup check!
+        resp = _retry_on_quota(
+            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:F1"),
+            retry_on_reset=False,
+            retry_on_5xx=False,
+        )
         row_num = 0
         try:
             updated_range = resp.get("updates", {}).get("updatedRange", "")
@@ -1411,7 +1507,11 @@ class SheetsClient:
         except Exception:
             row_num = 0
 
-        self._upsert_details_row(sh, active_year, row_num, record)
+        # Auxiliary _Детали write MUST NEVER roll back or re-trigger the already-committed main row!
+        try:
+            self._upsert_details_row(sh, active_year, row_num, record)
+        except Exception as det_exc:
+            _LOG.warning("Основная строка %d записана, но не удалось дописать _Детали: %s", row_num, det_exc)
         return row_num
 
     def _upsert_details_row(
@@ -1469,7 +1569,7 @@ class SheetsClient:
         if not (mat_ru or parts_ru or wear or rec_parts or comment or type_ru == "Струйный"):
             return
 
-        _retry_on_quota(lambda: ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1"))
+        _retry_on_quota(lambda: ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1"), retry_on_reset=False, retry_on_5xx=False)
 
     def update_work_record(
         self,
@@ -2628,18 +2728,57 @@ class SheetsClient:
             return True
         return False
 
-    def _find_last_printer_row_and_date(self, ws: Any, date_col_idx: int) -> Tuple[int, str]:
-        """Reads A2:G once to locate BOTH the true last non-empty row and the last valid date (prevents writing into blank row 3!)."""
-        vals = _retry_on_quota(lambda: ws.get("A2:G", value_render_option="FORMATTED_VALUE")) or []
+    def _inspect_printer_sheet_tail(
+        self, ws: Any, has_receipt: bool, tail_limit: int = 30
+    ) -> Tuple[int, str, List[Dict[str, Any]]]:
+        """Reads A2:H once to locate true last row, last valid date, and tail records for duplicate prevention."""
+        date_col_idx = 6 if has_receipt else 5
+        vals = _retry_on_quota(lambda: ws.get("A2:H", value_render_option="FORMATTED_VALUE")) or []
+        slash_ord = detect_slash_date_order(
+            r[date_col_idx] for r in vals if len(r) > date_col_idx and r[date_col_idx]
+        )
         last_row = 1
         last_d = ""
+        recent: List[Dict[str, Any]] = []
         for idx, r in enumerate(vals, start=2):
             if any(str(c or "").strip() for c in r):
                 last_row = idx
-            if len(r) > date_col_idx and str(r[date_col_idx] or "").strip():
-                d = normalize_date_str(r[date_col_idx])
-                if d:
-                    last_d = d
+            padded = list(r) + [""] * max(0, 8 - len(r))
+            if has_receipt:
+                cl = padded[0].strip()
+                dev = padded[2].strip()
+                sn = _clean_num_str(padded[3])
+                wk = padded[5].strip()
+                d_raw = normalize_date_str(padded[6], slash_order=slash_ord)
+                ms = padded[7].strip()
+            else:
+                cl = padded[0].strip()
+                dev = padded[1].strip()
+                sn = _clean_num_str(padded[2])
+                wk = padded[4].strip()
+                d_raw = normalize_date_str(padded[5], slash_order=slash_ord)
+                ms = padded[6].strip()
+            if d_raw:
+                last_d = d_raw
+            if not (cl or dev or sn or wk):
+                continue
+            recent.append(
+                {
+                    "row_num": idx,
+                    "client": cl,
+                    "device": dev,
+                    "serial": sn,
+                    "work": wk,
+                    "master": ms,
+                    "date_str": d_raw or last_d,
+                }
+            )
+            if len(recent) > tail_limit:
+                recent.pop(0)
+        return last_row, last_d, recent
+
+    def _find_last_printer_row_and_date(self, ws: Any, date_col_idx: int) -> Tuple[int, str]:
+        last_row, last_d, _recent = self._inspect_printer_sheet_tail(ws, has_receipt=(date_col_idx == 6), tail_limit=1)
         return last_row, last_d
 
     def _find_last_printer_date(self, ws: Any, date_col_idx: int) -> str:
@@ -2877,14 +3016,51 @@ class SheetsClient:
         table_cfg: Dict[str, Any],
         record: Dict[str, Any],
         active_year: str = "2027",
+        is_retry: bool = False,
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_printer_active_sheet(sh, active_year)
         first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
         has_receipt = self._sheet_has_receipt_col(first_row)
 
+        rec_client = str(record.get("client") or "").strip()
+        rec_device = str(record.get("device") or "").strip()
+        rec_serial = _clean_num_str(str(record.get("serial") or ""))
+        rec_work = str(record.get("work") or "").strip()
+        rec_master = str(record.get("master") or "").strip()
         rec_date = normalize_date_str(str(record.get("date_str") or ""))
-        last_row, last_date = self._find_last_printer_row_and_date(ws, date_col_idx=6 if has_receipt else 5)
+
+        last_row, last_date, recent_rows = self._inspect_printer_sheet_tail(ws, has_receipt=has_receipt, tail_limit=30)
+        if is_retry or rec_serial:
+            want_cl = self._norm_client_cmp(rec_client)
+            want_dev = rec_device.lower()
+            want_sn = rec_serial.lower()
+            want_wk = rec_work.lower()
+            want_ms = rec_master.lower()
+            for r_tail in reversed(recent_rows):
+                if rec_date and r_tail["date_str"] != rec_date:
+                    continue
+                if self._norm_client_cmp(r_tail["client"]) != want_cl:
+                    continue
+                if r_tail["device"].lower() != want_dev:
+                    continue
+                if r_tail["serial"].lower() != want_sn:
+                    continue
+                if r_tail["work"].lower() != want_wk:
+                    continue
+                if want_ms and r_tail["master"].lower() != want_ms:
+                    continue
+                existing_rn = int(r_tail["row_num"])
+                _LOG.warning(
+                    "Защита от дубля (принтеры): запись «%s / %s S/n:%s» уже есть в строке %d — повторная запись пропущена (is_retry=%s)",
+                    rec_client,
+                    rec_device,
+                    rec_serial or "—",
+                    existing_rn,
+                    is_retry,
+                )
+                return existing_rn
+
         sheet_date = "" if (last_date and rec_date and last_date == rec_date) else rec_date
 
         cost_val = str(record.get("cost") or "").strip()
@@ -3272,12 +3448,53 @@ class SheetsClient:
         table_cfg: Dict[str, Any],
         record: Dict[str, Any],
         active_sheet: str = "Компьютеры",
+        is_retry: bool = False,
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_computer_active_sheet(sh, active_sheet)
+        rec_serial = _clean_num_str(str(record.get("serial") or ""))
+        if is_retry or rec_serial:
+            vals = _retry_on_quota(lambda: ws.get("A2:H", value_render_option="FORMATTED_VALUE")) or []
+            slash_ord = detect_slash_date_order(r[6] for r in vals if len(r) > 6 and r[6])
+            want_cl = self._norm_client_cmp(str(record.get("client") or ""))
+            want_dev = str(record.get("device") or "").strip().lower()
+            want_sn = rec_serial.lower()
+            want_wk = str(record.get("work") or "").strip().lower()
+            want_dt = normalize_date_str(str(record.get("date_str") or ""))
+            want_ms = str(record.get("master") or "").strip().lower()
+            start_i = max(0, len(vals) - 30)
+            for offset in range(len(vals) - 1, start_i - 1, -1):
+                row = vals[offset]
+                padded = list(row) + [""] * max(0, 8 - len(row))
+                r_dt = normalize_date_str(padded[6], slash_order=slash_ord)
+                if want_dt and r_dt != want_dt:
+                    continue
+                if self._norm_client_cmp(padded[0]) != want_cl:
+                    continue
+                if padded[3].strip().lower() != want_dev:
+                    continue
+                if _clean_num_str(padded[4]).lower() != want_sn:
+                    continue
+                if padded[5].strip().lower() != want_wk:
+                    continue
+                if want_ms and padded[7].strip().lower() != want_ms:
+                    continue
+                existing_rn = offset + 2
+                _LOG.warning(
+                    "Защита от дубля (компьютеры): запись «%s / %s S/n:%s» уже есть в строке %d — повторная запись пропущена (is_retry=%s)",
+                    record.get("client") or "",
+                    record.get("device") or "",
+                    rec_serial or "—",
+                    existing_rn,
+                    is_retry,
+                )
+                return existing_rn
+
         row_values = self._build_computer_row_values(record)
         resp = _retry_on_quota(
-            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:M1")
+            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:M1"),
+            retry_on_reset=False,
+            retry_on_5xx=False,
         )
         row_num = 0
         try:
@@ -3361,8 +3578,9 @@ class SheetsClient:
 
             t_op0 = time.monotonic()
             try:
+                is_retry_op = int(op.get("attempts") or 0) > 0
                 if op_type == "add_record":
-                    row_num = self.append_work_record(tbl, payload, active_year=sheet_name)
+                    row_num = self.append_work_record(tbl, payload, active_year=sheet_name, is_retry=is_retry_op)
                     if local_id > 0:
                         cache_db.mark_record_synced(
                             local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
@@ -3439,7 +3657,7 @@ class SheetsClient:
                     main_tbl = self.config.get_main_table() or tbl
                     self.push_typo_services_sheet(main_tbl, cache_db)
                 elif op_type == "add_printer_record":
-                    row_num = self.append_printer_record(tbl, payload, active_year=sheet_name)
+                    row_num = self.append_printer_record(tbl, payload, active_year=sheet_name, is_retry=is_retry_op)
                     if local_id > 0:
                         cache_db.mark_printer_record_synced(
                             local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
@@ -3474,7 +3692,7 @@ class SheetsClient:
                     if row_nums:
                         self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
                 elif op_type == "add_computer_record":
-                    row_num = self.append_computer_record(tbl, payload, active_sheet=sheet_name)
+                    row_num = self.append_computer_record(tbl, payload, active_sheet=sheet_name, is_retry=is_retry_op)
                     if local_id > 0:
                         cache_db.mark_computer_record_synced(
                             local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
@@ -3526,6 +3744,11 @@ class SheetsClient:
                 )
                 _LOG.warning("Ошибка отправки pending_op #%s (%s): %s", op["id"], op_type, err_txt)
                 if is_transient:
+                    # Mark attempt >= 1 so next retry activates full tail duplicate protection (without ever deleting the op!)
+                    try:
+                        cache_db.record_pending_op_failure(op["id"], err_txt)
+                    except Exception:
+                        pass
                     remaining = cache_db.count_pending_ops()
                     return flushed, remaining, err_txt
                 attempts = cache_db.record_pending_op_failure(op["id"], err_txt)
