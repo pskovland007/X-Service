@@ -1,6 +1,7 @@
 from html import escape
 import json
 import os
+import random
 import threading
 import time
 from datetime import datetime
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QStatusBar,
     QSystemTrayIcon,
@@ -346,6 +348,7 @@ class SyncWorker(QThread):
         target_file_id: str = "",
         only_flush_queue: bool = False,
         include_shared: bool = True,
+        force_shared: bool = False,
     ):
         super().__init__()
         self.sheets = sheets
@@ -354,6 +357,7 @@ class SyncWorker(QThread):
         self.target_file_id = target_file_id
         self.only_flush_queue = only_flush_queue
         self.include_shared = include_shared
+        self.force_shared = force_shared
 
     def run(self) -> None:
         try:
@@ -392,58 +396,71 @@ class SyncWorker(QThread):
             catalogs_synced = False
             registry_updated = False
             if main_tbl and self.include_shared:
-                self.progress.emit("Синхронизация справочников и прайса...")
-                try:
-                    if self.sheets.sync_tables_registry(main_tbl):
-                        registry_updated = True
-                        tables = self.config.get_tables()
-                        prn_tbl = self.config.get_printers_table()
-                        if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
-                            prn_tbl = None
-                        active_year = str(self.config.get("active_year", "2027"))
-                        prn_active_sheet = self.config.get_printers_active_sheet()
-                        comp_tbl = self.config.get_computers_table()
-                        if comp_tbl and str(comp_tbl.get("spreadsheet_id") or "") == "LOCAL_COMPUTERS_TEST":
-                            comp_tbl = None
-                        comp_active_sheet = self.config.get_computers_active_sheet()
-                except Exception:
-                    pass
-                try:
-                    self.sheets.sync_shared_lists(main_tbl, push_local=False)
-                except Exception:
-                    pass
+                self.progress.emit("Синхронизация справочников...")
+                f_sh = bool(self.force_shared)
+                if self.sheets.should_run_shared_task("tables_registry", 300.0, force=f_sh):
+                    try:
+                        if self.sheets.sync_tables_registry(main_tbl):
+                            registry_updated = True
+                            tables = self.config.get_tables()
+                            prn_tbl = self.config.get_printers_table()
+                            if prn_tbl and str(prn_tbl.get("spreadsheet_id") or "") == "LOCAL_PRINTERS_TEST":
+                                prn_tbl = None
+                            active_year = str(self.config.get("active_year", "2027"))
+                            prn_active_sheet = self.config.get_printers_active_sheet()
+                            comp_tbl = self.config.get_computers_table()
+                            if comp_tbl and str(comp_tbl.get("spreadsheet_id") or "") == "LOCAL_COMPUTERS_TEST":
+                                comp_tbl = None
+                            comp_active_sheet = self.config.get_computers_active_sheet()
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("shared_lists", 300.0, force=f_sh):
+                    try:
+                        self.sheets.sync_shared_lists(main_tbl, push_local=False)
+                    except Exception:
+                        pass
                 try:
                     catalogs_synced = bool(self.sheets.sync_catalogs_sheet(main_tbl, self.cache_db))
                 except Exception:
                     pass
-                try:
-                    self.sheets.sync_price_sheet(main_tbl, self.cache_db)
-                    if getattr(self.sheets, "last_price_changed", False):
-                        price_synced = True
-                except Exception:
-                    pass
-                try:
-                    self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
-                except Exception:
-                    pass
-                try:
-                    self.sheets.sync_profiles_sheet(main_tbl, self.cache_db)
-                except Exception:
-                    pass
-                try:
-                    self.sheets.sync_arcade_sheet(main_tbl, self.cache_db)
-                except Exception:
-                    pass
-                try:
-                    self.sheets.sync_workload_sheet(main_tbl, self.cache_db)
-                except Exception:
-                    pass
-                try:
-                    self.sheets.sync_typo_services_sheet(main_tbl, self.cache_db)
-                    self.sheets.sync_typo_orders_sheet(main_tbl, self.cache_db)
-                    typo_synced = True
-                except Exception:
-                    pass
+                if self.sheets.should_run_shared_task("price", 300.0, force=f_sh):
+                    try:
+                        self.sheets.sync_price_sheet(main_tbl, self.cache_db)
+                        if getattr(self.sheets, "last_price_changed", False):
+                            price_synced = True
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("audit", 300.0, force=f_sh):
+                    try:
+                        self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("profiles", 300.0, force=f_sh):
+                    try:
+                        self.sheets.sync_profiles_sheet(main_tbl, self.cache_db)
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("arcade", 600.0, force=f_sh):
+                    try:
+                        self.sheets.sync_arcade_sheet(main_tbl, self.cache_db)
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("workload", 180.0, force=f_sh):
+                    try:
+                        self.sheets.sync_workload_sheet(main_tbl, self.cache_db)
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("typo_services", 300.0, force=f_sh):
+                    try:
+                        self.sheets.sync_typo_services_sheet(main_tbl, self.cache_db)
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("typo_orders", 120.0, force=f_sh):
+                    try:
+                        self.sheets.sync_typo_orders_sheet(main_tbl, self.cache_db)
+                        typo_synced = True
+                    except Exception:
+                        pass
 
                 if len(self.config.get_reserved_numbers()) < 10:
                     try:
@@ -454,12 +471,6 @@ class SyncWorker(QThread):
                         self.config.add_reserved_block(s_num, e_num)
                     except Exception:
                         pass
-
-            elif main_tbl:
-                try:
-                    self.sheets.sync_audit_sheet(main_tbl, self.cache_db)
-                except Exception:
-                    pass
 
             synced_ids = set()
             sync_errors: List[str] = []
@@ -1143,11 +1154,15 @@ class _PersistentStatusBar(QStatusBar):
         self._left_host = QWidget()
         self._left_host.setObjectName("StatusLeftHost")
         self._left_host.setStyleSheet("QWidget#StatusLeftHost { background: transparent; }")
+        self._left_host.setMinimumWidth(0)
+        self._left_host.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._left_lay = QHBoxLayout(self._left_host)
         self._left_lay.setContentsMargins(4, 1, 8, 1)
         self._left_lay.setSpacing(8)
 
         self._msg_lbl = QLabel("")
+        self._msg_lbl.setMinimumWidth(0)
+        self._msg_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._msg_lbl.setStyleSheet("QLabel { color: #2C3E50; font-size: 8.6pt; background: transparent; border: none; }")
         self._left_lay.addWidget(self._msg_lbl, 1)
 
@@ -1162,16 +1177,21 @@ class _PersistentStatusBar(QStatusBar):
 
     def _clear_text(self) -> None:
         self._msg_lbl.setText("")
+        self._msg_lbl.setToolTip("")
 
     def showMessage(self, message: str, timeout: int = 0) -> None:
         self._clear_timer.stop()
-        self._msg_lbl.setText(str(message or ""))
+        full = " ".join(str(message or "").split())
+        disp = (full[:135] + "…") if len(full) > 138 else full
+        self._msg_lbl.setText(disp)
+        self._msg_lbl.setToolTip(full if full != disp else "")
         if int(timeout or 0) > 0:
             self._clear_timer.start(int(timeout))
 
     def clearMessage(self) -> None:
         self._clear_timer.stop()
         self._msg_lbl.setText("")
+        self._msg_lbl.setToolTip("")
 
 
 class MainWindow(QMainWindow):
@@ -1377,7 +1397,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(650, self._prompt_first_run_profile)
 
         if self._has_google_connection_configured():
-            QTimer.singleShot(500, self._startup_lazy_sync)
+            QTimer.singleShot(random.randint(1200, 5500), self._startup_lazy_sync)
 
     @staticmethod
     def _load_base_app_icon() -> QIcon:
@@ -1641,7 +1661,7 @@ class MainWindow(QMainWindow):
         self.btn_conn_status.setFixedHeight(22)
         self.btn_conn_status.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_conn_status.setToolTip("Статус связи с Google — нажмите для немедленной синхронизации и отправки очереди")
-        self.btn_conn_status.clicked.connect(lambda: self._start_sync())
+        self.btn_conn_status.clicked.connect(lambda: self._start_sync(include_shared=True, force_shared=True))
         self._persistent_sb.add_left_permanent_widget(self.btn_conn_status)
 
         self.progress_bar = QProgressBar()
@@ -2298,7 +2318,7 @@ class MainWindow(QMainWindow):
             pal = get_theme_palette(tbl.get("theme", "mint"), tbl.get("custom_color", ""))
             emp_tab = EmployeeTab(tbl, self.config, self.cache_db)
             emp_tab.request_flush_queue.connect(lambda: self._start_sync(only_flush_queue=True))
-            emp_tab.request_sync_table.connect(lambda s: self._start_sync(target_file_id=s))
+            emp_tab.request_sync_table.connect(lambda s: self._start_sync(target_file_id=s, include_shared=False))
             emp_tab.request_reserve_numbers.connect(self._reserve_numbers_async)
             emp_tab.request_push_lists.connect(self._push_lists_async)
             emp_tab.request_global_history.connect(self._jump_to_global_history)
@@ -2314,7 +2334,7 @@ class MainWindow(QMainWindow):
             self.printers_tab = PrintersTab(prn_tbl, self.config, self.cache_db)
             self.printers_tab.request_flush_queue.connect(lambda: self._start_sync(only_flush_queue=True))
             self.printers_tab.request_sync_printers.connect(
-                lambda sid=prn_tbl["spreadsheet_id"]: self._start_sync(target_file_id=sid)
+                lambda sid=prn_tbl["spreadsheet_id"]: self._start_sync(target_file_id=sid, include_shared=False)
             )
             self.printers_tab.request_push_lists.connect(self._push_lists_async)
             self.printers_tab.request_serial_history.connect(self._jump_to_printer_serial_history)
@@ -2328,7 +2348,7 @@ class MainWindow(QMainWindow):
             self.computers_tab = ComputersTab(comp_tbl, self.config, self.cache_db)
             self.computers_tab.request_flush_queue.connect(lambda: self._start_sync(only_flush_queue=True))
             self.computers_tab.request_sync_computers.connect(
-                lambda sid=comp_tbl["spreadsheet_id"]: self._start_sync(target_file_id=sid)
+                lambda sid=comp_tbl["spreadsheet_id"]: self._start_sync(target_file_id=sid, include_shared=False)
             )
             self.computers_tab.request_push_lists.connect(self._push_lists_async)
             self.computers_tab.request_serial_history.connect(self._jump_to_printer_serial_history)
@@ -4003,6 +4023,7 @@ class MainWindow(QMainWindow):
         only_flush_queue: bool = False,
         silent: bool = False,
         include_shared: bool = True,
+        force_shared: bool = False,
     ) -> None:
         if only_flush_queue and self.cache_db.count_pending_ops() == 0:
             return
@@ -4028,6 +4049,7 @@ class MainWindow(QMainWindow):
             target_file_id=target_file_id,
             only_flush_queue=only_flush_queue,
             include_shared=include_shared,
+            force_shared=force_shared,
         )
         worker.progress.connect(self.statusBar().showMessage)
         worker.finished_ok.connect(
@@ -4205,8 +4227,14 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self._update_status_indicators()
         self._log.warning("Ошибка синхронизации (offline=%s): %s", offline_likely, err)
-        short_err = (err or "Нет связи с Google").splitlines()[0]
-        self.statusBar().showMessage(f"Офлайн / ошибка связи: {short_err}")
+        err_low = str(err or "").lower()
+        if "429" in err_low or "quota exceeded" in err_low:
+            self.statusBar().showMessage("Лимит Google API (429) — пауза 20 сек., повторим автоматически", 18000)
+            if self.cache_db.count_pending_ops() > 0:
+                QTimer.singleShot(20000, lambda: self._start_sync(only_flush_queue=True, silent=True))
+        else:
+            short_err = (err or "Нет связи с Google").splitlines()[0]
+            self.statusBar().showMessage(f"Офлайн / ошибка связи: {short_err}")
         if not silent and self.cache_db.count_pending_ops() == 0:
             QMessageBox.warning(
                 self,
@@ -4566,14 +4594,50 @@ class MainWindow(QMainWindow):
         if main_t and str(main_t.get("spreadsheet_id") or "").strip():
             known_ids.add(str(main_t.get("spreadsheet_id") or "").strip())
 
+        active_w = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
+        active_sid = ""
+        if isinstance(active_w, EmployeeTab):
+            active_sid = str(active_w.table_cfg.get("spreadsheet_id") or "")
+        elif active_w is self.printers_tab and self.printers_tab is not None:
+            active_sid = str(self.printers_tab.table_cfg.get("spreadsheet_id") or "")
+        elif active_w is self.computers_tab and self.computers_tab is not None:
+            active_sid = str(self.computers_tab.table_cfg.get("spreadsheet_id") or "")
+        on_search_cart = active_w is self.search_page
+        on_search_prn = active_w is self.printers_search_tab
+        cart_sids = {str(t.get("spreadsheet_id") or "") for t in self.config.get_tables()}
+        prn_sid = str(prn.get("spreadsheet_id") or "") if (prn and str(prn.get("spreadsheet_id") or "") != "LOCAL_PRINTERS_TEST") else ""
+        comp_sid = str(comp.get("spreadsheet_id") or "") if (comp and str(comp.get("spreadsheet_id") or "") != "LOCAL_COMPUTERS_TEST") else ""
+        shared_sids = set()
+        if sys_t and str(sys_t.get("spreadsheet_id") or "").strip():
+            shared_sids.add(str(sys_t.get("spreadsheet_id") or "").strip())
+        if main_t and str(main_t.get("spreadsheet_id") or "").strip():
+            shared_sids.add(str(main_t.get("spreadsheet_id") or "").strip())
+
         added = False
+        has_shared = False
         for raw_fid in (event_data.get("file_ids") or []):
             fid = str(raw_fid or "").strip()
-            if fid and fid in known_ids and fid not in self._lan_hint_queue:
-                self._lan_hint_queue.append(fid)
-                added = True
+            if not fid or fid not in known_ids:
+                continue
+            is_shared_fid = fid in shared_sids
+            is_visible_fid = (
+                (fid == active_sid)
+                or (on_search_cart and fid in cart_sids)
+                or (on_search_prn and fid in (prn_sid, comp_sid))
+            )
+            if is_shared_fid or is_visible_fid:
+                if fid not in self._lan_hint_queue:
+                    self._lan_hint_queue.append(fid)
+                    added = True
+                if is_shared_fid:
+                    has_shared = True
+            else:
+                # Tab is NOT open right now -> zero Google API reads now!
+                # Mark stale so switching to that tab pulls fresh rows immediately via _maybe_lazy_sync_tab.
+                self._last_file_sync_ts[fid] = 0.0
         if added:
-            self._lan_sync_hint_timer.start()
+            jitter_ms = random.randint(1400, 3800) if has_shared else random.randint(600, 2200)
+            self._lan_sync_hint_timer.start(jitter_ms)
 
     def _flush_lan_sync_hints(self) -> None:
         if not self._lan_hint_queue:
