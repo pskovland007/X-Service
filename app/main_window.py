@@ -1241,6 +1241,11 @@ class MainWindow(QMainWindow):
         self._restart_triggered: bool = False
         self._really_quit: bool = False
         self._tray_hint_shown: bool = False
+        self._geom_ready: bool = False
+        self._geom_save_timer = QTimer(self)
+        self._geom_save_timer.setSingleShot(True)
+        self._geom_save_timer.setInterval(550)
+        self._geom_save_timer.timeout.connect(self._save_window_geometry_now)
         self._tray_icon: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
         self._tray_toast: Optional[_SilentTrayToast] = None
@@ -1384,11 +1389,66 @@ class MainWindow(QMainWindow):
         self.price_tab.apply_admin_mode()
         self._lan_presence.start()
 
-        if not prof["configured"] and not getattr(self.config, "cloned_machine_reset", False):
-            saved_uname = str(self.config.get("user_name", "") or "").strip()
-            if saved_uname and saved_uname.lower() not in ("вы", "сотрудник", "user", "пользователь", "без имени"):
+        _cloned_reset = bool(getattr(self.config, "cloned_machine_reset", False))
+        _generic_names = {"", "вы", "сотрудник", "user", "пользователь", "без имени"}
+        if not prof["configured"] and not _cloned_reset:
+            _my_uid = str(prof.get("user_id") or "").strip()
+            _prof_nm = str(prof.get("user_name") or "").strip()
+            _prof_av = str(prof.get("user_avatar") or "cap_master").strip() or "cap_master"
+            _cfg_nm = str(
+                self.config.get("user_name", "")
+                or self.config.get("profile_name", "")
+                or ""
+            ).strip()
+            _db_match = None
+            if _my_uid:
+                try:
+                    for _pr in self.cache_db.get_all_profiles():
+                        if str(_pr.get("user_id") or "").strip() == _my_uid:
+                            _db_match = _pr
+                            break
+                except Exception:
+                    _db_match = None
+
+            _heal_name = ""
+            _heal_av = _prof_av
+            if _db_match is not None and str(_db_match.get("user_name") or "").strip().lower() not in _generic_names:
+                _heal_name = str(_db_match.get("user_name") or "").strip()
+                _heal_av = str(_db_match.get("user_avatar") or _prof_av).strip() or _prof_av
+            elif _cfg_nm.lower() not in _generic_names:
+                _heal_name = _cfg_nm
+            elif _prof_nm.lower() not in _generic_names and _prof_av != "cap_master":
+                _heal_name = _prof_nm
+
+            if _heal_name:
+                self._log.info(
+                    "Авто-подтверждение существующего профиля при запуске: uid=%s, name=%s, avatar=%s",
+                    _my_uid,
+                    _heal_name,
+                    _heal_av,
+                )
+                try:
+                    self.config.set_user_profile(_heal_name, _heal_av)
+                except Exception:
+                    pass
                 self.config.set("profile_configured", True)
+                prof = self.config.get_user_profile()
                 prof["configured"] = True
+            else:
+                self._log.info(
+                    "Профиль не настроен при запуске: uid=%s, prof_name=%r, avatar=%r, cfg_name=%r, cloned=%s",
+                    _my_uid,
+                    _prof_nm,
+                    _prof_av,
+                    _cfg_nm,
+                    _cloned_reset,
+                )
+        elif not prof["configured"] and _cloned_reset:
+            self._log.warning(
+                "Сработал сброс профиля (cloned_machine_reset=True): uid=%s, prof_name=%r",
+                str(prof.get("user_id") or ""),
+                str(prof.get("user_name") or ""),
+            )
 
         if prof["configured"]:
             self.cache_db.upsert_user_profile(prof["user_id"], prof["user_name"], prof["user_avatar"])
@@ -1402,6 +1462,7 @@ class MainWindow(QMainWindow):
             # Brief delay so initial LAN beacons & Google profile sync can populate taken names/avatars
             QTimer.singleShot(650, self._prompt_first_run_profile)
 
+        QTimer.singleShot(350, lambda: setattr(self, "_geom_ready", True))
         if self._has_google_connection_configured():
             QTimer.singleShot(random.randint(1200, 5500), self._startup_lazy_sync)
 
@@ -1430,39 +1491,114 @@ class MainWindow(QMainWindow):
                 return ic_ico
         return QIcon()
 
+    def _find_screen_avail_for_point(self, x: Optional[int], y: Optional[int]):
+        try:
+            screens = QApplication.screens()
+            if x is not None and y is not None and screens:
+                for s in screens:
+                    ag = s.availableGeometry()
+                    if ag.contains(int(x) + 40, int(y) + 30):
+                        return ag
+            scr = QApplication.primaryScreen()
+            return scr.availableGeometry() if scr is not None else None
+        except Exception:
+            return None
+
     def _restore_window_geometry(self) -> None:
         geom = self.config.get("window_geometry") or {}
-        w = max(900, int(geom.get("width") or 1220))
-        h = max(560, int(geom.get("height") or 740))
-        try:
-            scr = QApplication.primaryScreen()
-            if scr is not None:
-                avail = scr.availableGeometry()
-                w = min(w, avail.width() - 24)
-                h = min(h, avail.height() - 40)
-        except Exception:
-            pass
+        has_saved = bool(geom.get("width") and geom.get("height"))
+        gx_raw = int(geom["x"]) if "x" in geom else None
+        gy_raw = int(geom["y"]) if "y" in geom else None
+        avail = self._find_screen_avail_for_point(gx_raw, gy_raw)
+
+        w = max(860, int(geom.get("width") or 1220))
+        h = max(520, int(geom.get("height") or 740))
+        if avail is not None:
+            if has_saved:
+                w = min(w, avail.width())
+                h = min(h, avail.height())
+            else:
+                w = min(w, max(860, avail.width() - 24))
+                h = min(h, max(520, avail.height() - 40))
         self.resize(w, h)
-        try:
-            scr = QApplication.primaryScreen()
-            avail = scr.availableGeometry() if scr is not None else None
-        except Exception:
-            avail = None
-        if "x" in geom and "y" in geom:
+
+        if gx_raw is not None and gy_raw is not None:
             try:
-                gx, gy = int(geom["x"]), int(geom["y"])
+                gx, gy = gx_raw, gy_raw
                 if avail is not None:
                     gx = max(avail.left(), min(gx, avail.right() - min(w, avail.width()) + 1))
                     gy = max(avail.top(), min(gy, avail.bottom() - min(h, avail.height()) + 1))
-                    self.move(gx, gy)
-                else:
-                    screens = QApplication.screens()
-                    if any(s.availableGeometry().contains(gx + 60, gy + 40) for s in screens):
-                        self.move(gx, gy)
+                self.move(gx, gy)
             except Exception:
                 pass
         if geom.get("maximized"):
             self.setWindowState(Qt.WindowState.WindowMaximized)
+
+    def _save_window_geometry_now(self, autosave: bool = True) -> None:
+        try:
+            is_max = bool(self.isMaximized())
+            if self.isMinimized():
+                return
+            norm = self.normalGeometry()
+            geom_rect = norm if (is_max and norm.width() >= 600 and norm.height() >= 400) else self.geometry()
+            if geom_rect.width() >= 600 and geom_rect.height() >= 400:
+                self.config.set(
+                    "window_geometry",
+                    {
+                        "x": int(geom_rect.x()),
+                        "y": int(geom_rect.y()),
+                        "width": int(geom_rect.width()),
+                        "height": int(geom_rect.height()),
+                        "maximized": is_max,
+                    },
+                    autosave=autosave,
+                )
+        except Exception:
+            pass
+
+    def _restore_dialog_geometry(self, dlg: QDialog, config_key: str, min_w: int = 680, min_h: int = 440) -> None:
+        geom = self.config.get(config_key) or {}
+        if not isinstance(geom, dict) or not (geom.get("width") and geom.get("height")):
+            return
+        try:
+            gx_raw = int(geom["x"]) if "x" in geom else None
+            gy_raw = int(geom["y"]) if "y" in geom else None
+            avail = self._find_screen_avail_for_point(gx_raw, gy_raw)
+            w = max(min_w, int(geom["width"]))
+            h = max(min_h, int(geom["height"]))
+            if avail is not None:
+                w = min(w, avail.width())
+                h = min(h, avail.height())
+            dlg.resize(w, h)
+            if gx_raw is not None and gy_raw is not None:
+                gx, gy = gx_raw, gy_raw
+                if avail is not None:
+                    gx = max(avail.left(), min(gx, avail.right() - min(w, avail.width()) + 1))
+                    gy = max(avail.top(), min(gy, avail.bottom() - min(h, avail.height()) + 1))
+                dlg.move(gx, gy)
+            if geom.get("maximized"):
+                dlg.setWindowState(Qt.WindowState.WindowMaximized)
+        except Exception:
+            pass
+
+    def _save_dialog_geometry(self, dlg: QDialog, config_key: str) -> None:
+        try:
+            is_max = bool(dlg.isMaximized())
+            norm = dlg.normalGeometry()
+            rect = norm if (is_max and norm.width() >= 480 and norm.height() >= 340) else dlg.geometry()
+            if rect.width() >= 480 and rect.height() >= 340:
+                self.config.set(
+                    config_key,
+                    {
+                        "x": int(rect.x()),
+                        "y": int(rect.y()),
+                        "width": int(rect.width()),
+                        "height": int(rect.height()),
+                        "maximized": is_max,
+                    },
+                )
+        except Exception:
+            pass
 
     def _build_ui(self) -> None:
         app_inst = QApplication.instance()
@@ -3947,7 +4083,9 @@ class MainWindow(QMainWindow):
         dlg.update_install_requested.connect(self._install_update_from_path)
         dlg.open_user_admin_requested.connect(lambda d=dlg: self._open_user_admin_dialog(parent_widget=d))
         dlg.broadcast_tables_requested.connect(lambda d=dlg: self._on_broadcast_tables_config(parent_dlg=d))
+        self._restore_dialog_geometry(dlg, "settings_dialog_geometry", min_w=720, min_h=460)
         res = dlg.exec()
+        self._save_dialog_geometry(dlg, "settings_dialog_geometry")
         if getattr(dlg, "restart_requested", False):
             self._restart_for_ui_scale()
             return
@@ -4953,8 +5091,21 @@ class MainWindow(QMainWindow):
         self._workers.append(worker)
         worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "_geom_ready", False) and not self.isMinimized():
+            self._geom_save_timer.start()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if getattr(self, "_geom_ready", False) and not self.isMinimized() and not self.isMaximized():
+            self._geom_save_timer.start()
+
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and getattr(self, "_geom_ready", False):
+            if not self.isMinimized():
+                self._geom_save_timer.start()
         if (
             event.type() == QEvent.Type.ActivationChange
             and self.isActiveWindow()
@@ -5186,6 +5337,7 @@ class MainWindow(QMainWindow):
             and bool(self.config.get("minimize_to_tray", True))
             and self.has_active_tray()
         ):
+            self._save_window_geometry_now(autosave=True)
             event.ignore()
             self.hide()
             if not self._tray_hint_shown:
@@ -5260,21 +5412,8 @@ class MainWindow(QMainWindow):
         self.price_tab.flush_ui_state()
 
         # Save normal window rectangle + maximized flag + active tab
-        norm = self.normalGeometry()
-        is_max = self.isMaximized()
-        geom_rect = norm if (is_max and norm.width() >= 920 and norm.height() >= 600) else self.geometry()
-        if geom_rect.width() >= 600 and geom_rect.height() >= 400:
-            self.config.set(
-                "window_geometry",
-                {
-                    "x": int(geom_rect.x()),
-                    "y": int(geom_rect.y()),
-                    "width": int(geom_rect.width()),
-                    "height": int(geom_rect.height()),
-                    "maximized": is_max,
-                },
-                autosave=False,
-            )
+        self._geom_save_timer.stop()
+        self._save_window_geometry_now(autosave=False)
         cur_tab_key = self._tab_key_for_widget(self.pages_stack.currentWidget())
         if cur_tab_key:
             self.config.set("last_active_tab", cur_tab_key, autosave=False)

@@ -30,7 +30,7 @@ def _get_credentials_cls():
         _CREDENTIALS_CLS = _Creds
     return _CREDENTIALS_CLS
 
-from app.cache_db import CacheDB, is_individual_client
+from app.cache_db import CacheDB, is_individual_client, sanitize_date_str
 from app.config import AppConfig
 from app.date_utils import detect_slash_date_order, normalize_date_str
 from app.logger import get_logger
@@ -1027,7 +1027,7 @@ class SheetsClient:
             num = _clean_num_str(padded[2])
             work = padded[3].strip()
             master = padded[4].strip()
-            date_raw = normalize_date_str(padded[5], slash_order=slash_ord)
+            date_raw = sanitize_date_str(padded[5], slash_order=slash_ord)
 
             if org_raw:
                 last_org = org_raw
@@ -1187,7 +1187,7 @@ class SheetsClient:
                     num = _clean_num_str(padded[2])
                     work = padded[3].strip()
                     master = padded[4].strip()
-                    date_raw = normalize_date_str(padded[5], slash_order=chunk_slash_ord)
+                    date_raw = sanitize_date_str(padded[5], slash_order=chunk_slash_ord)
 
                     row_is_green = row_num in green_rows
                     if org_raw:
@@ -1456,7 +1456,7 @@ class SheetsClient:
             num = _clean_num_str(padded[2])
             work = padded[3].strip()
             master = padded[4].strip()
-            date_raw = normalize_date_str(padded[5], slash_order=slash_ord)
+            date_raw = sanitize_date_str(padded[5], slash_order=slash_ord)
             if org_raw:
                 last_org = org_raw
             if date_raw:
@@ -2899,14 +2899,14 @@ class SheetsClient:
                 dev = padded[2].strip()
                 sn = _clean_num_str(padded[3])
                 wk = padded[5].strip()
-                d_raw = normalize_date_str(padded[6], slash_order=slash_ord)
+                d_raw = sanitize_date_str(padded[6], slash_order=slash_ord)
                 ms = padded[7].strip()
             else:
                 cl = padded[0].strip()
                 dev = padded[1].strip()
                 sn = _clean_num_str(padded[2])
                 wk = padded[4].strip()
-                d_raw = normalize_date_str(padded[5], slash_order=slash_ord)
+                d_raw = sanitize_date_str(padded[5], slash_order=slash_ord)
                 ms = padded[6].strip()
             if d_raw:
                 last_d = d_raw
@@ -2974,7 +2974,7 @@ class SheetsClient:
                 serial = _clean_num_str(padded[3])
                 counter = _clean_num_str(padded[4])
                 work = padded[5].strip()
-                raw_date = normalize_date_str(padded[6], slash_order=prn_slash_ord)
+                raw_date = sanitize_date_str(padded[6], slash_order=prn_slash_ord)
                 master = padded[7].strip()
                 work_time = ""
                 cost = _clean_num_str(padded[8])
@@ -2986,7 +2986,7 @@ class SheetsClient:
                 serial = _clean_num_str(padded[2])
                 counter = _clean_num_str(padded[3])
                 work = padded[4].strip()
-                raw_date = normalize_date_str(padded[5], slash_order=prn_slash_ord)
+                raw_date = sanitize_date_str(padded[5], slash_order=prn_slash_ord)
                 master = padded[6].strip()
                 work_time = padded[7].strip()
                 cost = _clean_num_str(padded[8])
@@ -3103,7 +3103,7 @@ class SheetsClient:
                     serial = _clean_num_str(padded[2])
                     counter = _clean_num_str(padded[3])
                     work = padded[4].strip()
-                    date_str = normalize_date_str(padded[5])
+                    date_str = sanitize_date_str(padded[5])
                     master = padded[6].strip()
                     work_time = padded[7].strip()
                     cost = _clean_num_str(padded[8])
@@ -3111,7 +3111,7 @@ class SheetsClient:
                         continue
                     # Legacy mini-sheets (e.g. Лист1) sometimes had only 6 columns without S/n & Counter
                     if not date_str and padded[3].strip() and re.match(r"^\d{2,4}[-./]\d{1,2}[-./]\d{2,4}", padded[3].strip()):
-                        date_str = normalize_date_str(padded[3])
+                        date_str = sanitize_date_str(padded[3])
                         work = padded[2].strip()
                         cost = _clean_num_str(padded[4])
                         master = padded[5].strip()
@@ -3429,7 +3429,7 @@ class SheetsClient:
             device = padded[3].strip()
             serial = _clean_num_str(padded[4])
             work = padded[5].strip()
-            raw_date = normalize_date_str(padded[6], slash_order=comp_slash_ord)
+            raw_date = sanitize_date_str(padded[6], slash_order=comp_slash_ord)
             master = padded[7].strip()
             ext_master = padded[8].strip()
             ext_payout = self._parse_money_cell(padded[9])

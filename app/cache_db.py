@@ -5,7 +5,7 @@ import uuid
 import json
 import sqlite3
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -17,6 +17,72 @@ FL_SYNONYMS = {"фл", "физ. лицо", "физ лицо", "физ. лицо 
 
 def is_individual_client(name: str) -> bool:
     return (name or "").strip().lower() in FL_SYNONYMS
+
+
+_STRICT_DMY_RE = re.compile(r"^(\d{2})\.(\d{2})\.(\d{4})$")
+_FIX_SEP_DATE_RE = re.compile(r"^(\d{1,2})\s*[.,;/\-]+\s*(\d{1,2})\s*[.,;/\-]+\s*(\d{2,4})$")
+_FIX_DDMM_DOT_YYYY_RE = re.compile(r"^(\d{2})(\d{2})[.,;/\-]+(\d{4})$")
+_FIX_DD_DOT_MMYYYY_RE = re.compile(r"^(\d{2})[.,;/\-]+(\d{2})(\d{4})$")
+_FIX_8DIGITS_RE = re.compile(r"^(\d{2})(\d{2})(\d{4})$")
+
+
+def is_valid_calendar_date_str(s: str, min_year: int = 1995, max_year: int = 2100) -> bool:
+    txt = str(s or "").strip()
+    m = _STRICT_DMY_RE.match(txt)
+    if not m:
+        return False
+    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (min_year <= y <= max_year):
+        return False
+    try:
+        datetime(y, mo, d)
+        return True
+    except ValueError:
+        return False
+
+
+def sanitize_date_str(raw: str, slash_order: str = "auto") -> str:
+    """
+    Normalizes sheet date cells while:
+      - Auto-fixing common punctuation typos ('25.09,2026', '27..03.2020', '2708.2025', '29,05.2020')
+      - Rejecting free text notes ('напоминалка', 'новый 5600руб', 'рек новые', 'еэс') and impossible years ('2926')
+    Returns 'dd.mm.yyyy' or '' if not a valid calendar date.
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+
+    # Fast path via existing normalize_date_str
+    try:
+        norm = normalize_date_str(s, slash_order=slash_order)
+    except TypeError:
+        norm = normalize_date_str(s)
+    if is_valid_calendar_date_str(norm):
+        return norm
+
+    # Repair punctuation / missing-dot typos (only if string contains no letters)
+    if not re.search(r"[A-Za-zА-Яа-яЁё]", s):
+        s_clean = re.sub(r"\s+", "", s)
+        # Replace commas/semicolons/repeated dots with single dot
+        m1 = _FIX_SEP_DATE_RE.match(s)
+        if m1:
+            d_i, m_i, y_i = int(m1.group(1)), int(m1.group(2)), int(m1.group(3))
+            if y_i < 100:
+                y_i += 2000
+            cand = f"{d_i:02d}.{m_i:02d}.{y_i:04d}"
+            if is_valid_calendar_date_str(cand):
+                return cand
+            if 1 <= d_i <= 12 and 1 <= m_i <= 31:
+                cand_sw = f"{m_i:02d}.{d_i:02d}.{y_i:04d}"
+                if is_valid_calendar_date_str(cand_sw):
+                    return cand_sw
+        for rx in (_FIX_DDMM_DOT_YYYY_RE, _FIX_DD_DOT_MMYYYY_RE, _FIX_8DIGITS_RE):
+            m2 = rx.match(s_clean)
+            if m2:
+                cand = f"{int(m2.group(1)):02d}.{int(m2.group(2)):02d}.{int(m2.group(3)):04d}"
+                if is_valid_calendar_date_str(cand):
+                    return cand
+    return ""
 
 
 def _resolve_canonical_name(raw: str, rename_map: Dict[str, str]) -> str:
@@ -424,6 +490,87 @@ class CacheDB:
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_orgs_lower_uniq ON catalog_orgs(org_lower)")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_models_lower_uniq ON catalog_models(model_lower)")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_devices_lower_uniq ON catalog_devices(device_lower)")
+            self._cleanup_corrupt_dates_once_locked(conn)
+
+    @staticmethod
+    def _date_sort_sql_and_cutoff() -> Tuple[str, str]:
+        """
+        Strict SQLite expression converting valid dd.mm.yyyy dates (2000..today+2d) into yyyy-mm-dd,
+        while mapping text notes ('рек новые', 'еэс'), malformed typos, and future-year typos ('2926', '2027')
+        to '0000-00-00' so real recent records always stay at the bottom of Global Search.
+        """
+        cutoff = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+        expr = (
+            "CASE WHEN length(date_str) = 10"
+            " AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.'"
+            " AND substr(date_str, 7, 4) GLOB '[0-9][0-9][0-9][0-9]'"
+            " AND substr(date_str, 4, 2) GLOB '[0-9][0-9]'"
+            " AND substr(date_str, 1, 2) GLOB '[0-9][0-9]'"
+            " AND CAST(substr(date_str, 7, 4) AS INTEGER) BETWEEN 2000 AND 2100"
+            " AND CAST(substr(date_str, 4, 2) AS INTEGER) BETWEEN 1 AND 12"
+            " AND CAST(substr(date_str, 1, 2) AS INTEGER) BETWEEN 1 AND 31"
+            " AND (substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2)) <= ?"
+            " THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2)"
+            " ELSE '0000-00-00' END"
+        )
+        return expr, cutoff
+
+    def _cleanup_corrupt_dates_once_locked(self, conn: sqlite3.Connection) -> None:
+        """
+        One-time migration on existing cache.db:
+          - Repairs typo dates ('25.09,2026', '27..03.2020', '2708.2025', '29,05.2020')
+          - Replaces text notes in date column ('напоминалка', 'рек новые', 'еэс') and bad years ('2926')
+            with the nearest preceding valid date on the same sheet.
+        """
+        flag = conn.execute("SELECT meta_value FROM app_meta WHERE meta_key = 'dates_cleaned_v1'").fetchone()
+        if flag is not None and str(flag["meta_value"] or "") == "1":
+            return
+
+        for tbl in ("records", "printer_records", "computer_records"):
+            bad_sheets = conn.execute(
+                f"""
+                SELECT DISTINCT file_id, sheet_name FROM {tbl}
+                WHERE date_str != '' AND NOT (
+                    length(date_str) = 10
+                    AND substr(date_str, 3, 1) = '.'
+                    AND substr(date_str, 6, 1) = '.'
+                    AND substr(date_str, 7, 4) GLOB '[0-9][0-9][0-9][0-9]'
+                    AND substr(date_str, 4, 2) GLOB '[0-9][0-9]'
+                    AND substr(date_str, 1, 2) GLOB '[0-9][0-9]'
+                    AND CAST(substr(date_str, 7, 4) AS INTEGER) BETWEEN 1995 AND 2100
+                    AND CAST(substr(date_str, 4, 2) AS INTEGER) BETWEEN 1 AND 12
+                    AND CAST(substr(date_str, 1, 2) AS INTEGER) BETWEEN 1 AND 31
+                )
+                """
+            ).fetchall()
+            for bs in bad_sheets:
+                fid = bs["file_id"]
+                sname = bs["sheet_name"]
+                rows = conn.execute(
+                    f"SELECT id, date_str FROM {tbl} WHERE file_id = ? AND sheet_name = ? ORDER BY row_num ASC, id ASC",
+                    (fid, sname),
+                ).fetchall()
+                last_valid = ""
+                to_fix: List[Tuple[str, int]] = []
+                for r in rows:
+                    raw_d = str(r["date_str"] or "").strip()
+                    if is_valid_calendar_date_str(raw_d):
+                        last_valid = raw_d
+                        continue
+                    fixed = sanitize_date_str(raw_d)
+                    if fixed:
+                        last_valid = fixed
+                        if fixed != raw_d:
+                            to_fix.append((fixed, int(r["id"])))
+                    elif raw_d:
+                        to_fix.append((last_valid, int(r["id"])))
+                if to_fix:
+                    conn.executemany(f"UPDATE {tbl} SET date_str = ? WHERE id = ?", to_fix)
+
+        conn.execute(
+            "INSERT INTO app_meta (meta_key, meta_value) VALUES ('dates_cleaned_v1', '1') "
+            "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '1'"
+        )
 
     @staticmethod
     def _case_winner_score(name: str, usage_count: int, canonical_target: str = "") -> Tuple[int, int, int, int, str]:
@@ -1371,13 +1518,13 @@ class CacheDB:
                 f"SELECT COUNT(*) AS cnt FROM records {where_sql}", params
             ).fetchone()["cnt"]
 
-            date_sort_sql = "CASE WHEN length(date_str) = 10 AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.' THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2) ELSE date_str END"
+            date_sort_sql, date_cutoff = self._date_sort_sql_and_cutoff()
             sql = (
                 f"SELECT * FROM records {where_sql} "
                 f"ORDER BY {order_prefix}{date_sort_sql} DESC, is_archive ASC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
-            rows = [dict(r) for r in conn.execute(sql, params + order_params + [limit]).fetchall()]
+            rows = [dict(r) for r in conn.execute(sql, params + order_params + [date_cutoff, limit]).fetchall()]
             rows.reverse()
             return rows, int(total)
 
@@ -3504,13 +3651,13 @@ class CacheDB:
             total = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM printer_records {where_sql}", params
             ).fetchone()["cnt"]
-            date_sort_sql = "CASE WHEN length(date_str) = 10 AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.' THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2) ELSE date_str END"
+            date_sort_sql, date_cutoff = self._date_sort_sql_and_cutoff()
             sql = (
                 f"SELECT * FROM printer_records {where_sql} "
                 f"ORDER BY {order_prefix}{date_sort_sql} DESC, is_archive ASC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
-            rows = [dict(r) for r in conn.execute(sql, params + order_params + [int(limit)]).fetchall()]
+            rows = [dict(r) for r in conn.execute(sql, params + order_params + [date_cutoff, int(limit)]).fetchall()]
             rows.reverse()
             return rows, int(total)
 
@@ -4512,13 +4659,13 @@ class CacheDB:
             total = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM computer_records {where_sql}", params
             ).fetchone()["cnt"]
-            date_sort_sql = "CASE WHEN length(date_str) = 10 AND substr(date_str, 3, 1) = '.' AND substr(date_str, 6, 1) = '.' THEN substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2) ELSE date_str END"
+            date_sort_sql, date_cutoff = self._date_sort_sql_and_cutoff()
             sql = (
                 f"SELECT * FROM computer_records {where_sql} "
                 f"ORDER BY {order_prefix}{date_sort_sql} DESC, is_archive ASC, row_num DESC, id DESC "
                 f"LIMIT ?"
             )
-            rows = [dict(r) for r in conn.execute(sql, params + order_params + [int(limit)]).fetchall()]
+            rows = [dict(r) for r in conn.execute(sql, params + order_params + [date_cutoff, int(limit)]).fetchall()]
             rows.reverse()
             return rows, int(total)
 

@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -2294,7 +2294,23 @@ class PrintersSearchTab(QWidget):
                 merged.append(rr)
 
         if src == "all" and merged:
-            merged.sort(key=lambda x: (date_sort_key(str(x.get("date_str") or "")), int(x.get("row_num") or 0), int(x.get("id") or 0)))
+            _cutoff_dt = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+
+            def _safe_search_date_key(rec_item: Dict[str, Any]):
+                ds = str(rec_item.get("date_str") or "").strip()
+                k = date_sort_key(ds)
+                iso = ""
+                if isinstance(k, tuple) and len(k) == 3:
+                    y_i, m_i, d_i = int(k[0] or 0), int(k[1] or 0), int(k[2] or 0)
+                    if 2000 <= y_i <= 2100 and 1 <= m_i <= 12 and 1 <= d_i <= 31:
+                        iso = f"{y_i:04d}-{m_i:02d}-{d_i:02d}"
+                elif isinstance(k, str) and len(k) == 10 and k[4] == "-" and k[7] == "-":
+                    iso = k
+                if not iso or iso > _cutoff_dt:
+                    iso = "0000-00-00"
+                return (iso, int(rec_item.get("row_num") or 0), int(rec_item.get("id") or 0))
+
+            merged.sort(key=_safe_search_date_key)
             if len(merged) > 1500:
                 merged = merged[-1500:]
 
