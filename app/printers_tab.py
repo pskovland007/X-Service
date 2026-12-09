@@ -15,7 +15,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPageLayout, QTextDocument
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPageLayout, QPainter, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -34,13 +34,14 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QStyle,
     QTableView,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from app.cache_db import CacheDB, is_individual_client
+from app.cache_db import CacheDB, is_individual_client, make_tech_mark_key
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import _norm_org_key, resolve_ctrl_shortcut_key
@@ -555,6 +556,38 @@ class PrinterInfoDialog(QDialog):
         self.accept()
 
 
+ROLE_UNFINISHED = int(Qt.ItemDataRole.UserRole) + 91
+
+
+class WorkCellAccentDelegate(StyledTableDelegate):
+    """
+    Highlights ONLY the 'Вып. работа' cell with a soft pastel peach fill and thin vertical
+    orange accent stripe on the left edge when a printer/computer repair is marked unfinished.
+    """
+
+    def __init__(self, *args, unfinished_work_col: int = 5, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._unfinished_work_col = int(unfinished_work_col)
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        super().paint(painter, option, index)
+        if index.column() != self._unfinished_work_col:
+            return
+        if not bool(index.data(ROLE_UNFINISHED)):
+            return
+        is_sel = bool(option.state & QStyle.StateFlag.State_Selected)
+        rect = option.rect
+        painter.save()
+        try:
+            if not is_sel:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+                painter.fillRect(rect.adjusted(0, 0, -1, -1), QColor("#FFE8D2"))
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.fillRect(rect.left(), rect.top(), 3, rect.height(), QColor("#EB7A1C"))
+        finally:
+            painter.restore()
+
+
 class PrintersTableModel(QAbstractTableModel):
     BASE_HEADERS = ["Клиент", "Квитанция", "Техника", "S/n", "Счётчик", "Вып. работа", "Мастер", "Итого"]
     SEARCH_HEADERS = ["Лист"] + BASE_HEADERS
@@ -567,6 +600,18 @@ class PrintersTableModel(QAbstractTableModel):
         self._rows: List[Dict[str, Any]] = []
         self._meta: List[Dict[str, Any]] = []
         self._prefs: Dict[str, Any] = prefs
+        self._unfinished_marks: set = set()
+
+    def set_unfinished_marks(self, marks: set) -> None:
+        self._unfinished_marks = set(marks or ())
+        if self._rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, len(self.HEADERS) - 1))
+
+    @staticmethod
+    def _record_mark_key(rec: Dict[str, Any]) -> str:
+        scope = str(rec.get("_source") or "printers").strip().lower()
+        sh = str(rec.get("_orig_sheet_name") or rec.get("sheet_name") or "").strip()
+        return make_tech_mark_key(scope, str(rec.get("file_id") or ""), sh, int(rec.get("row_num") or 0))
 
     def set_prefs(self, prefs: Dict[str, Any]) -> None:
         self._prefs = prefs
@@ -791,6 +836,9 @@ class PrintersTableModel(QAbstractTableModel):
             return 0
         if role == ROLE_PENDING:
             return bool(rec.get("pending"))
+        if role == ROLE_UNFINISHED:
+            mk = self._record_mark_key(rec)
+            return bool(mk and mk in self._unfinished_marks)
 
         if role == Qt.ItemDataRole.ForegroundRole:
             bcol = col - c_off
@@ -812,6 +860,20 @@ class PrintersTableModel(QAbstractTableModel):
                     return f"Итого: {format_rub_int(tot)}"
             if bcol == 5:
                 w_str = str(rec.get("work") or "").strip()
+                mk_u = self._record_mark_key(rec)
+                unfin_hdr = (
+                    "<div style='color:#C85A00;font-weight:700;margin-bottom:3px;'>● Вопрос не закрыт</div>"
+                    if (mk_u and mk_u in self._unfinished_marks)
+                    else ""
+                )
+                if unfin_hdr:
+                    parts_tt = [unfin_hdr]
+                    if w_str:
+                        parts_tt.append(f"<div style='color:#1C2833;'>{escape(w_str)}</div>")
+                    if comment:
+                        parts_tt.append("<div style='color:#B9770E;font-weight:700;margin-top:4px;'>Комментарий:</div>")
+                        parts_tt.append(f"<div style='color:#1C2833;'>{escape(comment)}</div>")
+                    return "".join(parts_tt)
                 if w_str and comment:
                     return (
                         f"<div style='color:#1C2833;'>{escape(w_str)}</div>"
@@ -847,6 +909,7 @@ class PrintersTab(QWidget):
     request_push_lists = Signal()
     request_serial_history = Signal(str)
     status_message = Signal(str)
+    unfinished_marks_changed = Signal(dict)
     data_changed = Signal()
     selection_summary_changed = Signal(int, int)
 
@@ -1136,7 +1199,7 @@ class PrintersTab(QWidget):
         self.table_view.setAlternatingRowColors(False)
         self.table_view.verticalHeader().setVisible(False)
 
-        self.table_delegate = StyledTableDelegate(
+        self.table_delegate = WorkCellAccentDelegate(
             client_col=0,
             cart_col=2,
             wear_col=-1,
@@ -1145,6 +1208,7 @@ class PrintersTab(QWidget):
             parent=self.table_view,
             vertical_lines=True,
             work_price_col=6,
+            unfinished_work_col=5,
         )
         self.table_view.setItemDelegate(self.table_delegate)
         self.table_view.doubleClicked.connect(self._on_row_double_click)
@@ -1475,6 +1539,7 @@ class PrintersTab(QWidget):
             limit=limit,
         )
         self._custom_gap_rows.clear()
+        self.table_model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
         self.table_model.set_rows(rows)
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
@@ -1854,7 +1919,45 @@ class PrintersTab(QWidget):
             a_info.triggered.connect(self._open_selected_info)
             menu.addAction(a_info)
 
+        if recs:
+            menu.addSeparator()
+            cur_marks = self.cache_db.get_unfinished_tech_marks()
+            sel_keys = [
+                make_tech_mark_key(
+                    "printers",
+                    str(r.get("file_id") or self.table_cfg["spreadsheet_id"]),
+                    str(r.get("sheet_name") or self.sheet_combo.currentText() or self.active_year),
+                    int(r.get("row_num") or 0),
+                )
+                for r in recs
+            ]
+            sel_keys = [k for k in sel_keys if k]
+            if sel_keys:
+                all_marked = all(k in cur_marks for k in sel_keys)
+                any_marked = any(k in cur_marks for k in sel_keys)
+                if not all_marked:
+                    a_unfin = QAction("● Отметить: вопрос не закрыт", menu)
+                    a_unfin.triggered.connect(lambda _chk=False, ks=sel_keys: self._set_unfinished_marks(ks, True))
+                    menu.addAction(a_unfin)
+                if any_marked:
+                    a_close = QAction("✓ Закрыть вопрос (снять отметку)", menu)
+                    a_close.triggered.connect(lambda _chk=False, ks=sel_keys: self._set_unfinished_marks(ks, False))
+                    menu.addAction(a_close)
+
         menu.exec(self.table_view.viewport().mapToGlobal(pos))
+
+    def refresh_unfinished_marks(self) -> None:
+        self.table_model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
+
+    def _set_unfinished_marks(self, keys: List[str], marked: bool) -> None:
+        if not keys:
+            return
+        payload = self.cache_db.set_unfinished_tech_marks(keys, marked)
+        self.table_model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
+        self.unfinished_marks_changed.emit(payload)
+        self.status_message.emit(
+            "Отмечено как незакрытый вопрос" if marked else "Отметка незакрытого вопроса снята"
+        )
 
     def _confirm_delete_selected(self) -> None:
         recs = self._selected_records()
@@ -2058,6 +2161,7 @@ class PrintersSearchTab(QWidget):
     computer_record_edited = Signal(dict)
     computer_record_deleted = Signal(dict)
     status_message = Signal(str)
+    unfinished_marks_changed = Signal(dict)
     selection_summary_changed = Signal(int, int)
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, parent=None):
@@ -2193,7 +2297,7 @@ class PrintersSearchTab(QWidget):
         self.table.setAlternatingRowColors(False)
         self.table.verticalHeader().setVisible(False)
 
-        self.delegate = StyledTableDelegate(
+        self.delegate = WorkCellAccentDelegate(
             client_col=1,
             cart_col=3,
             wear_col=-1,
@@ -2202,9 +2306,12 @@ class PrintersSearchTab(QWidget):
             parent=self.table,
             vertical_lines=True,
             work_price_col=6,
+            unfinished_work_col=6,
         )
         self.table.setItemDelegate(self.delegate)
         self.table.doubleClicked.connect(self._on_double_click)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_search_context_menu)
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._emit_selection_summary())
 
         setup_persistent_header(
@@ -2315,6 +2422,7 @@ class PrintersSearchTab(QWidget):
                 merged = merged[-1500:]
 
         self._custom_gap_rows.clear()
+        self.model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
         self.model.set_rows(merged)
         self._apply_row_heights()
         if merged:
@@ -2366,6 +2474,46 @@ class PrintersSearchTab(QWidget):
             return []
         idxs = sorted({i.row() for i in sel.selectedRows()})
         return [r for r in (self.model.row_at(i) for i in idxs) if r]
+
+    def refresh_unfinished_marks(self) -> None:
+        self.model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
+
+    def _show_search_context_menu(self, pos: QPoint) -> None:
+        index = self.table.indexAt(pos)
+        if not index.isValid() or self.model.is_day_header_row(index.row()):
+            return
+        sm = self.table.selectionModel()
+        sel_rows = {i.row() for i in sm.selectedRows()} if sm else set()
+        if index.row() not in sel_rows:
+            self.table.selectRow(index.row())
+        recs = self._selected_records()
+        if not recs:
+            return
+        sel_keys = [self.model._record_mark_key(r) for r in recs]
+        sel_keys = [k for k in sel_keys if k]
+        if not sel_keys:
+            return
+        cur_marks = self.cache_db.get_unfinished_tech_marks()
+        all_marked = all(k in cur_marks for k in sel_keys)
+        any_marked = any(k in cur_marks for k in sel_keys)
+        menu = QMenu(self)
+        if not all_marked:
+            a_unfin = QAction("● Отметить: вопрос не закрыт", menu)
+            a_unfin.triggered.connect(lambda _chk=False, ks=sel_keys: self._set_search_unfinished_marks(ks, True))
+            menu.addAction(a_unfin)
+        if any_marked:
+            a_close = QAction("✓ Закрыть вопрос (снять отметку)", menu)
+            a_close.triggered.connect(lambda _chk=False, ks=sel_keys: self._set_search_unfinished_marks(ks, False))
+            menu.addAction(a_close)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _set_search_unfinished_marks(self, keys: List[str], marked: bool) -> None:
+        payload = self.cache_db.set_unfinished_tech_marks(keys, marked)
+        self.model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
+        self.unfinished_marks_changed.emit(payload)
+        self.status_message.emit(
+            "Отмечено как незакрытый вопрос" if marked else "Отметка незакрытого вопроса снята"
+        )
 
     def _on_double_click(self, index: QModelIndex) -> None:
         rec = self.model.row_at(index.row())

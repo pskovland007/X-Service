@@ -26,6 +26,16 @@ _FIX_DD_DOT_MMYYYY_RE = re.compile(r"^(\d{2})[.,;/\-]+(\d{2})(\d{4})$")
 _FIX_8DIGITS_RE = re.compile(r"^(\d{2})(\d{2})(\d{4})$")
 
 
+def make_tech_mark_key(scope: str, file_id: str, sheet_name: str, row_num: int) -> str:
+    sc = str(scope or "printers").strip().lower()
+    fid = str(file_id or "").strip()
+    sh = str(sheet_name or "").strip()
+    rn = int(row_num or 0)
+    if not fid or not sh or rn < 2:
+        return ""
+    return f"{sc}|{fid}|{sh}|{rn}"
+
+
 def is_valid_calendar_date_str(s: str, min_year: int = 1995, max_year: int = 2100) -> bool:
     txt = str(s or "").strip()
     m = _STRICT_DMY_RE.match(txt)
@@ -122,6 +132,9 @@ def make_audit_record_key(rec: Dict[str, Any]) -> str:
 class CacheDB:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = db_path or get_db_path()
+        self._in_flight_add_ids: set = set()
+        self._unfinished_marks_cache: Optional[set] = None
+        self._unfinished_marks_ts: float = 0.0
         self._init_schema()
 
     @contextmanager
@@ -1325,13 +1338,21 @@ class CacheDB:
             )
             return int(cur.lastrowid)
 
+    def mark_add_in_flight(self, local_record_id: int) -> None:
+        if int(local_record_id or 0) > 0:
+            self._in_flight_add_ids.add(int(local_record_id))
+
+    def clear_add_in_flight(self, local_record_id: int) -> None:
+        self._in_flight_add_ids.discard(int(local_record_id or 0))
+
     def update_pending_add_payload(self, local_record_id: int, new_payload: Dict[str, Any]) -> bool:
-        if local_record_id <= 0:
+        rid = int(local_record_id or 0)
+        if rid <= 0 or rid in self._in_flight_add_ids:
             return False
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT id FROM pending_ops WHERE local_record_id = ? AND op_type = 'add_record' ORDER BY id DESC LIMIT 1",
-                (local_record_id,),
+                (rid,),
             ).fetchone()
             if not row:
                 return False
@@ -1340,6 +1361,95 @@ class CacheDB:
                 (json.dumps(new_payload, ensure_ascii=False), row["id"]),
             )
             return True
+
+    def get_max_row_num(self, table_name: str, file_id: str, sheet_name: str) -> int:
+        if table_name not in ("records", "printer_records", "computer_records"):
+            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COALESCE(MAX(row_num), 0) AS mx FROM {table_name} WHERE file_id = ? AND sheet_name = ?",
+                (str(file_id or ""), str(sheet_name or "")),
+            ).fetchone()
+            return int(row["mx"] or 0) if row else 0
+
+    def get_billed_row_nums(self, table_name: str, file_id: str, sheet_name: str) -> set:
+        if table_name not in ("records", "printer_records", "computer_records"):
+            return set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT row_num FROM {table_name} WHERE file_id = ? AND sheet_name = ? AND billed = 1 AND row_num >= 2",
+                (str(file_id or ""), str(sheet_name or "")),
+            ).fetchall()
+            return {int(r["row_num"]) for r in rows}
+
+    def _load_unfinished_marks_if_needed(self) -> None:
+        if self._unfinished_marks_cache is not None:
+            return
+        raw = self.get_meta("unfinished_tech_marks", "")
+        marks: set = set()
+        ts_val = 0.0
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    ts_val = float(parsed.get("ts") or 0.0)
+                    for k in parsed.get("marks") or []:
+                        ks = str(k or "").strip()
+                        if ks:
+                            marks.add(ks)
+                elif isinstance(parsed, list):
+                    for k in parsed:
+                        ks = str(k or "").strip()
+                        if ks:
+                            marks.add(ks)
+            except Exception:
+                pass
+        self._unfinished_marks_cache = marks
+        self._unfinished_marks_ts = ts_val
+
+    def get_unfinished_tech_marks(self) -> set:
+        self._load_unfinished_marks_if_needed()
+        return set(self._unfinished_marks_cache or ())
+
+    def get_unfinished_tech_marks_payload(self) -> Dict[str, Any]:
+        self._load_unfinished_marks_if_needed()
+        return {
+            "ts": float(self._unfinished_marks_ts or 0.0),
+            "marks": sorted(self._unfinished_marks_cache or ()),
+        }
+
+    def set_unfinished_tech_marks(self, keys: List[str], marked: bool) -> Dict[str, Any]:
+        import time as _t
+        self._load_unfinished_marks_if_needed()
+        cur = set(self._unfinished_marks_cache or ())
+        for k in keys or []:
+            ks = str(k or "").strip()
+            if not ks:
+                continue
+            if marked:
+                cur.add(ks)
+            else:
+                cur.discard(ks)
+        ts_now = max(_t.time(), float(self._unfinished_marks_ts or 0.0) + 0.001)
+        self._unfinished_marks_cache = cur
+        self._unfinished_marks_ts = ts_now
+        payload = {"ts": ts_now, "marks": sorted(cur)}
+        self.set_meta("unfinished_tech_marks", json.dumps(payload, ensure_ascii=False))
+        return payload
+
+    def merge_remote_unfinished_tech_marks(self, payload: Any, force: bool = False) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        self._load_unfinished_marks_if_needed()
+        rem_ts = float(payload.get("ts") or 0.0)
+        if not force and rem_ts <= float(self._unfinished_marks_ts or 0.0) + 1e-6:
+            return False
+        new_set = {str(k or "").strip() for k in (payload.get("marks") or []) if str(k or "").strip()}
+        changed = (new_set != (self._unfinished_marks_cache or set()))
+        self._unfinished_marks_cache = new_set
+        self._unfinished_marks_ts = rem_ts
+        self.set_meta("unfinished_tech_marks", json.dumps({"ts": rem_ts, "marks": sorted(new_set)}, ensure_ascii=False))
+        return changed
 
     def remove_pending_ops_for_record(self, local_record_id: int) -> int:
         if local_record_id <= 0:
@@ -2326,9 +2436,34 @@ class CacheDB:
                     pass
             return (0, 0, 0, 0, 0, 0, int(item.get("id") or 0))
 
-        out = [dict(r) for r in rows]
-        out.sort(key=_audit_ts_key, reverse=True)
-        return out[: int(limit)]
+        rec_num_cmp = str(rec.get("number") or "").strip().lower()
+        filtered_out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            if rec_num_cmp:
+                rk_parts = str(item.get("record_key") or "").split("|")
+                if len(rk_parts) >= 3:
+                    ev_num = rk_parts[2].strip().lower()
+                    if ev_num and ev_num != rec_num_cmp:
+                        continue
+            filtered_out.append(item)
+        filtered_out.sort(key=_audit_ts_key, reverse=True)
+        deduped: List[Dict[str, Any]] = []
+        seen_sig = set()
+        for item in filtered_out:
+            sig = (
+                str(item.get("action") or "").strip().lower(),
+                str(item.get("user_name") or "").strip().lower(),
+                str(item.get("timestamp_str") or "").strip()[:16],
+                str(item.get("details") or "").strip().lower(),
+            )
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            deduped.append(item)
+            if len(deduped) >= int(limit):
+                break
+        return deduped
 
 
     # ==================== USER PROFILES REGISTRY (UNIQUE NAME & AVATAR) ====================

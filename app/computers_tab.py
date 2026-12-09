@@ -40,11 +40,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.cache_db import CacheDB, is_individual_client
+from app.cache_db import CacheDB, is_individual_client, make_tech_mark_key
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import _norm_org_key, resolve_ctrl_shortcut_key
 from app.printers_tab import (
+    ROLE_UNFINISHED,
+    WorkCellAccentDelegate,
     compute_printer_row_total,
     evaluate_cost_sum,
     extract_prices_from_work_text,
@@ -532,6 +534,21 @@ class ComputersTableModel(QAbstractTableModel):
         self.HEADERS = list(self.BASE_HEADERS)
         self._raw_rows: List[Dict[str, Any]] = []
         self._display_items: List[Dict[str, Any]] = []
+        self._unfinished_marks: set = set()
+
+    def set_unfinished_marks(self, marks: set) -> None:
+        self._unfinished_marks = set(marks or ())
+        if self._display_items:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._display_items) - 1, len(self.HEADERS) - 1))
+
+    @staticmethod
+    def _record_mark_key(rec: Dict[str, Any]) -> str:
+        return make_tech_mark_key(
+            "computers",
+            str(rec.get("file_id") or ""),
+            str(rec.get("sheet_name") or ""),
+            int(rec.get("row_num") or 0),
+        )
 
     def set_prefs(self, prefs: Dict[str, Any]) -> None:
         self._prefs = dict(prefs)
@@ -711,6 +728,9 @@ class ComputersTableModel(QAbstractTableModel):
             return bool(rec.get("billed"))
         if role == ROLE_PENDING:
             return bool(rec.get("pending"))
+        if role == ROLE_UNFINISHED:
+            mk = self._record_mark_key(rec)
+            return bool(mk and mk in self._unfinished_marks)
         if role == ROLE_COMMENT:
             return str(rec.get("comment") or "")
 
@@ -779,6 +799,17 @@ class ComputersTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             cm = str(rec.get("comment") or "").strip()
+            if c_idx == 5:
+                mk_u = self._record_mark_key(rec)
+                if mk_u and mk_u in self._unfinished_marks:
+                    w_str = str(rec.get("work") or "").strip()
+                    parts_tt = ["<div style='color:#C85A00;font-weight:700;margin-bottom:3px;'>● Вопрос не закрыт</div>"]
+                    if w_str:
+                        parts_tt.append(f"<div style='color:#1C2833;'>{escape(w_str)}</div>")
+                    if cm:
+                        parts_tt.append("<div style='color:#B9770E;font-weight:700;margin-top:4px;'>Комментарий:</div>")
+                        parts_tt.append(f"<div style='color:#1C2833;'>{escape(cm)}</div>")
+                    return "".join(parts_tt)
             if cm:
                 return f"Комментарий: {cm}"
         return None
@@ -790,6 +821,7 @@ class ComputersTab(QWidget):
     request_push_lists = Signal()
     request_serial_history = Signal(str)
     status_message = Signal(str)
+    unfinished_marks_changed = Signal(dict)
     data_changed = Signal()
     selection_summary_changed = Signal(int, int)
 
@@ -1045,7 +1077,7 @@ class ComputersTab(QWidget):
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._emit_selection_summary())
         self.table.installEventFilter(self)
 
-        self.delegate = StyledTableDelegate(
+        self.delegate = WorkCellAccentDelegate(
             client_col=0,
             cart_col=3,
             wear_col=-1,
@@ -1054,6 +1086,7 @@ class ComputersTab(QWidget):
             parent=self.table,
             vertical_lines=True,
             work_price_col=5,
+            unfinished_work_col=5,
         )
         self.table.setItemDelegate(self.delegate)
 
@@ -1338,6 +1371,7 @@ class ComputersTab(QWidget):
             chronological=True,
         )
         self._custom_gap_rows.clear()
+        self.model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
         self.model.set_rows(rows)
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
@@ -1547,7 +1581,44 @@ class ComputersTab(QWidget):
             act_del.triggered.connect(self._confirm_delete_selected)
             menu.addAction(act_del)
 
+        sel_keys = [
+            make_tech_mark_key(
+                "computers",
+                str(r.get("file_id") or self.table_cfg["spreadsheet_id"]),
+                str(r.get("sheet_name") or self._current_sheet_name()),
+                int(r.get("row_num") or 0),
+            )
+            for r in recs
+        ]
+        sel_keys = [k for k in sel_keys if k]
+        if sel_keys:
+            menu.addSeparator()
+            cur_marks = self.cache_db.get_unfinished_tech_marks()
+            all_marked = all(k in cur_marks for k in sel_keys)
+            any_marked = any(k in cur_marks for k in sel_keys)
+            if not all_marked:
+                act_unfin = QAction("● Отметить: вопрос не закрыт", self)
+                act_unfin.triggered.connect(lambda _chk=False, ks=sel_keys: self._set_unfinished_marks(ks, True))
+                menu.addAction(act_unfin)
+            if any_marked:
+                act_close = QAction("✓ Закрыть вопрос (снять отметку)", self)
+                act_close.triggered.connect(lambda _chk=False, ks=sel_keys: self._set_unfinished_marks(ks, False))
+                menu.addAction(act_close)
+
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def refresh_unfinished_marks(self) -> None:
+        self.model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
+
+    def _set_unfinished_marks(self, keys: List[str], marked: bool) -> None:
+        if not keys:
+            return
+        payload = self.cache_db.set_unfinished_tech_marks(keys, marked)
+        self.model.set_unfinished_marks(self.cache_db.get_unfinished_tech_marks())
+        self.unfinished_marks_changed.emit(payload)
+        self.status_message.emit(
+            "Отмечено как незакрытый вопрос" if marked else "Отметка незакрытого вопроса снята"
+        )
 
     def _confirm_delete_selected(self) -> None:
         recs = self._selected_records()

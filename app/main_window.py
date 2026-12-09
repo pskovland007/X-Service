@@ -395,6 +395,7 @@ class SyncWorker(QThread):
             price_synced = False
             catalogs_synced = False
             registry_updated = False
+            unfinished_synced = False
             if main_tbl and self.include_shared:
                 self.progress.emit("Синхронизация справочников...")
                 f_sh = bool(self.force_shared)
@@ -417,6 +418,12 @@ class SyncWorker(QThread):
                 if self.sheets.should_run_shared_task("shared_lists", 300.0, force=f_sh):
                     try:
                         self.sheets.sync_shared_lists(main_tbl, push_local=False)
+                    except Exception:
+                        pass
+                if self.sheets.should_run_shared_task("unfinished_marks", 180.0, force=f_sh):
+                    try:
+                        if self.sheets.sync_unfinished_marks(main_tbl, self.cache_db):
+                            unfinished_synced = True
                     except Exception:
                         pass
                 try:
@@ -480,7 +487,7 @@ class SyncWorker(QThread):
                     continue
                 try:
                     self.progress.emit(f"Проверка «{tbl['name']}» ({active_year})...")
-                    active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year)
+                    active_total += self.sheets.sync_active_sheet(tbl, self.cache_db, active_year, full_color_scan=bool(self.force_shared))
                     synced_ids.add(tbl["spreadsheet_id"])
                 except Exception as t_exc:
                     sync_errors.append(f"{tbl['name']}: {t_exc}")
@@ -489,7 +496,7 @@ class SyncWorker(QThread):
             if prn_tbl and (not self.target_file_id or self.target_file_id == prn_tbl["spreadsheet_id"]):
                 try:
                     self.progress.emit(f"Проверка техники «{prn_tbl['name']}» ({prn_active_sheet})...")
-                    prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, prn_active_sheet)
+                    prn_total = self.sheets.sync_printer_active_sheet(prn_tbl, self.cache_db, prn_active_sheet, full_color_scan=bool(self.force_shared))
                     synced_ids.add(prn_tbl["spreadsheet_id"])
                 except Exception as p_exc:
                     sync_errors.append(f"{prn_tbl['name']}: {p_exc}")
@@ -498,7 +505,7 @@ class SyncWorker(QThread):
             if comp_tbl and (not self.target_file_id or self.target_file_id == comp_tbl["spreadsheet_id"]):
                 try:
                     self.progress.emit(f"Проверка ПК «{comp_tbl['name']}» ({comp_active_sheet})...")
-                    comp_total = self.sheets.sync_computer_active_sheet(comp_tbl, self.cache_db, comp_active_sheet)
+                    comp_total = self.sheets.sync_computer_active_sheet(comp_tbl, self.cache_db, comp_active_sheet, full_color_scan=bool(self.force_shared))
                     synced_ids.add(comp_tbl["spreadsheet_id"])
                 except Exception as c_exc:
                     sync_errors.append(f"{comp_tbl['name']}: {c_exc}")
@@ -522,7 +529,7 @@ class SyncWorker(QThread):
             self.finished_ok.emit(
                 msg,
                 True,
-                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced, "price": price_synced, "catalogs": catalogs_synced, "registry_updated": registry_updated},
+                {"changed": changed_ids, "flushed": flushed_ids, "synced": synced_ids, "typo": typo_synced, "price": price_synced, "catalogs": catalogs_synced, "registry_updated": registry_updated, "unfinished_synced": unfinished_synced},
             )
         except Exception as exc:
             self.failed.emit(str(exc), True)
@@ -1782,6 +1789,7 @@ class MainWindow(QMainWindow):
         self.printers_search_tab.computer_record_deleted.connect(self._on_computer_search_record_deleted)
         self.printers_search_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 6500))
         self.printers_search_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
+        self.printers_search_tab.unfinished_marks_changed.connect(self._on_local_unfinished_marks_changed)
 
         self.typo_tab = TypographyTab(self.config, self.cache_db)
         self.typo_tab.orders_changed.connect(self._on_typo_orders_changed)
@@ -2483,6 +2491,7 @@ class MainWindow(QMainWindow):
             self.printers_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             self.printers_tab.data_changed.connect(self._on_printers_data_changed)
             self.printers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
+            self.printers_tab.unfinished_marks_changed.connect(self._on_local_unfinished_marks_changed)
             _add_left(self.printers_tab, prn_tbl["name"], icon=make_color_dot_icon(p_pal["dot"], size=11))
 
         if comp_tbl and self.config.is_tab_visible("computers"):
@@ -2497,6 +2506,7 @@ class MainWindow(QMainWindow):
             self.computers_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             self.computers_tab.data_changed.connect(self._on_computers_data_changed)
             self.computers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
+            self.computers_tab.unfinished_marks_changed.connect(self._on_local_unfinished_marks_changed)
             _add_left(self.computers_tab, comp_tbl["name"], icon=make_color_dot_icon(c_pal["dot"], size=11))
 
         if local_files:
@@ -4242,6 +4252,8 @@ class MainWindow(QMainWindow):
                 self.cache_db.set_tab_last_sync("search_cartridges", ts_label)
                 self._tab_sync_ts_cache[sid] = ts_label
                 self._tab_sync_ts_cache["search_cartridges"] = ts_label
+        if bool(info.get("unfinished_synced")):
+            self._refresh_unfinished_marks_views()
         if typo_synced:
             self.cache_db.set_tab_last_sync("typo", ts_label)
             self._tab_sync_ts_cache["typo"] = ts_label
@@ -4809,6 +4821,37 @@ class MainWindow(QMainWindow):
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
 
+    def _refresh_unfinished_marks_views(self) -> None:
+        if self.printers_tab is not None:
+            self.printers_tab.refresh_unfinished_marks()
+        if self.computers_tab is not None:
+            self.computers_tab.refresh_unfinished_marks()
+        if getattr(self, "printers_search_tab", None) is not None:
+            self.printers_search_tab.refresh_unfinished_marks()
+
+    def _on_local_unfinished_marks_changed(self, payload: Dict[str, Any]) -> None:
+        self._refresh_unfinished_marks_views()
+        if self._online_peers:
+            prof = self.config.get_user_profile()
+            lan_msg = {
+                "kind": "unfinished_marks_sync",
+                "payload": payload,
+                "sender_uid": str(prof.get("user_id") or ""),
+                "sender_name": str(prof.get("user_name") or ""),
+            }
+            self._lan_chat.broadcast_typo_event_async(self._online_peers, lan_msg)
+        main_tbl = self.config.get_main_table()
+        if main_tbl and self._has_google_connection_configured():
+            self.cache_db.enqueue_op(
+                op_type="sync_unfinished_marks",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="Настройки",
+                local_record_id=0,
+                payload=payload,
+            )
+            self._start_sync(only_flush_queue=True, silent=True)
+
     def _on_typo_services_changed(self) -> None:
         self._update_status_indicators()
         self._start_sync(only_flush_queue=True, silent=True)
@@ -4840,6 +4883,10 @@ class MainWindow(QMainWindow):
     def _on_typo_remote_event(self, event_data: Dict[str, Any]) -> None:
         if isinstance(event_data, dict) and str(event_data.get("kind") or "") == "sheet_sync_hint":
             self._on_remote_sheet_sync_hint(event_data)
+            return
+        if isinstance(event_data, dict) and str(event_data.get("kind") or "") == "unfinished_marks_sync":
+            if self.cache_db.merge_remote_unfinished_tech_marks(event_data.get("payload"), force=False):
+                self._refresh_unfinished_marks_views()
             return
 
         ord_in = event_data.get("order") if isinstance(event_data, dict) and isinstance(event_data.get("order"), dict) else (event_data or {})

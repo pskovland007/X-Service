@@ -227,8 +227,30 @@ def set_windows_autostart(enabled: bool) -> Tuple[bool, str]:
         return False, str(exc)
 
 
+def _get_windows_machine_guid() -> str:
+    """Reads the immutable Windows MachineGuid from HKLM (works on Win7/10/11 without admin rights)."""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+
+        flags = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+        try:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, flags)
+        except OSError:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, winreg.KEY_READ)
+        with key:
+            val, _ = winreg.QueryValueEx(key, "MachineGuid")
+            return str(val or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def get_local_machine_id() -> str:
-    """Returns a stable fingerprint of the current PC (hostname + network node) to detect copied config.json."""
+    """
+    Returns a stable fingerprint of the current PC (hostname + Windows MachineGuid)
+    to detect copied config.json without false resets caused by changing MAC addresses on Win11.
+    """
     parts = []
     try:
         host = socket.gethostname().strip().lower()
@@ -236,12 +258,16 @@ def get_local_machine_id() -> str:
             parts.append(host)
     except Exception:
         pass
-    try:
-        parts.append(f"{uuid.getnode():012x}")
-    except Exception:
-        pass
+    mguid = _get_windows_machine_guid()
+    if mguid:
+        parts.append(mguid)
+    else:
+        for env_k in ("COMPUTERNAME", "USERNAME", "PROCESSOR_IDENTIFIER"):
+            ev = str(os.environ.get(env_k) or "").strip().lower()
+            if ev:
+                parts.append(ev)
     raw = "|".join(parts) or "unknown-pc"
-    return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return "v2:" + hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
 class AppConfig:
@@ -288,10 +314,15 @@ class AppConfig:
             self.data["machine_id"] = cur_mid
             changed = True
         elif saved_mid != cur_mid:
-            # Folder was copied from another PC: keep Google tables/settings, but reset PC identity & number reserve!
-            self.reset_workstation_identity(autosave=False)
-            self.cloned_machine_reset = True
-            changed = True
+            if not saved_mid.startswith("v2:"):
+                # One-time silent migration from unstable MAC-based legacy machine_id to stable v2 MachineGuid ID
+                self.data["machine_id"] = cur_mid
+                changed = True
+            else:
+                # Folder was genuinely copied from another PC: keep Google tables/settings, reset PC identity & number reserve!
+                self.reset_workstation_identity(autosave=False)
+                self.cloned_machine_reset = True
+                changed = True
 
         if changed:
             self.save()
