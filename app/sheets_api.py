@@ -1288,7 +1288,7 @@ class SheetsClient:
         return result
 
     def reserve_number_block(
-        self, main_table: Dict[str, Any], master: str = "", block_size: int = 15
+        self, main_table: Dict[str, Any], master: str = "", block_size: int = 5
     ) -> Tuple[int, int]:
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         ws_set = self._ensure_settings_sheet(sh)
@@ -1334,7 +1334,7 @@ class SheetsClient:
         self.config.set("counter_start", block_end + 1)
         return block_start, block_end
 
-    def set_next_counter_value(self, main_table: Dict[str, Any], desired_next: int, block_size: int = 15) -> None:
+    def set_next_counter_value(self, main_table: Dict[str, Any], desired_next: int, block_size: int = 5) -> None:
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         ws_cnt = self._ensure_counter_sheet(sh)
         existing_rows = ws_cnt.get("A2:A", value_render_option="FORMATTED_VALUE") or []
@@ -2086,7 +2086,7 @@ class SheetsClient:
                 if rem_vals:
                     rem_snap = self._parse_catalogs_rows(rem_vals)
                     if rem_snap:
-                        cache_db.apply_remote_catalog_snapshot(rem_snap)
+                        cache_db.apply_remote_catalog_snapshot(rem_snap, prefer_local=True)
             except Exception as exc:
                 _LOG.warning("Не удалось слить _Справочники перед выгрузкой: %s", exc)
 

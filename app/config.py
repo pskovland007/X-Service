@@ -79,8 +79,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     ],
     "price_password": "1234",
     "reports_password": "",
+    "master_admin_password": "55555",
     "counter_start": 38082,
-    "counter_block_size": 15,
+    "counter_block_size": 5,
+    "counter_block_size_v82_migrated": False,
     "reserved_numbers": [],
     "sync_mode": "lazy",
     "sync_interval_sec": 120,
@@ -302,6 +304,12 @@ class AppConfig:
             self.data["part_brands"] = ["Ориг.", "CET", "Hi-Black"]
             changed = True
 
+        if not bool(self.data.get("counter_block_size_v82_migrated", False)):
+            if int(self.data.get("counter_block_size", 15) or 15) >= 15:
+                self.data["counter_block_size"] = 5
+            self.data["counter_block_size_v82_migrated"] = True
+            changed = True
+
         cur_cred = str(self.data.get("credentials_path", "credentials.json"))
         portable = make_portable_path(cur_cred)
         if portable != cur_cred:
@@ -344,6 +352,15 @@ class AppConfig:
                 except Exception:
                     pass
                 self.path.write_text(payload, encoding="utf-8")
+
+    def get_master_admin_password(self) -> str:
+        val = str(self.get("master_admin_password", "55555") or "").strip()
+        return val or "55555"
+
+    def set_master_admin_password(self, new_password: str, autosave: bool = True) -> None:
+        clean = str(new_password or "").strip()
+        if clean:
+            self.set("master_admin_password", clean, autosave=autosave)
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:

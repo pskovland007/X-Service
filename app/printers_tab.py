@@ -18,6 +18,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPageLayout, QPainter, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
@@ -1514,7 +1515,13 @@ class PrintersTab(QWidget):
         total_in_sheet = self.cache_db.count_printer_sheet_records(self.table_cfg["spreadsheet_id"], sheet)
         limit = 0 if (q or (sheet == self.active_year and total_in_sheet <= 3000)) else self.ARCHIVE_VIEW_LIMIT
 
-        prev_scroll = self.table_view.verticalScrollBar().value()
+        vsb = self.table_view.verticalScrollBar()
+        prev_scroll = vsb.value()
+        prev_max = vsb.maximum()
+        prev_raw_count = len(self.table_model.all_rows())
+        near_tol = 45 if self.table_view.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel else 3
+        was_at_bottom = (prev_max <= 0) or (prev_scroll >= prev_max - near_tol)
+
         prev_sel_ids = set()
         prev_cur_id = None
         prev_cur_col = 0
@@ -1544,9 +1551,8 @@ class PrintersTab(QWidget):
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
 
-
-
-        if scroll_to_bottom and rows:
+        auto_follow = was_at_bottom and (len(rows) > prev_raw_count or (not prev_sel_ids and prev_raw_count > 0))
+        if (scroll_to_bottom or auto_follow) and rows:
             QTimer.singleShot(25, self.table_view.scrollToBottom)
         elif rows and (prev_sel_ids or prev_cur_id is not None):
             from PySide6.QtCore import QItemSelectionModel

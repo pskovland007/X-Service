@@ -32,9 +32,11 @@ DEFAULT_MASTER_ADMIN_PASSWORD = "55555"
 MIN_REMOTE_UPDATE_VERSION = (0, 1, 72)
 
 
-def verify_master_admin_password(config: AppConfig, parent: Optional[QWidget] = None) -> bool:
+def verify_master_admin_password(config: AppConfig, parent: Optional[QWidget] = None, skip_prompt: bool = False) -> bool:
     """Prompts for the Master-Admin password (default: 55555)."""
-    expected = str(config.get("master_admin_password", DEFAULT_MASTER_ADMIN_PASSWORD) or DEFAULT_MASTER_ADMIN_PASSWORD).strip()
+    if skip_prompt:
+        return True
+    expected = str(config.get("master_admin_password", DEFAULT_MASTER_ADMIN_PASSWORD) or DEFAULT_MASTER_ADMIN_PASSWORD).strip() or DEFAULT_MASTER_ADMIN_PASSWORD
     pwd, ok = QInputDialog.getText(
         parent,
         "Доступ Мастер-админа",

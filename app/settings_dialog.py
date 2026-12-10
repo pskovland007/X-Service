@@ -481,6 +481,98 @@ class LocalFileEditDialog(QDialog):
         }
 
 
+class _PasswordChangeDialog(QDialog):
+    """Clean dialog for setting or changing Admin or Price/Reports password with confirmation."""
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        require_current: bool = False,
+        current_expected: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
+        self.setMinimumWidth(400)
+        self._require_current = bool(require_current)
+        self._current_expected = str(current_expected or "")
+        self._new_password = ""
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        lbl = QLabel(description)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("QLabel { color: #34495E; font-size: 9pt; background: transparent; border: none; }")
+        root.addWidget(lbl)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.ed_cur = QLineEdit()
+        self.ed_cur.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_cur.setFixedHeight(28)
+        if self._require_current:
+            form.addRow("Текущий пароль:", self.ed_cur)
+
+        self.ed_new = QLineEdit()
+        self.ed_new.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_new.setFixedHeight(28)
+        self.ed_new.setPlaceholderText("Введите новый пароль...")
+        form.addRow("Новый пароль:", self.ed_new)
+
+        self.ed_rep = QLineEdit()
+        self.ed_rep.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_rep.setFixedHeight(28)
+        self.ed_rep.setPlaceholderText("Повторите новый пароль...")
+        form.addRow("Подтверждение:", self.ed_rep)
+
+        self.chk_show = QCheckBox("Показать символы")
+        self.chk_show.toggled.connect(self._toggle_echo)
+        form.addRow("", self.chk_show)
+        root.addLayout(form)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.button(QDialogButtonBox.StandardButton.Ok).setText("Сохранить пароль")
+        btns.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        btns.accepted.connect(self._validate)
+        btns.rejected.connect(self.reject)
+        root.addWidget(btns)
+
+    def _toggle_echo(self, show: bool) -> None:
+        mode = QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+        self.ed_cur.setEchoMode(mode)
+        self.ed_new.setEchoMode(mode)
+        self.ed_rep.setEchoMode(mode)
+
+    def _validate(self) -> None:
+        if self._require_current:
+            if self.ed_cur.text().strip() != self._current_expected:
+                QMessageBox.warning(self, "Проверка", "Текущий пароль введён неверно.")
+                self.ed_cur.setFocus()
+                self.ed_cur.selectAll()
+                return
+        p1 = self.ed_new.text().strip()
+        p2 = self.ed_rep.text().strip()
+        if len(p1) < 3:
+            QMessageBox.warning(self, "Проверка", "Пароль должен содержать не менее 3 символов.")
+            self.ed_new.setFocus()
+            return
+        if p1 != p2:
+            QMessageBox.warning(self, "Проверка", "Введённые пароли не совпадают.")
+            self.ed_rep.setFocus()
+            self.ed_rep.selectAll()
+            return
+        self._new_password = p1
+        self.accept()
+
+    def new_password(self) -> str:
+        return self._new_password
+
+
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
@@ -537,6 +629,7 @@ class SettingsDialog(QDialog):
             "Таблицы",
             "Справочники",
             "Бэкап",
+            "Администрирование",
         ]
         for idx, title in enumerate(nav_titles):
             btn = QPushButton(title)
@@ -594,11 +687,7 @@ class SettingsDialog(QDialog):
             "и очистит чужой запас номеров, сохранив все Google Таблицы и настройки."
         )
         self.btn_new_pc_profile.clicked.connect(self._reset_pc_profile_now)
-        self.btn_user_admin = QPushButton("Пользователи (Мастер-админ)")
-        self.btn_user_admin.setToolTip("Просмотр, редактирование и удаление профилей пользователей (требуется пароль Мастер-админа)")
-        self.btn_user_admin.clicked.connect(self.open_user_admin_requested.emit)
         prof_row.addWidget(self.pc_profile_lbl, 1)
-        prof_row.addWidget(self.btn_user_admin)
         prof_row.addWidget(self.btn_new_pc_profile)
         form.addRow("Профиль ПК (сеть):", prof_row)
 
@@ -644,15 +733,7 @@ class SettingsDialog(QDialog):
         sheets_row.addStretch(1)
         form.addRow("Активные листы:", sheets_row)
 
-        self.chk_auto_2027 = QCheckBox(
-            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи, принтеры и компьютеры)"
-        )
-        self.chk_auto_2027.setToolTip(
-            "До Нового года записи идут в указанные выше листы (например, 2023 и Принтеры), "
-            "а 1 января 2027 программа сама создаст лист «2027» в обеих таблицах и переведёт прежние листы в архив."
-        )
-        self.chk_auto_2027.setChecked(bool(config.get("auto_rollover_2027", True)))
-        form.addRow("Автопереход года:", self.chk_auto_2027)
+
 
         sync_row = QHBoxLayout()
         sync_row.setSpacing(8)
@@ -711,46 +792,18 @@ class SettingsDialog(QDialog):
         ui_scale_row.addWidget(btn_scale_reset)
         form.addRow("Масштаб интерфейса:", ui_scale_row)
 
-        # Local reserved numbers + '+15 в запас' button!
+        # Local reserved numbers + dynamic '+N в запас' button!
         res_row = QHBoxLayout()
         res_row.setSpacing(8)
         self.reserve_lbl = QLabel()
         self._refresh_reserve_label()
-        self.btn_reserve_more = QPushButton("+15 в запас")
-        self.btn_reserve_more.setToolTip("Заранее забронировать ещё 15 уникальных номеров в Google для большой партии")
+        _cur_bs = max(1, int(config.get("counter_block_size", 5) or 5))
+        self.btn_reserve_more = QPushButton(f"+{_cur_bs} в запас")
+        self.btn_reserve_more.setToolTip(f"Заранее забронировать ещё {_cur_bs} уникальных номеров в Google для этого ПК")
         self.btn_reserve_more.clicked.connect(self._reserve_extra_block_now)
         res_row.addWidget(self.reserve_lbl, 1)
         res_row.addWidget(self.btn_reserve_more)
         form.addRow("Локальный запас №:", res_row)
-
-        counter_row = QHBoxLayout()
-        self.counter_spin = QSpinBox()
-        self.counter_spin.setRange(1, 9_999_999)
-        self.counter_spin.setValue(int(config.get("counter_start", 38082)))
-        self.counter_spin.setMaximumWidth(150)
-        btn_apply_counter = QPushButton("Задать стартовый № в Google")
-        btn_apply_counter.clicked.connect(self._push_counter)
-        counter_row.addWidget(self.counter_spin)
-        counter_row.addWidget(btn_apply_counter)
-        counter_row.addStretch()
-        form.addRow("Следующий блок № с:", counter_row)
-
-        self._is_admin_settings = bool(config.get("user_is_admin", False))
-        self.pwd_edit = QLineEdit(str(config.get("price_password", "1234")))
-        self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pwd_edit.setMaximumWidth(180)
-        if self._is_admin_settings:
-            pwd_row = QHBoxLayout()
-            chk_show_pwd = QCheckBox("Показать")
-            chk_show_pwd.toggled.connect(
-                lambda checked: self.pwd_edit.setEchoMode(
-                    QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
-                )
-            )
-            pwd_row.addWidget(self.pwd_edit)
-            pwd_row.addWidget(chk_show_pwd)
-            pwd_row.addStretch()
-            form.addRow("Пароль админа / прайса:", pwd_row)
 
         self.chk_autostart = QCheckBox("Запускать Х-Сервис в свёрнутом виде при входе в Windows")
         self.chk_autostart.setToolTip(
@@ -1317,6 +1370,179 @@ class SettingsDialog(QDialog):
 
         self._pages.addWidget(_wrap_scroll(tab_bkp))
 
+        # ==================== Page 5: Администрирование (защищено админ-паролем) ====================
+        self._admin_gate_stack = QStackedWidget()
+
+        lock_page = QWidget()
+        lock_page.setObjectName("SetAdminLockPage")
+        lock_page.setStyleSheet("QWidget#SetAdminLockPage { background: transparent; }")
+        lp_lay = QVBoxLayout(lock_page)
+        lp_lay.setContentsMargins(20, 20, 20, 20)
+        lp_lay.addStretch(1)
+
+        lock_card = QFrame()
+        lock_card.setObjectName("AdminLockCard")
+        lock_card.setMaximumWidth(460)
+        lock_card.setStyleSheet(
+            "QFrame#AdminLockCard { background-color: #F8FAFB; border: 1.5px solid #CFD8DC; border-radius: 10px; }"
+        )
+        lc_lay = QVBoxLayout(lock_card)
+        lc_lay.setContentsMargins(22, 18, 22, 18)
+        lc_lay.setSpacing(10)
+
+        lc_title = QLabel("🔒 Раздел «Администрирование»")
+        lc_title.setStyleSheet("QLabel { font-size: 11.5pt; font-weight: 700; color: #1B4F72; background: transparent; border: none; }")
+        lc_desc = QLabel(
+            "Здесь находятся системные параметры офиса:<br>"
+            "• управление пользователями (Мастер-админ) и удалёнными обновлениями;<br>"
+            "• автопереход на лист «2027» в начале года;<br>"
+            "• задание стартового номера картриджей в Google и размер пачки бронирования;<br>"
+            "• настройка пароля администратора и пароля Прайса / Отчётов."
+        )
+        lc_desc.setWordWrap(True)
+        lc_desc.setStyleSheet("QLabel { color: #566573; font-size: 9pt; background: transparent; border: none; }")
+
+        lp_in_row = QHBoxLayout()
+        lp_in_row.setSpacing(8)
+        self.admin_unlock_edit = QLineEdit()
+        self.admin_unlock_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.admin_unlock_edit.setFixedHeight(30)
+        self.admin_unlock_edit.setPlaceholderText("Введите пароль администратора...")
+        self.admin_unlock_edit.returnPressed.connect(self._unlock_admin_tab)
+        btn_admin_unlock = QPushButton("Разблокировать")
+        btn_admin_unlock.setObjectName("PrimaryBtn")
+        btn_admin_unlock.setFixedHeight(30)
+        btn_admin_unlock.clicked.connect(self._unlock_admin_tab)
+        lp_in_row.addWidget(self.admin_unlock_edit, 1)
+        lp_in_row.addWidget(btn_admin_unlock)
+
+        self.admin_unlock_err_lbl = QLabel("")
+        self.admin_unlock_err_lbl.setStyleSheet("QLabel { color: #C0392B; font-size: 8.8pt; background: transparent; border: none; }")
+        self.admin_unlock_err_lbl.setVisible(False)
+
+        lc_lay.addWidget(lc_title)
+        lc_lay.addWidget(lc_desc)
+        lc_lay.addSpacing(4)
+        lc_lay.addLayout(lp_in_row)
+        lc_lay.addWidget(self.admin_unlock_err_lbl)
+
+        lp_center = QHBoxLayout()
+        lp_center.addStretch(1)
+        lp_center.addWidget(lock_card)
+        lp_center.addStretch(1)
+        lp_lay.addLayout(lp_center)
+        lp_lay.addStretch(1)
+        self._admin_gate_stack.addWidget(lock_page)
+
+        tab_admin = QWidget()
+        tab_admin.setObjectName("SetPageAdmin")
+        tab_admin.setStyleSheet("QWidget#SetPageAdmin { background: transparent; }")
+        ta_lay = QVBoxLayout(tab_admin)
+        ta_lay.setContentsMargins(8, 6, 8, 6)
+        ta_lay.setSpacing(10)
+
+        adm_top = QHBoxLayout()
+        adm_top_lbl = QLabel("<b>Режим администратора разблокирован</b> — изменения сохранятся при нажатии «Сохранить».")
+        adm_top_lbl.setStyleSheet("QLabel { color: #145A32; font-size: 9pt; background: transparent; border: none; }")
+        btn_lock_admin = QPushButton("Заблокировать раздел")
+        btn_lock_admin.setFixedHeight(26)
+        btn_lock_admin.clicked.connect(self._lock_admin_tab)
+        adm_top.addWidget(adm_top_lbl, 1)
+        adm_top.addWidget(btn_lock_admin)
+        ta_lay.addLayout(adm_top)
+
+        adm_users_box = QGroupBox("Пользователи и управление рабочими местами (Мастер-админ)")
+        au_lay = QHBoxLayout(adm_users_box)
+        au_lay.setSpacing(10)
+        au_desc = QLabel(
+            "Просмотр всех ПК офиса, версий программы, редактирование и удаление дублей профилей, "
+            "а также удалённая рассылка обновлений по локальной сети."
+        )
+        au_desc.setWordWrap(True)
+        au_desc.setStyleSheet("QLabel { color: #566573; font-size: 8.8pt; background: transparent; border: none; }")
+        self.btn_user_admin = QPushButton("Открыть Мастер-админ...")
+        self.btn_user_admin.setObjectName("PrimaryBtn")
+        self.btn_user_admin.setFixedHeight(30)
+        self.btn_user_admin.clicked.connect(self.open_user_admin_requested.emit)
+        au_lay.addWidget(au_desc, 1)
+        au_lay.addWidget(self.btn_user_admin)
+        ta_lay.addWidget(adm_users_box)
+
+        adm_num_box = QGroupBox("Нумерация картриджей и переход на новый год")
+        an_form = QFormLayout(adm_num_box)
+        an_form.setSpacing(9)
+
+        self.chk_auto_2027 = QCheckBox(
+            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи, принтеры и компьютеры)"
+        )
+        self.chk_auto_2027.setToolTip(
+            "До Нового года записи идут в текущие активные листы (например, 2023 и Принтеры), "
+            "а 1 января 2027 программа сама создаст лист «2027» и переведёт прежние листы в архив."
+        )
+        self.chk_auto_2027.setChecked(bool(config.get("auto_rollover_2027", True)))
+        an_form.addRow("Автопереход года:", self.chk_auto_2027)
+
+        counter_row = QHBoxLayout()
+        counter_row.setSpacing(8)
+        self.counter_spin = QSpinBox()
+        self.counter_spin.setRange(1, 9_999_999)
+        self.counter_spin.setValue(int(config.get("counter_start", 38082)))
+        self.counter_spin.setMaximumWidth(150)
+        btn_apply_counter = QPushButton("Задать стартовый № в Google")
+        btn_apply_counter.clicked.connect(self._push_counter)
+        counter_row.addWidget(self.counter_spin)
+        counter_row.addWidget(btn_apply_counter)
+        counter_row.addStretch(1)
+        an_form.addRow("Стартовый № картриджей:", counter_row)
+
+        bsize_row = QHBoxLayout()
+        bsize_row.setSpacing(8)
+        self.block_size_spin = QSpinBox()
+        self.block_size_spin.setRange(1, 50)
+        self.block_size_spin.setSuffix(" шт.")
+        self.block_size_spin.setValue(max(1, min(50, int(config.get("counter_block_size", 5) or 5))))
+        self.block_size_spin.setMaximumWidth(110)
+        self.block_size_spin.valueChanged.connect(self._on_block_size_changed)
+        bsize_hint = QLabel("Бронируется только при нажатии «+ Новый №» (меньше пачка — меньше разрыв между мастерами).")
+        bsize_hint.setWordWrap(True)
+        bsize_hint.setStyleSheet("QLabel { color: #566573; font-size: 8.5pt; background: transparent; border: none; }")
+        bsize_row.addWidget(self.block_size_spin)
+        bsize_row.addWidget(bsize_hint, 1)
+        an_form.addRow("Размер пачки номеров:", bsize_row)
+
+        ta_lay.addWidget(adm_num_box)
+
+        adm_pwd_box = QGroupBox("Управление паролями")
+        ap_form = QFormLayout(adm_pwd_box)
+        ap_form.setSpacing(10)
+
+        admin_pwd_row = QHBoxLayout()
+        admin_pwd_row.setSpacing(8)
+        self.lbl_admin_pwd_state = QLabel("")
+        btn_chg_admin_pwd = QPushButton("Изменить пароль администратора...")
+        btn_chg_admin_pwd.setFixedHeight(28)
+        btn_chg_admin_pwd.clicked.connect(self._change_admin_password_dialog)
+        admin_pwd_row.addWidget(self.lbl_admin_pwd_state, 1)
+        admin_pwd_row.addWidget(btn_chg_admin_pwd)
+        ap_form.addRow("Пароль администратора:", admin_pwd_row)
+
+        price_pwd_row = QHBoxLayout()
+        price_pwd_row.setSpacing(8)
+        self.lbl_price_pwd_state = QLabel("")
+        btn_chg_price_pwd = QPushButton("Задать / Изменить пароль Прайса...")
+        btn_chg_price_pwd.setFixedHeight(28)
+        btn_chg_price_pwd.clicked.connect(self._change_price_password_dialog)
+        price_pwd_row.addWidget(self.lbl_price_pwd_state, 1)
+        price_pwd_row.addWidget(btn_chg_price_pwd)
+        ap_form.addRow("Пароль Прайса / Отчётов:", price_pwd_row)
+
+        self._refresh_password_status_labels()
+        ta_lay.addWidget(adm_pwd_box)
+        ta_lay.addStretch(1)
+
+        self._admin_gate_stack.addWidget(_wrap_scroll(tab_admin))
+        self._pages.addWidget(self._admin_gate_stack)
+
         # ==================== Bottom Dialog Buttons ====================
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
@@ -1345,6 +1571,14 @@ class SettingsDialog(QDialog):
             self.masters_summary_lbl.setText((', '.join(ml[:6]) + ('...' if len(ml) > 6 else '')) or 'Не заданы')
         if idx == 3:
             self.catalog_tab.ensure_loaded()
+        if idx == 5:
+            self._admin_gate_stack.setCurrentIndex(1 if self._master_admin_unlocked else 0)
+            if not self._master_admin_unlocked:
+                self.admin_unlock_err_lbl.setVisible(False)
+                self.admin_unlock_edit.clear()
+                QTimer.singleShot(30, self.admin_unlock_edit.setFocus)
+            else:
+                self._refresh_password_status_labels()
         self._pages.setCurrentIndex(idx)
         if idx == 1:
             self.tabs_colors_table.updateGeometries()
@@ -1380,7 +1614,7 @@ class SettingsDialog(QDialog):
         try:
             self._apply_draft_to_config(save=False)
             self.sheets.reset_client()
-            b_size = int(self.config.get("counter_block_size", 15))
+            b_size = max(1, int(self.block_size_spin.value() if hasattr(self, "block_size_spin") else (self.config.get("counter_block_size", 5) or 5)))
             master = str(self.config.get_user_profile().get("user_name") or self.config.get("current_master") or "Костя")
             s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
             self.config.add_reserved_block(s_num, e_num)
@@ -1649,6 +1883,82 @@ class SettingsDialog(QDialog):
             self.email_label.setText("Файл credentials.json пока не найден или повреждён.")
             self.email_label.setStyleSheet("color: #B03A2E;")
 
+    def is_admin_unlocked(self) -> bool:
+        return bool(self._master_admin_unlocked)
+
+    def _unlock_admin_tab(self) -> None:
+        entered = self.admin_unlock_edit.text().strip()
+        expected = self.config.get_master_admin_password()
+        if entered != expected:
+            self.admin_unlock_err_lbl.setText("Неверный пароль администратора.")
+            self.admin_unlock_err_lbl.setVisible(True)
+            self.admin_unlock_edit.selectAll()
+            self.admin_unlock_edit.setFocus()
+            return
+        self._master_admin_unlocked = True
+        self.admin_unlock_err_lbl.setVisible(False)
+        self.admin_unlock_edit.clear()
+        self._refresh_password_status_labels()
+        self._admin_gate_stack.setCurrentIndex(1)
+
+    def _lock_admin_tab(self) -> None:
+        self._master_admin_unlocked = False
+        self.admin_unlock_edit.clear()
+        self.admin_unlock_err_lbl.setVisible(False)
+        self._admin_gate_stack.setCurrentIndex(0)
+
+    def _on_block_size_changed(self, val: int) -> None:
+        n = max(1, int(val or 5))
+        if hasattr(self, "btn_reserve_more"):
+            self.btn_reserve_more.setText(f"+{n} в запас")
+            self.btn_reserve_more.setToolTip(f"Заранее забронировать ещё {n} уникальных номеров в Google для этого ПК")
+
+    def _refresh_password_status_labels(self) -> None:
+        if not hasattr(self, "lbl_admin_pwd_state"):
+            return
+        cur_adm = self.config.get_master_admin_password()
+        if cur_adm == "55555":
+            self.lbl_admin_pwd_state.setText("<span style='color:#B9770E;'>Установлен стандартный (55555) — рекомендуем задать свой</span>")
+        else:
+            self.lbl_admin_pwd_state.setText(f"<b style='color:#145A32;'>Задан пользовательский пароль</b> ({len(cur_adm)} симв.)")
+
+        cur_pr = str(self.config.get("price_password", "1234") or "").strip()
+        if not cur_pr or cur_pr == "1234":
+            self.lbl_price_pwd_state.setText("<span style='color:#B9770E;'>Установлен стандартный (1234)</span>")
+        else:
+            self.lbl_price_pwd_state.setText(f"<b style='color:#145A32;'>Задан пользовательский пароль</b> ({len(cur_pr)} симв.)")
+
+    def _change_admin_password_dialog(self) -> None:
+        cur_adm = self.config.get_master_admin_password()
+        dlg = _PasswordChangeDialog(
+            title="Смена пароля администратора",
+            description=(
+                "Этот пароль защищает раздел «Администрирование», управление пользователями (Мастер-админ), "
+                "подключение таблиц и удаление/склейку записей в справочниках."
+            ),
+            require_current=True,
+            current_expected=cur_adm,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.config.set_master_admin_password(dlg.new_password(), autosave=True)
+            self._refresh_password_status_labels()
+            QMessageBox.information(self, "Пароль обновлён", "Новый пароль администратора успешно сохранён.")
+
+    def _change_price_password_dialog(self) -> None:
+        dlg = _PasswordChangeDialog(
+            title="Пароль Прайса и Отчётов",
+            description=(
+                "Этот пароль используется для разблокировки редактирования Прайса и доступа к разделу Отчётов."
+            ),
+            require_current=False,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.config.set("price_password", dlg.new_password(), autosave=True)
+            self._refresh_password_status_labels()
+            QMessageBox.information(self, "Пароль обновлён", "Новый пароль Прайса и Отчётов успешно сохранён.")
+
     def _ensure_master_admin_unlocked(self, action_label: str = "изменения настроек таблиц") -> bool:
         if self._master_admin_unlocked:
             return True
@@ -1660,10 +1970,13 @@ class SettingsDialog(QDialog):
         )
         if not ok:
             return False
-        if str(pwd or "").strip() != "55555":
+        if str(pwd or "").strip() != self.config.get_master_admin_password():
             QMessageBox.warning(self, "Доступ запрещён", "Неверный пароль главного администратора.")
             return False
         self._master_admin_unlocked = True
+        if hasattr(self, "_admin_gate_stack"):
+            self._admin_gate_stack.setCurrentIndex(1)
+            self._refresh_password_status_labels()
         return True
 
     def _refresh_system_table_label(self) -> None:
@@ -2075,7 +2388,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Нет таблицы", "Сначала добавьте хотя бы одну Google Таблицу.")
             return
         val = self.counter_spin.value()
-        block_size = int(self.config.get("counter_block_size", 15))
+        block_size = max(1, int(self.block_size_spin.value() if hasattr(self, "block_size_spin") else (self.config.get("counter_block_size", 5) or 5)))
         try:
             self.sheets.set_next_counter_value(main_tbl, val, block_size=block_size)
             self.reserve_lbl.setText("Запас сброшен — новый блок стартует ровно с " + str(val))
@@ -2631,8 +2944,7 @@ class SettingsDialog(QDialog):
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)
         self.config.set("ui_scale_pct", clamp_ui_scale_pct(int(self.ui_scale_spin.value())), autosave=False)
         self.config.set("counter_start", int(self.counter_spin.value()), autosave=False)
-        if self._is_admin_settings:
-            self.config.set("price_password", self.pwd_edit.text().strip() or "1234", autosave=False)
+        self.config.set("counter_block_size", max(1, int(self.block_size_spin.value())), autosave=False)
         want_autostart = bool(self.chk_autostart.isChecked())
         self.config.set("autostart_windows", want_autostart, autosave=False)
         self.config.set("minimize_to_tray", bool(self.chk_min_to_tray.isChecked()), autosave=False)

@@ -208,6 +208,19 @@ class GlobalSearchModel(QAbstractTableModel):
     def is_new_day_row(self, row: int) -> bool:
         return False
 
+    def client_batch_row_indices(self, row: int) -> List[int]:
+        """Returns all consecutive data row indices belonging to the same client batch on that day/sheet."""
+        n = len(self._rows)
+        if not (0 <= row < n) or len(self._meta) != n or self.is_day_header_row(row):
+            return []
+        start = row
+        while start > 0 and not self.is_day_header_row(start - 1) and not self._meta[start].get("is_new_client", True):
+            start -= 1
+        end = row
+        while end + 1 < n and not self.is_day_header_row(end + 1) and not self._meta[end + 1].get("is_new_client", True):
+            end += 1
+        return list(range(start, end + 1))
+
     def all_rows(self) -> List[Dict[str, Any]]:
         return list(self._raw_rows)
 
@@ -469,15 +482,7 @@ class SyncWorker(QThread):
                     except Exception:
                         pass
 
-                if len(self.config.get_reserved_numbers()) < 10:
-                    try:
-                        self.progress.emit("Бронирование локального запаса номеров...")
-                        b_size = int(self.config.get("counter_block_size", 15))
-                        master = str(self.config.get("current_master", "Костя"))
-                        s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
-                        self.config.add_reserved_block(s_num, e_num)
-                    except Exception:
-                        pass
+                # Auto-reservation disabled on background sync so non-cartridge PCs never burn number ranges!
 
             synced_ids = set()
             sync_errors: List[str] = []
@@ -549,7 +554,7 @@ class ReserveNumbersWorker(QThread):
             main_tbl = self.config.get_main_table()
             if not main_tbl:
                 return
-            b_size = int(self.config.get("counter_block_size", 15))
+            b_size = max(1, int(self.config.get("counter_block_size", 5) or 5))
             master = str(self.config.get("current_master", "Костя"))
             s_num, e_num = self.sheets.reserve_number_block(main_tbl, master=master, block_size=b_size)
             self.config.add_reserved_block(s_num, e_num)
@@ -1571,17 +1576,25 @@ class MainWindow(QMainWindow):
             gx_raw = int(geom["x"]) if "x" in geom else None
             gy_raw = int(geom["y"]) if "y" in geom else None
             avail = self._find_screen_avail_for_point(gx_raw, gy_raw)
+            frame_w = 20
+            frame_h = 52
             w = max(min_w, int(geom["width"]))
             h = max(min_h, int(geom["height"]))
             if avail is not None:
-                w = min(w, avail.width())
-                h = min(h, avail.height())
+                max_w = max(min_w, avail.width() - frame_w)
+                max_h = max(min_h, avail.height() - frame_h)
+                w = min(w, max_w)
+                h = min(h, max_h)
             dlg.resize(w, h)
             if gx_raw is not None and gy_raw is not None:
                 gx, gy = gx_raw, gy_raw
                 if avail is not None:
-                    gx = max(avail.left(), min(gx, avail.right() - min(w, avail.width()) + 1))
-                    gy = max(avail.top(), min(gy, avail.bottom() - min(h, avail.height()) + 1))
+                    min_x = avail.left() + 6
+                    max_x = max(min_x, avail.right() - w - 10)
+                    min_y = avail.top() + 30
+                    max_y = max(min_y, avail.bottom() - h - 12)
+                    gx = max(min_x, min(gx, max_x))
+                    gy = max(min_y, min(gy, max_y))
                 dlg.move(gx, gy)
             if geom.get("maximized"):
                 dlg.setWindowState(Qt.WindowState.WindowMaximized)
@@ -1875,6 +1888,15 @@ class MainWindow(QMainWindow):
                 border-top-right-radius: 5px;
                 border-right: none;
             }}
+            QPushButton#BillGreenBtn {{
+                background-color: #EAFAF1;
+                color: #145A32;
+                border: 1px solid #82E0AA;
+                font-weight: 600;
+            }}
+            QPushButton#BillGreenBtn:hover {{
+                background-color: #D4EFDF;
+            }}
             """
         )
         lay = QVBoxLayout(page)
@@ -1909,6 +1931,16 @@ class MainWindow(QMainWindow):
         self.chk_only_comments.setToolTip("Показать только записи с комментарием (!)")
         self.chk_only_comments.toggled.connect(self._run_search)
 
+        self.btn_search_bill = QPushButton("Счёт")
+        self.btn_search_bill.setObjectName("BillGreenBtn")
+        self.btn_search_bill.setFixedHeight(28)
+        self.btn_search_bill.setToolTip("Отметить выделенные строки (весь блок клиента) как «Счёт выставлен» (#92D050)")
+        self.btn_search_bill.clicked.connect(lambda: self._mark_search_selected_billed(True))
+
+        self.btn_search_unbill = QPushButton("Снять счёт")
+        self.btn_search_unbill.setFixedHeight(28)
+        self.btn_search_unbill.clicked.connect(lambda: self._mark_search_selected_billed(False))
+
         btn_info = QPushButton("ℹ Инфо")
         btn_info.setFixedHeight(28)
         btn_info.clicked.connect(self._open_selected_search_info)
@@ -1927,6 +1959,8 @@ class MainWindow(QMainWindow):
         self.btn_search_table_settings = make_toolbar_gear_button(self)
         self.btn_search_table_settings.clicked.connect(self._open_search_table_settings)
 
+        search_row.addWidget(self.btn_search_bill)
+        search_row.addWidget(self.btn_search_unbill)
         search_row.addWidget(btn_info)
         search_row.addWidget(btn_print)
         search_row.addWidget(self.btn_search_table_settings)
@@ -1953,6 +1987,8 @@ class MainWindow(QMainWindow):
         self.search_table.setItemDelegate(self.search_delegate)
         self.search_table.clicked.connect(self._on_search_cell_clicked)
         self.search_table.doubleClicked.connect(self._on_search_double_click)
+        self.search_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.search_table.customContextMenuRequested.connect(self._show_search_context_menu)
         self.search_table.selectionModel().selectionChanged.connect(lambda *_: self._on_tab_selection_summary(len(self._selected_search_records()), 0))
 
         setup_persistent_header(
@@ -2384,6 +2420,26 @@ class MainWindow(QMainWindow):
     def _rebuild_tabs(self) -> None:
         prev_widget = self.pages_stack.currentWidget() if self.pages_stack.count() > 0 else None
         prev_tab_key = self._tab_key_for_widget(prev_widget) if prev_widget is not None else ""
+        saved_emp_clients: Dict[str, Tuple[str, bool]] = {}
+        for _sid, _etab in self.employee_tabs.items():
+            try:
+                _cl_txt = _etab.client_box.text().strip()
+                if _cl_txt:
+                    saved_emp_clients[_sid] = (_cl_txt, bool(getattr(_etab, "_client_explicitly_chosen", False)))
+            except Exception:
+                pass
+        saved_prn_client = ""
+        if self.printers_tab is not None:
+            try:
+                saved_prn_client = self.printers_tab.client_box.text().strip()
+            except Exception:
+                pass
+        saved_comp_client = ""
+        if self.computers_tab is not None:
+            try:
+                saved_comp_client = self.computers_tab.client_box.text().strip()
+            except Exception:
+                pass
 
         self._handling_tab_move = True
         self.left_tab_bar.blockSignals(True)
@@ -2476,6 +2532,10 @@ class MainWindow(QMainWindow):
             emp_tab.status_message.connect(lambda m: self.statusBar().showMessage(m, 7000))
             emp_tab.data_changed.connect(self._on_any_data_changed)
             emp_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
+            if sid in saved_emp_clients:
+                _cl_v, _cl_exp = saved_emp_clients[sid]
+                emp_tab.client_box.setText(_cl_v)
+                emp_tab._client_explicitly_chosen = _cl_exp
             self.employee_tabs[sid] = emp_tab
             _add_left(emp_tab, tbl["name"], icon=make_color_dot_icon(pal["dot"], size=11))
 
@@ -2492,6 +2552,8 @@ class MainWindow(QMainWindow):
             self.printers_tab.data_changed.connect(self._on_printers_data_changed)
             self.printers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
             self.printers_tab.unfinished_marks_changed.connect(self._on_local_unfinished_marks_changed)
+            if saved_prn_client:
+                self.printers_tab.client_box.setText(saved_prn_client)
             _add_left(self.printers_tab, prn_tbl["name"], icon=make_color_dot_icon(p_pal["dot"], size=11))
 
         if comp_tbl and self.config.is_tab_visible("computers"):
@@ -2507,6 +2569,8 @@ class MainWindow(QMainWindow):
             self.computers_tab.data_changed.connect(self._on_computers_data_changed)
             self.computers_tab.selection_summary_changed.connect(self._on_tab_selection_summary)
             self.computers_tab.unfinished_marks_changed.connect(self._on_local_unfinished_marks_changed)
+            if saved_comp_client:
+                self.computers_tab.client_box.setText(saved_comp_client)
             _add_left(self.computers_tab, comp_tbl["name"], icon=make_color_dot_icon(c_pal["dot"], size=11))
 
         if local_files:
@@ -2752,6 +2816,15 @@ class MainWindow(QMainWindow):
                 border-top-right-radius: 5px;
                 border-right: none;
             }}
+            QPushButton#BillGreenBtn {{
+                background-color: #EAFAF1;
+                color: #145A32;
+                border: 1px solid #82E0AA;
+                font-weight: 600;
+            }}
+            QPushButton#BillGreenBtn:hover {{
+                background-color: #D4EFDF;
+            }}
             """
         )
         self.search_delegate.palette_cfg = dict(pal)
@@ -2899,10 +2972,10 @@ class MainWindow(QMainWindow):
         act_adm.triggered.connect(self._open_user_admin_dialog)
         menu.exec(btn.mapToGlobal(pos))
 
-    def _open_user_admin_dialog(self, parent_widget: Optional[QWidget] = None) -> None:
+    def _open_user_admin_dialog(self, parent_widget: Optional[QWidget] = None, skip_password: bool = False) -> None:
         host = parent_widget if isinstance(parent_widget, QWidget) else self
         from app.user_admin_dialog import UserAdminDialog, verify_master_admin_password
-        if not verify_master_admin_password(self.config, parent=host):
+        if not verify_master_admin_password(self.config, parent=host, skip_prompt=bool(skip_password)):
             return
         dlg = UserAdminDialog(
             config=self.config,
@@ -4091,7 +4164,7 @@ class MainWindow(QMainWindow):
         dlg.price_updated.connect(self._on_price_updated_from_settings)
         dlg.update_downloaded.connect(self._on_update_ready)
         dlg.update_install_requested.connect(self._install_update_from_path)
-        dlg.open_user_admin_requested.connect(lambda d=dlg: self._open_user_admin_dialog(parent_widget=d))
+        dlg.open_user_admin_requested.connect(lambda d=dlg: self._open_user_admin_dialog(parent_widget=d, skip_password=d.is_admin_unlocked()))
         dlg.broadcast_tables_requested.connect(lambda d=dlg: self._on_broadcast_tables_config(parent_dlg=d))
         self._restore_dialog_geometry(dlg, "settings_dialog_geometry", min_w=720, min_h=460)
         res = dlg.exec()
@@ -4685,6 +4758,124 @@ class MainWindow(QMainWindow):
         for tab in self.employee_tabs.values():
             tab.reload_table(scroll_to_bottom=False)
         self._start_sync(only_flush_queue=True, silent=True)
+
+    def _show_search_context_menu(self, pos: QPoint) -> None:
+        index = self.search_table.indexAt(pos)
+        if not index.isValid() or self.search_model.is_day_header_row(index.row()):
+            return
+        sm = self.search_table.selectionModel()
+        sel_rows = {i.row() for i in sm.selectedRows()} if sm else set()
+        if index.row() not in sel_rows:
+            self.search_table.selectRow(index.row())
+        recs = self._selected_search_records()
+        if not recs:
+            return
+        menu = QMenu(self)
+        act_bill = menu.addAction("Счёт (закрасить весь блок клиента)")
+        act_bill.triggered.connect(lambda: self._mark_search_selected_billed(True))
+        act_unbill = menu.addAction("Снять счёт (весь блок клиента)")
+        act_unbill.triggered.connect(lambda: self._mark_search_selected_billed(False))
+        menu.addSeparator()
+        act_info = menu.addAction("ℹ Инфо / Редактировать")
+        act_info.triggered.connect(self._open_selected_search_info)
+        menu.exec(self.search_table.viewport().mapToGlobal(pos))
+
+    def _mark_search_selected_billed(self, billed: bool) -> None:
+        sel = self.search_table.selectionModel()
+        if not sel:
+            return
+        selected_indices = sorted({idx.row() for idx in sel.selectedRows()})
+        if not selected_indices:
+            QMessageBox.information(self, "Счёт", "Выделите одну или несколько строк в таблице поиска.")
+            return
+
+        expanded_rows = set()
+        for r_idx in selected_indices:
+            for batch_r in self.search_model.client_batch_row_indices(r_idx):
+                expanded_rows.add(batch_r)
+        all_recs = [r for r in (self.search_model.row_at(i) for i in sorted(expanded_rows)) if r]
+        if not all_recs:
+            return
+
+        active_year = str(self.config.get("active_year", "2027") or "2027")
+        editable_recs = [
+            r for r in all_recs
+            if not bool(r.get("is_archive")) and str(r.get("sheet_name") or "") == active_year
+        ]
+        skipped_arch = len(all_recs) - len(editable_recs)
+        if not editable_recs:
+            QMessageBox.information(
+                self,
+                "Архивный лист",
+                "Выбранные строки находятся в архивном листе (только чтение).\n"
+                "Отмечать «Счёт» можно только для записей активного года.",
+            )
+            return
+
+        by_scope: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        for r in editable_recs:
+            k = (str(r.get("file_id") or ""), str(r.get("file_name") or ""), str(r.get("sheet_name") or active_year))
+            by_scope.setdefault(k, []).append(r)
+
+        prof = self.config.get_user_profile()
+        action_txt = "Выставил счёт" if billed else "Снял счёт"
+        audit_events: List[Dict[str, Any]] = []
+        affected_fids = set()
+
+        for (fid, fname, sh_name), recs_grp in by_scope.items():
+            rec_ids = [int(r["id"]) for r in recs_grp if int(r.get("id") or 0) > 0]
+            row_nums = [int(r["row_num"]) for r in recs_grp if int(r.get("row_num") or 0) >= 2 and not r.get("pending")]
+            if not rec_ids:
+                continue
+            self.cache_db.set_records_billed_local(rec_ids, billed)
+            self.cache_db.enqueue_op(
+                op_type="set_billed",
+                file_id=fid,
+                file_name=fname,
+                sheet_name=sh_name,
+                local_record_id=0,
+                payload={"billed": bool(billed), "record_ids": rec_ids, "row_nums": row_nums},
+            )
+            affected_fids.add(fid)
+            for r in recs_grp:
+                ev = self.cache_db.add_audit_event(
+                    file_id=fid,
+                    sheet_name=sh_name,
+                    row_num=int(r.get("row_num") or 0),
+                    record_key=make_audit_record_key(r),
+                    local_record_id=int(r.get("id") or 0),
+                    action=action_txt,
+                    user_name=prof["user_name"],
+                    user_avatar=prof["user_avatar"],
+                )
+                audit_events.append(ev)
+
+        main_tbl = self.config.get_main_table()
+        if audit_events and main_tbl:
+            self.cache_db.enqueue_op(
+                op_type="add_audit",
+                file_id=main_tbl["spreadsheet_id"],
+                file_name=main_tbl["name"],
+                sheet_name="_История",
+                local_record_id=0,
+                payload={"events": audit_events},
+            )
+
+        prev_scroll = self.search_table.verticalScrollBar().value()
+        self._run_search()
+        QTimer.singleShot(30, lambda v=prev_scroll: self.search_table.verticalScrollBar().setValue(v))
+        for fid in affected_fids:
+            tab = self.employee_tabs.get(fid)
+            if tab is not None:
+                tab.reload_table(scroll_to_bottom=False)
+        self._dirty_tabs.add("reports")
+        self._update_status_indicators()
+        self._start_sync(only_flush_queue=True, silent=True)
+        note_arch = f" (пропущено архивных: {skipped_arch})" if skipped_arch > 0 else ""
+        self.statusBar().showMessage(
+            f"{action_txt}: обработано записей — {len(editable_recs)}{note_arch}",
+            6000,
+        )
 
     def _print_search_results(self) -> None:
         rows = self._selected_search_records()

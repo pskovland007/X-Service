@@ -1638,6 +1638,41 @@ class CacheDB:
             rows.reverse()
             return rows, int(total)
 
+    def find_today_records_by_number(
+        self,
+        number: str,
+        date_str: str,
+        exclude_id: int = 0,
+    ) -> List[Dict[str, Any]]:
+        num = (number or "").strip()
+        dt = normalize_date_str(str(date_str or ""))
+        if not num or not dt:
+            return []
+        with self._connect() as conn:
+            if int(exclude_id or 0) > 0:
+                rows = conn.execute(
+                    """
+                    SELECT id, file_id, file_name, sheet_name, org, cartridge, number, work, master, date_str
+                    FROM records
+                    WHERE number = ? AND date_str = ? AND id != ?
+                    ORDER BY id DESC
+                    LIMIT 10
+                    """,
+                    (num, dt, int(exclude_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, file_id, file_name, sheet_name, org, cartridge, number, work, master, date_str
+                    FROM records
+                    WHERE number = ? AND date_str = ?
+                    ORDER BY id DESC
+                    LIMIT 10
+                    """,
+                    (num, dt),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     def find_history_by_number(self, number: str, limit: int = 30) -> List[Dict[str, Any]]:
         num = (number or "").strip()
         if not num:
@@ -1664,11 +1699,19 @@ class CacheDB:
         val = (org or "").strip()
         if not val or is_individual_client(val):
             return
+        prev_name = ""
         with self._connect() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO catalog_orgs (org, org_lower, usage_count) VALUES (?, ?, 1)",
-                (val, val.lower()),
-            )
+            row = conn.execute(
+                "SELECT org FROM catalog_orgs WHERE org_lower = ? LIMIT 1",
+                (val.lower(),),
+            ).fetchone()
+            if row is not None:
+                prev_name = str(row["org"] or "")
+            self._upsert_catalog_org_locked(conn, val, add_count=0, overwrite_case=True)
+            if prev_name and prev_name != val:
+                self._apply_catalog_renames_to_records_locked(conn, {prev_name.lower(): val}, {})
+        if prev_name and prev_name != val:
+            self.record_org_rule(rename_map={prev_name: val})
 
     def rename_org(self, old_org: str, new_org: str) -> None:
         new_clean = (new_org or "").strip()
@@ -1718,10 +1761,10 @@ class CacheDB:
                 s_clean = str(src or "").strip()
                 if not s_clean or s_clean == target:
                     continue
-                row = conn.execute("SELECT usage_count FROM catalog_orgs WHERE org = ?", (s_clean,)).fetchone()
+                row = conn.execute("SELECT usage_count FROM catalog_orgs WHERE org = ? OR org_lower = ?", (s_clean, s_clean.lower())).fetchone()
                 if row is not None:
                     total_add += int(row["usage_count"] or 0)
-                    conn.execute("DELETE FROM catalog_orgs WHERE org = ?", (s_clean,))
+                    conn.execute("DELETE FROM catalog_orgs WHERE org = ? OR (org_lower = ? AND org != ?)", (s_clean, s_clean.lower(), target))
                     merged += 1
             self._upsert_catalog_org_locked(conn, target, add_count=max(0, total_add), overwrite_case=True)
             # Also unify client name in local records so reports & statistics keep every single merged entry!
@@ -1784,7 +1827,14 @@ class CacheDB:
         val = (model or "").strip()
         if not val:
             return
+        prev_name = ""
         with self._connect() as conn:
+            row = conn.execute(
+                "SELECT model FROM catalog_models WHERE model_lower = ? LIMIT 1",
+                (val.lower(),),
+            ).fetchone()
+            if row is not None:
+                prev_name = str(row["model"] or "")
             self._upsert_catalog_model_locked(
                 conn,
                 val,
@@ -1793,6 +1843,10 @@ class CacheDB:
                 overwrite_case=True,
                 update_inkjet=True,
             )
+            if prev_name and prev_name != val:
+                self._apply_catalog_renames_to_records_locked(conn, {}, {prev_name.lower(): val})
+        if prev_name and prev_name != val:
+            self.record_model_rule(rename_map={prev_name: val})
 
     def rename_model(self, old_model: str, new_model: str, is_inkjet: bool) -> None:
         new_clean = (new_model or "").strip()
@@ -1860,14 +1914,14 @@ class CacheDB:
                 if not s_clean or s_clean == target:
                     continue
                 row = conn.execute(
-                    "SELECT is_inkjet, usage_count FROM catalog_models WHERE model = ?",
-                    (s_clean,),
+                    "SELECT is_inkjet, usage_count FROM catalog_models WHERE model = ? OR model_lower = ?",
+                    (s_clean, s_clean.lower()),
                 ).fetchone()
                 if row is not None:
                     total_add += int(row["usage_count"] or 0)
                     if ink_val is None:
                         ink_val = int(row["is_inkjet"] or 0)
-                    conn.execute("DELETE FROM catalog_models WHERE model = ?", (s_clean,))
+                    conn.execute("DELETE FROM catalog_models WHERE model = ? OR (model_lower = ? AND model != ?)", (s_clean, s_clean.lower(), target))
                     merged += 1
 
             self._upsert_catalog_model_locked(
@@ -4101,6 +4155,9 @@ class CacheDB:
                 nc = str(new_o or "").strip()
                 if ol and nc and (ol != nc.lower() or old_clean != nc):
                     ren[ol] = nc
+                    for k_ex, v_ex in list(ren.items()):
+                        if str(v_ex or "").strip().lower() in (ol, nc.lower()):
+                            ren[k_ex] = nc
                     del_set.discard(nc.lower())
             rules["deleted_orgs"] = sorted(del_set)[-2000:]
             rules["org_renames"] = ren
@@ -4121,6 +4178,9 @@ class CacheDB:
                 nc = str(new_m or "").strip()
                 if ol and nc and (ol != nc.lower() or old_clean != nc):
                     ren[ol] = nc
+                    for k_ex, v_ex in list(ren.items()):
+                        if str(v_ex or "").strip().lower() in (ol, nc.lower()):
+                            ren[k_ex] = nc
                     del_set.discard(nc.lower())
             rules["deleted_models"] = sorted(del_set)[-2000:]
             rules["model_renames"] = ren
@@ -4149,7 +4209,7 @@ class CacheDB:
             "rules": rules,
         }
 
-    def apply_remote_catalog_snapshot(self, snap: Dict[str, Any]) -> None:
+    def apply_remote_catalog_snapshot(self, snap: Dict[str, Any], prefer_local: bool = False) -> None:
         if not isinstance(snap, dict):
             return
         with self._connect() as conn:
@@ -4158,7 +4218,7 @@ class CacheDB:
 
             local_ts = float(local_rules.get("updated_ts") or 0.0)
             rem_ts = float(rem_rules.get("updated_ts") or 0.0)
-            local_newer = local_ts > rem_ts
+            local_newer = bool(prefer_local) or (local_ts > rem_ts)
 
             del_orgs = {str(x).strip().lower() for x in (local_rules.get("deleted_orgs") or []) if str(x).strip()}
             del_orgs |= {str(x).strip().lower() for x in (rem_rules.get("deleted_orgs") or []) if str(x).strip()}

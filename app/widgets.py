@@ -749,17 +749,19 @@ class StyledTableDelegate(QStyledItemDelegate):
             painter.drawLine(r.left(), r.top(), r.right(), r.top())
             painter.drawLine(r.left(), r.top() + day_gap - 1, r.right(), r.top() + day_gap - 1)
 
-        # 2. Cell background
-        if is_selected:
+        # 2. Cell background (keep billed green unmistakably visible even when row is selected!)
+        if col == self.client_col and is_billed:
+            bg_col = QColor("#74BC34") if is_selected else QColor("#92D050")
+        elif is_selected:
             bg_col = QColor(self.palette_cfg.get("selection", "#D4EFDF"))
-        elif col == self.client_col and is_billed:
-            bg_col = QColor("#92D050")
         elif client_sep == "blocks":
             bg_col = QColor(self.palette_cfg.get("card", "#F4F9FC")) if (parity % 2 == 1) else QColor("#FFFFFF")
         else:
             bg_col = QColor("#FFFFFF")
 
         painter.fillRect(content_rect, bg_col)
+        if col == self.client_col and is_billed and is_selected:
+            painter.fillRect(QRect(content_rect.left(), content_rect.top(), 4, content_rect.height()), QColor("#145A32"))
 
         # 3. Variant 3: Soft vertical rail along left edge of client column
         if client_sep == "rail" and col == self.client_col and not is_billed:
@@ -809,16 +811,21 @@ class StyledTableDelegate(QStyledItemDelegate):
             painter.drawLine(content_rect.left(), content_rect.bottom(), content_rect.right(), content_rect.bottom())
 
         # 5. Foreground content
-        text_color = (
-            QColor(self.palette_cfg.get("selection_text", "#145A32"))
-            if is_selected
-            else (opt.palette.text().color())
-        )
-        fg_data = index.data(Qt.ItemDataRole.ForegroundRole)
-        if not is_selected and isinstance(fg_data, QBrush):
-            text_color = fg_data.color()
-
-        painter.setFont(opt.font)
+        if col == self.client_col and is_billed and is_selected:
+            text_color = QColor("#0B3815")
+            sel_b_font = QFont(opt.font)
+            sel_b_font.setBold(True)
+            painter.setFont(sel_b_font)
+        else:
+            text_color = (
+                QColor(self.palette_cfg.get("selection_text", "#145A32"))
+                if is_selected
+                else (opt.palette.text().color())
+            )
+            fg_data = index.data(Qt.ItemDataRole.ForegroundRole)
+            if not is_selected and isinstance(fg_data, QBrush):
+                text_color = fg_data.color()
+            painter.setFont(opt.font)
         painter.setPen(text_color)
 
         if col == self.wear_col:

@@ -288,6 +288,7 @@ class _MergeDuplicatesDialog(QDialog):
 
         self.combo = QComboBox()
         self.combo.setEditable(True)
+        self.combo.setCompleter(None)
         self.combo.setFixedHeight(30)
         self.combo.addItems(names)
         self.combo.setStyleSheet(
@@ -540,7 +541,8 @@ class CatalogTab(QWidget):
         )
         if not ok:
             return False
-        if str(pwd or "").strip() != "55555":
+        expected_pwd = self.config.get_master_admin_password()
+        if str(pwd or "").strip() != expected_pwd:
             QMessageBox.warning(self, "Доступ запрещён", "Неверный пароль главного администратора.")
             return False
         self._master_admin_unlocked = True
@@ -1786,7 +1788,7 @@ class CatalogTab(QWidget):
 
         self._update_section_badges()
         self._populate_table()
-        if sec == "models":
+        if sec in ("models", "orgs"):
             for r_i, r_obj in enumerate(self._current_rows):
                 if r_obj["name"].lower() == new_name.lower():
                     self.table.selectRow(r_i)

@@ -18,6 +18,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPageLayout, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QDialog,
@@ -1364,6 +1365,13 @@ class ComputersTab(QWidget):
 
     def reload_table(self, scroll_to_bottom: bool = False) -> None:
         sheet = self._current_sheet_name()
+        vsb = self.table.verticalScrollBar()
+        prev_scroll = vsb.value()
+        prev_max = vsb.maximum()
+        prev_raw_count = len(self.model.all_rows())
+        near_tol = 45 if self.table.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel else 3
+        was_at_bottom = (prev_max <= 0) or (prev_scroll >= prev_max - near_tol)
+
         rows = self.cache_db.get_computer_sheet_records(
             file_id=self.table_cfg["spreadsheet_id"],
             sheet_name=sheet,
@@ -1375,8 +1383,11 @@ class ComputersTab(QWidget):
         self.model.set_rows(rows)
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
-        if scroll_to_bottom and rows:
+        auto_follow = was_at_bottom and (len(rows) > prev_raw_count or prev_raw_count > 0)
+        if (scroll_to_bottom or auto_follow) and rows:
             QTimer.singleShot(25, self.table.scrollToBottom)
+        elif not scroll_to_bottom:
+            self.table.verticalScrollBar().setValue(prev_scroll)
 
     def _on_calendar_date_selected(self, qdate: QDate) -> None:
         row_idx = self.model.find_first_row_for_qdate(qdate)

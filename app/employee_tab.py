@@ -1496,7 +1496,7 @@ class EmployeeTab(QWidget):
             )
             return None
         self.update_reserve_badge()
-        if len(self.config.get_reserved_numbers()) < 10:
+        if len(self.config.get_reserved_numbers()) < 3:
             self.request_reserve_numbers.emit()
         return num
 
@@ -1948,6 +1948,8 @@ class EmployeeTab(QWidget):
         if not work_text:
             QMessageBox.warning(self, "Проверка", "Отметьте хотя бы один вид выполненной работы.")
             return
+        if num and not self._confirm_duplicate_number_today(num, date_str):
+            return
 
         org_explicit = self._compute_org_explicit_for_new_row(org, date_str, force_continue_batch=False)
 
@@ -2030,8 +2032,14 @@ class EmployeeTab(QWidget):
         only_unb = self.chk_unbilled.isChecked()
         only_c = self.chk_only_comments.isChecked()
 
-        # Preserve selection & vertical scroll position across background syncs
-        prev_scroll = self.table_view.verticalScrollBar().value()
+        # Preserve selection & vertical scroll position; auto-follow bottom if user was already at bottom!
+        vsb = self.table_view.verticalScrollBar()
+        prev_scroll = vsb.value()
+        prev_max = vsb.maximum()
+        prev_raw_count = len(self.table_model.all_rows())
+        near_tol = 45 if self.table_view.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel else 3
+        was_at_bottom = (prev_max <= 0) or (prev_scroll >= prev_max - near_tol)
+
         prev_sel_ids = set()
         prev_cur_id = None
         prev_cur_col = 0
@@ -2062,7 +2070,8 @@ class EmployeeTab(QWidget):
         self._apply_row_heights()
         self.cal_jump_btn.set_available_dates([str(r.get("date_str") or "") for r in rows])
 
-        if scroll_to_bottom and rows:
+        auto_follow = was_at_bottom and (len(rows) > prev_raw_count or (not prev_sel_ids and prev_raw_count > 0))
+        if (scroll_to_bottom or auto_follow) and rows:
             QTimer.singleShot(25, self.table_view.scrollToBottom)
         elif rows and (prev_sel_ids or prev_cur_id is not None):
             from PySide6.QtCore import QItemSelectionModel
@@ -2140,14 +2149,55 @@ class EmployeeTab(QWidget):
         base = fresh or dict(original)
         if clean == str(base.get("number") or "").strip():
             return
+        if clean and not self._confirm_duplicate_number_today(
+            clean,
+            str(base.get("date_str") or datetime.now().strftime("%d.%m.%Y")),
+            exclude_id=int(base.get("id") or 0),
+        ):
+            return
         updated = dict(base)
         updated["number"] = clean
         self._apply_record_edit(base, updated)
 
+    def _confirm_duplicate_number_today(self, num: str, date_str: str, exclude_id: int = 0) -> bool:
+        clean = (num or "").strip()
+        if not clean:
+            return True
+        hits = self.cache_db.find_today_records_by_number(clean, date_str, exclude_id=exclude_id)
+        buf_hits = self.cache_db.find_buffer_by_number(clean)
+        if not hits and not buf_hits:
+            return True
+        lines = []
+        for h in hits[:4]:
+            org_h = FL_DISPLAY if is_individual_client(str(h.get("org") or "")) else str(h.get("org") or "—")
+            lines.append(f"• {h.get('file_name') or 'Журнал'}: {org_h} — {h.get('cartridge') or '—'} ({h.get('work') or '—'})")
+        for b in buf_hits[:2]:
+            lines.append(f"• Буфер «В работе»: {b.get('org') or '—'} — {b.get('cartridge') or '—'} ({b.get('work') or '—'})")
+        ans = QMessageBox.warning(
+            self,
+            "Повторный номер за сегодня",
+            f"Картридж с номером № {clean} уже записан сегодня ({date_str}):\n\n"
+            + "\n".join(lines)
+            + "\n\nВсё равно сохранить с этим номером?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
     def _on_row_double_click(self, index: QModelIndex) -> None:
         rec = self.table_model.row_at(index.row())
-        if rec:
-            self._open_info_for(rec)
+        if not rec:
+            return
+        if index.column() == 0 and self._is_active_sheet_selected():
+            org = str(rec.get("org") or "").strip()
+            if org:
+                disp = FL_DISPLAY if is_individual_client(org) else org
+                self.client_box.setText(disp)
+                self._client_explicitly_chosen = False
+                self.cart_box.setFocus()
+                self.status_message.emit(f"Клиент «{disp}» подставлен в шапку — продолжайте ввод картриджей")
+                return
+        self._open_info_for(rec)
 
     def _open_selected_info(self) -> None:
         recs = self._selected_records()
