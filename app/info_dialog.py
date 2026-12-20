@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -51,6 +52,7 @@ class InfoDialog(QDialog):
         audit_events: Optional[List[Dict[str, Any]]] = None,
         cache_db: Optional[CacheDB] = None,
         parent=None,
+        start_in_edit: bool = False,
     ):
         super().__init__(parent)
         self.record = dict(record)
@@ -68,7 +70,7 @@ class InfoDialog(QDialog):
 
         num_title = f"№ {record.get('number')}" if record.get("number") else "без №"
         self.setWindowTitle(f"Инфо — {record.get('cartridge') or 'Запись'} ({num_title})")
-        self.resize(630, 500)
+        self.resize(660, 520)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -77,6 +79,8 @@ class InfoDialog(QDialog):
         self.stack.addWidget(self._build_view_page())
         self.stack.addWidget(self._build_edit_page())
         root.addWidget(self.stack, 1)
+        if start_in_edit and self.can_edit:
+            self.stack.setCurrentIndex(1)
 
     def _build_view_page(self) -> QWidget:
         page = QWidget()
@@ -303,7 +307,8 @@ class InfoDialog(QDialog):
             )
             self.ed_cart.itemSelected.connect(self._on_edit_cart_selected)
         self.ed_org.setText(FL_DISPLAY if is_individual_client(org_val) else org_val)
-        self.ed_cart.setText(str(self.record.get("cartridge") or ""))
+        _cart_init = str(self.record.get("cartridge") or "").strip()
+        self.ed_cart.setText("" if _cart_init == "…" else _cart_init)
         self.ed_num = QLineEdit(str(self.record.get("number") or ""))
 
         type_row = QHBoxLayout()
@@ -363,16 +368,38 @@ class InfoDialog(QDialog):
 
         parts_frame = QFrame()
         parts_frame.setObjectName("SubPanel")
-        p_flow = FlowLayout(parts_frame, margin=6, h_spacing=10, v_spacing=4)
+        parts_frame.setStyleSheet(
+            "QFrame#SubPanel { background: #F8FBFA; border: 1px solid #D5E2DA; border-radius: 6px; }"
+        )
+        pf_lay = QVBoxLayout(parts_frame)
+        pf_lay.setContentsMargins(10, 7, 10, 8)
+        pf_lay.setSpacing(6)
+        pf_hdr = QLabel("Ремонт / замена деталей:")
+        pf_hdr.setStyleSheet(
+            "QLabel { font-size: 8.5pt; font-weight: 700; color: #145A32; background: transparent; border: none; }"
+        )
+        pf_lay.addWidget(pf_hdr)
+
+        p_grid = QGridLayout()
+        p_grid.setContentsMargins(0, 0, 0, 0)
+        p_grid.setHorizontalSpacing(14)
+        p_grid.setVerticalSpacing(6)
+        for _ci in range(3):
+            p_grid.setColumnStretch(_ci, 1)
+
         self.ed_repair_cbs: List[QCheckBox] = []
+        r_idx = 0
         for pname in list(self.config.get("repair_parts") or []):
             if str(pname).strip().lower() == "чип":
                 continue
             cb = QCheckBox(pname)
+            cb.setFixedHeight(22)
             if pname.lower() in existing_parts_low or pname.lower() in work_low:
                 cb.setChecked(True)
             self.ed_repair_cbs.append(cb)
-            p_flow.addWidget(cb)
+            p_grid.addWidget(cb, r_idx // 3, r_idx % 3)
+            r_idx += 1
+        pf_lay.addLayout(p_grid)
         l_lay.addWidget(parts_frame)
 
         # -- Inkjet works subwidget --
@@ -417,20 +444,44 @@ class InfoDialog(QDialog):
 
         i_parts_frame = QFrame()
         i_parts_frame.setObjectName("SubPanel")
-        ip_flow = FlowLayout(i_parts_frame, margin=6, h_spacing=10, v_spacing=4)
+        i_parts_frame.setStyleSheet(
+            "QFrame#SubPanel { background: #F8FBFA; border: 1px solid #D5E2DA; border-radius: 6px; }"
+        )
+        ipf_lay = QVBoxLayout(i_parts_frame)
+        ipf_lay.setContentsMargins(10, 7, 10, 8)
+        ipf_lay.setSpacing(6)
+        ipf_hdr = QLabel("Дополнительные работы (струйный):")
+        ipf_hdr.setStyleSheet(
+            "QLabel { font-size: 8.5pt; font-weight: 700; color: #1B4F72; background: transparent; border: none; }"
+        )
+        ipf_lay.addWidget(ipf_hdr)
+
+        ip_grid = QGridLayout()
+        ip_grid.setContentsMargins(0, 0, 0, 0)
+        ip_grid.setHorizontalSpacing(14)
+        ip_grid.setVerticalSpacing(6)
+        for _ci in range(3):
+            ip_grid.setColumnStretch(_ci, 1)
+
         self.ed_ink_cbs: List[QCheckBox] = []
+        ink_widgets: List[QCheckBox] = []
         for pname in list(self.config.get("inkjet_parts") or ["Промывка", "Прокачка", "Чип"]):
             cb = QCheckBox(pname)
+            cb.setFixedHeight(22)
             if pname.lower() in existing_parts_low or pname.lower() in work_low:
                 cb.setChecked(True)
             self.ed_ink_cbs.append(cb)
-            ip_flow.addWidget(cb)
+            ink_widgets.append(cb)
         self.ed_i_new = QCheckBox("Новый")
+        self.ed_i_new.setFixedHeight(22)
         self.ed_i_new.setChecked("новый" in existing_flags_low or "новый" in work_low)
         self.ed_i_writeoff = QCheckBox("Списать")
+        self.ed_i_writeoff.setFixedHeight(22)
         self.ed_i_writeoff.setChecked("списать" in existing_flags_low or "списать" in work_low)
-        ip_flow.addWidget(self.ed_i_new)
-        ip_flow.addWidget(self.ed_i_writeoff)
+        ink_widgets.extend([self.ed_i_new, self.ed_i_writeoff])
+        for idx_w, cb_w in enumerate(ink_widgets):
+            ip_grid.addWidget(cb_w, idx_w // 3, idx_w % 3)
+        ipf_lay.addLayout(ip_grid)
         i_lay.addWidget(i_parts_frame)
 
         self.ed_work_stack.addWidget(laser_w)
@@ -558,15 +609,19 @@ class InfoDialog(QDialog):
             new_details["flags"] = flags
         else:
             if self.ed_i_refill.isChecked():
-                ink_t = "оригинал" if self.ed_i_orig.isChecked() else "совместимые"
+                is_orig = self.ed_i_orig.isChecked()
+                ink_t = "оригинал" if is_orig else "совместимые"
                 new_details["refill"] = True
                 new_details["ink_type"] = ink_t
                 if self.ed_i_ml_chk.isChecked():
                     ml = int(self.ed_i_ml_spin.value())
                     new_details["ink_ml"] = ml
-                    work_parts.append(f"Заправка ({ink_t}, {ml} мл)")
+                    if is_orig:
+                        work_parts.append(f"Заправка (оригинал, {ml} мл)")
+                    else:
+                        work_parts.append(f"Заправка ({ml} мл)")
                 else:
-                    work_parts.append(f"Заправка ({ink_t})")
+                    work_parts.append("Заправка (оригинал)" if is_orig else "Заправка")
             parts = [cb.text() for cb in self.ed_ink_cbs if cb.isChecked()]
             work_parts.extend(parts)
             new_details["parts"] = parts

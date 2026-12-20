@@ -36,19 +36,28 @@ def make_tech_mark_key(scope: str, file_id: str, sheet_name: str, row_num: int) 
     return f"{sc}|{fid}|{sh}|{rn}"
 
 
-def is_valid_calendar_date_str(s: str, min_year: int = 1995, max_year: int = 2100) -> bool:
+def is_valid_calendar_date_str(
+    s: str,
+    min_year: int = 1995,
+    max_year: Optional[int] = None,
+    max_future_days: int = 45,
+) -> bool:
     txt = str(s or "").strip()
     m = _STRICT_DMY_RE.match(txt)
     if not m:
         return False
     d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if not (min_year <= y <= max_year):
+    now_dt = datetime.now()
+    eff_max_year = int(max_year) if max_year is not None else (now_dt.year + 1)
+    if not (min_year <= y <= eff_max_year):
         return False
     try:
-        datetime(y, mo, d)
-        return True
+        parsed_dt = datetime(y, mo, d)
     except ValueError:
         return False
+    if max_future_days >= 0 and parsed_dt > (now_dt + timedelta(days=int(max_future_days))):
+        return False
+    return True
 
 
 def sanitize_date_str(raw: str, slash_order: str = "auto") -> str:
@@ -530,14 +539,17 @@ class CacheDB:
 
     def _cleanup_corrupt_dates_once_locked(self, conn: sqlite3.Connection) -> None:
         """
-        One-time migration on existing cache.db:
+        One-time migration (v2) on existing cache.db:
           - Repairs typo dates ('25.09,2026', '27..03.2020', '2708.2025', '29,05.2020')
-          - Replaces text notes in date column ('напоминалка', 'рек новые', 'еэс') and bad years ('2926')
-            with the nearest preceding valid date on the same sheet.
+          - Replaces text notes and future-year typos ('2029', '2926') with the nearest preceding valid date.
         """
-        flag = conn.execute("SELECT meta_value FROM app_meta WHERE meta_key = 'dates_cleaned_v1'").fetchone()
+        flag = conn.execute("SELECT meta_value FROM app_meta WHERE meta_key = 'dates_cleaned_v2'").fetchone()
         if flag is not None and str(flag["meta_value"] or "") == "1":
             return
+
+        now_dt = datetime.now()
+        max_y = now_dt.year + 1
+        cutoff_iso = (now_dt + timedelta(days=45)).strftime("%Y-%m-%d")
 
         for tbl in ("records", "printer_records", "computer_records"):
             bad_sheets = conn.execute(
@@ -550,11 +562,13 @@ class CacheDB:
                     AND substr(date_str, 7, 4) GLOB '[0-9][0-9][0-9][0-9]'
                     AND substr(date_str, 4, 2) GLOB '[0-9][0-9]'
                     AND substr(date_str, 1, 2) GLOB '[0-9][0-9]'
-                    AND CAST(substr(date_str, 7, 4) AS INTEGER) BETWEEN 1995 AND 2100
+                    AND CAST(substr(date_str, 7, 4) AS INTEGER) BETWEEN 1995 AND ?
                     AND CAST(substr(date_str, 4, 2) AS INTEGER) BETWEEN 1 AND 12
                     AND CAST(substr(date_str, 1, 2) AS INTEGER) BETWEEN 1 AND 31
+                    AND (substr(date_str, 7, 4) || '-' || substr(date_str, 4, 2) || '-' || substr(date_str, 1, 2)) <= ?
                 )
-                """
+                """,
+                (max_y, cutoff_iso),
             ).fetchall()
             for bs in bad_sheets:
                 fid = bs["file_id"]
@@ -581,7 +595,7 @@ class CacheDB:
                     conn.executemany(f"UPDATE {tbl} SET date_str = ? WHERE id = ?", to_fix)
 
         conn.execute(
-            "INSERT INTO app_meta (meta_key, meta_value) VALUES ('dates_cleaned_v1', '1') "
+            "INSERT INTO app_meta (meta_key, meta_value) VALUES ('dates_cleaned_v2', '1') "
             "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '1'"
         )
 
@@ -982,7 +996,7 @@ class CacheDB:
             )
             if org and not is_individual_client(org) and org.lower() not in del_orgs:
                 org_counts[org] += 1
-            if cart and cart.lower() not in del_models:
+            if cart and cart != "…" and cart.lower() not in del_models:
                 model_counts[cart] += 1
                 if r.get("is_inkjet") is True:
                     model_inkjet[cart] = 1
@@ -1003,12 +1017,12 @@ class CacheDB:
                 ).fetchall()
             }
             for op_row in conn.execute(
-                "SELECT op_type, payload_json FROM pending_ops WHERE file_id = ? AND sheet_name = ? AND op_type IN ('edit_record', 'delete_record')",
+                "SELECT op_type, payload_json FROM pending_ops WHERE file_id = ? AND sheet_name = ? AND op_type IN ('edit_record', 'delete_record', 'insert_record_at')",
                 (file_id, sheet_name),
             ).fetchall():
                 try:
                     pl = json.loads(op_row["payload_json"] or "{}")
-                    rn = int(pl.get("row_num") or 0)
+                    rn = int(pl.get("row_num") or pl.get("insert_row_num") or 0)
                     if rn >= 2:
                         protected_rows.add(rn)
                 except Exception:
@@ -1151,9 +1165,153 @@ class CacheDB:
 
             if org and not is_individual_client(org):
                 self._upsert_catalog_org_locked(conn, org, add_count=1, overwrite_case=False)
-            if cart:
+            if cart and cart != "…":
                 self._upsert_catalog_model_locked(conn, cart, is_inkjet=is_inkjet, add_count=1, overwrite_case=False, update_inkjet=True)
             return local_id
+
+    def insert_local_record_at_row(
+        self,
+        rec: Dict[str, Any],
+        insert_row_num: int,
+        pending: bool = True,
+    ) -> int:
+        target_rn = max(2, int(insert_row_num or 2))
+        file_id = str(rec["file_id"])
+        sheet_name = str(rec["sheet_name"])
+        org = str(rec.get("org", "")).strip()
+        org_exp = rec.get("org_explicit", 0)
+        if isinstance(org_exp, bool):
+            org_exp = 1 if org_exp else 0
+        else:
+            org_exp = int(org_exp) if org_exp in (-1, 0, 1) else 0
+
+        cart = str(rec.get("cartridge", "")).strip()
+        num = str(rec.get("number", "")).strip()
+        work = str(rec.get("work", "")).strip()
+        master = str(rec.get("master", "")).strip()
+        date_str = normalize_date_str(str(rec.get("date_str", "")))
+        wear = int(rec.get("wear") or 0)
+        comment = str(rec.get("comment", "")).strip()
+        billed = 1 if rec.get("billed") else 0
+        details_json = str(rec.get("details_json", "")).strip()
+        is_inkjet = 1 if rec.get("is_inkjet") else 0
+
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE records SET row_num = row_num + 1 WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
+                (file_id, sheet_name, target_rn),
+            )
+            conn.execute(
+                "UPDATE record_audit SET row_num = row_num + 1 WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
+                (file_id, sheet_name, target_rn),
+            )
+            for op_row in conn.execute(
+                """
+                SELECT id, op_type, payload_json FROM pending_ops
+                WHERE file_id = ? AND sheet_name = ?
+                  AND op_type IN ('edit_record', 'delete_record', 'insert_record_at', 'set_billed')
+                """,
+                (file_id, sheet_name),
+            ).fetchall():
+                try:
+                    pl = json.loads(op_row["payload_json"] or "{}")
+                except Exception:
+                    continue
+                changed = False
+                for key_rn in ("row_num", "insert_row_num"):
+                    if key_rn in pl and int(pl.get(key_rn) or 0) >= target_rn:
+                        pl[key_rn] = int(pl[key_rn]) + 1
+                        changed = True
+                if isinstance(pl.get("row_nums"), list):
+                    new_rns = [
+                        (int(x) + 1 if int(x) >= target_rn else int(x))
+                        for x in pl["row_nums"]
+                    ]
+                    if new_rns != pl["row_nums"]:
+                        pl["row_nums"] = new_rns
+                        changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE pending_ops SET payload_json = ? WHERE id = ?",
+                        (json.dumps(pl, ensure_ascii=False), int(op_row["id"])),
+                    )
+
+            cur = conn.execute(
+                """
+                INSERT INTO records (
+                    file_id, file_name, sheet_name, row_num, is_archive,
+                    org, org_lower, org_explicit, cartridge, cartridge_lower, number,
+                    work, work_lower, master, date_str, wear,
+                    comment, comment_lower, billed, details_json, pending
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    file_id,
+                    rec["file_name"],
+                    sheet_name,
+                    target_rn,
+                    org,
+                    org.lower(),
+                    org_exp,
+                    cart,
+                    cart.lower(),
+                    num,
+                    work,
+                    work.lower(),
+                    master,
+                    date_str,
+                    wear,
+                    comment,
+                    comment.lower(),
+                    billed,
+                    details_json,
+                    1 if pending else 0,
+                ),
+            )
+            local_id = int(cur.lastrowid)
+            if cart and cart != "…":
+                self._upsert_catalog_model_locked(
+                    conn, cart, is_inkjet=is_inkjet, add_count=1, overwrite_case=False, update_inkjet=True
+                )
+            return local_id
+
+    def get_synced_matching_row_nums(
+        self,
+        file_id: str,
+        sheet_name: str,
+        date_str: str,
+        org: str,
+        cartridge: str,
+        number: str = "",
+        master: str = "",
+    ) -> set:
+        dt = normalize_date_str(str(date_str or ""))
+        cart_l = str(cartridge or "").strip().lower()
+        num_s = str(number or "").strip()
+        ms_l = str(master or "").strip().lower()
+        want_fl = is_individual_client(org)
+        org_l = str(org or "").strip().lower()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT row_num, org, master FROM records
+                WHERE file_id = ? AND sheet_name = ? AND pending = 0 AND row_num >= 2
+                  AND date_str = ? AND cartridge_lower = ? AND number = ?
+                """,
+                (str(file_id or ""), str(sheet_name or ""), dt, cart_l, num_s),
+            ).fetchall()
+        matched = set()
+        for r in rows:
+            r_org = str(r["org"] or "").strip()
+            if want_fl:
+                if not is_individual_client(r_org):
+                    continue
+            elif r_org.lower() != org_l:
+                continue
+            if ms_l and str(r["master"] or "").strip().lower() != ms_l:
+                continue
+            matched.add(int(r["row_num"]))
+        return matched
 
     def mark_record_synced(
         self,
@@ -1229,7 +1387,16 @@ class CacheDB:
         if not rec:
             return None
         with self._connect() as conn:
+            had_pending_insert = conn.execute(
+                "SELECT 1 FROM pending_ops WHERE local_record_id = ? AND op_type = 'insert_record_at' LIMIT 1",
+                (int(record_id),),
+            ).fetchone()
             conn.execute("DELETE FROM records WHERE id = ?", (record_id,))
+            if had_pending_insert and int(rec.get("row_num") or 0) >= 2:
+                conn.execute(
+                    "UPDATE records SET row_num = row_num - 1 WHERE file_id = ? AND sheet_name = ? AND row_num > ?",
+                    (rec["file_id"], rec["sheet_name"], int(rec["row_num"])),
+                )
         return rec
 
     def update_record_local(self, record_id: int, updates: Dict[str, Any]) -> int:
@@ -1351,14 +1518,26 @@ class CacheDB:
             return False
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id FROM pending_ops WHERE local_record_id = ? AND op_type = 'add_record' ORDER BY id DESC LIMIT 1",
+                """
+                SELECT id, op_type, payload_json FROM pending_ops
+                WHERE local_record_id = ? AND op_type IN ('add_record', 'insert_record_at')
+                ORDER BY id DESC LIMIT 1
+                """,
                 (rid,),
             ).fetchone()
             if not row:
                 return False
+            merged = dict(new_payload)
+            if row["op_type"] == "insert_record_at":
+                try:
+                    old_pl = json.loads(row["payload_json"] or "{}")
+                    if old_pl.get("insert_row_num") and not merged.get("insert_row_num"):
+                        merged["insert_row_num"] = int(old_pl["insert_row_num"])
+                except Exception:
+                    pass
             conn.execute(
                 "UPDATE pending_ops SET payload_json = ? WHERE id = ?",
-                (json.dumps(new_payload, ensure_ascii=False), row["id"]),
+                (json.dumps(merged, ensure_ascii=False), row["id"]),
             )
             return True
 

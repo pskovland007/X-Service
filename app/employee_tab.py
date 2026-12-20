@@ -297,7 +297,8 @@ class EmployeeTableModel(QAbstractTableModel):
                     return ""
                 return disp
             if col == 1:
-                return rec.get("cartridge", "")
+                c_txt = str(rec.get("cartridge") or "")
+                return "" if (c_txt == "…" and not str(rec.get("work") or "").strip()) else c_txt
             if col == 2:
                 return rec.get("number", "")
             if col == 3:
@@ -1087,6 +1088,11 @@ class EmployeeTab(QWidget):
             act_form.setEnabled(bool(recs))
             act_form.triggered.connect(self._duplicate_to_form)
             menu.addAction(act_form)
+
+            act_ins_empty = QAction("Вставить пустую строку ниже (в этого клиента)", menu)
+            act_ins_empty.setEnabled(bool(recs))
+            act_ins_empty.triggered.connect(self._insert_empty_row_below_selected)
+            menu.addAction(act_ins_empty)
 
             menu.addSeparator()
 
@@ -2184,9 +2190,83 @@ class EmployeeTab(QWidget):
         )
         return ans == QMessageBox.StandardButton.Yes
 
+    def _insert_empty_row_below_selected(self) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        recs = self._selected_records()
+        if not recs:
+            return
+        anchor = recs[-1]
+        sheet = self.sheet_combo.currentText() or self.active_year
+        anchor_rn = int(anchor.get("row_num") or 0)
+        if anchor_rn < 2:
+            anchor_rn = max(1, self.cache_db.get_max_row_num("records", self.table_cfg["spreadsheet_id"], sheet))
+        insert_row_num = anchor_rn + 1
+
+        org_raw = str(anchor.get("org") or "").strip()
+        org_clean = FL_DISPLAY if is_individual_client(org_raw) else org_raw
+        anchor_date = normalize_date_str(str(anchor.get("date_str") or "")) or datetime.now().strftime("%d.%m.%Y")
+        master = str(self.config.get("current_master", "Костя")).strip()
+
+        record = {
+            "file_id": self.table_cfg["spreadsheet_id"],
+            "file_name": self.table_cfg["name"],
+            "sheet_name": sheet,
+            "org": org_clean,
+            "org_explicit": 0,
+            "cartridge": "…",
+            "number": "",
+            "work": "",
+            "master": master,
+            "date_str": anchor_date,
+            "wear": 0,
+            "comment": "",
+            "billed": False,
+            "details_json": "",
+            "is_inkjet": False,
+            "insert_row_num": insert_row_num,
+        }
+
+        local_id = self.cache_db.insert_local_record_at_row(record, insert_row_num, pending=True)
+        self.cache_db.enqueue_op(
+            op_type="insert_record_at",
+            file_id=self.table_cfg["spreadsheet_id"],
+            file_name=self.table_cfg["name"],
+            sheet_name=sheet,
+            local_record_id=local_id,
+            payload=record,
+        )
+
+        rec_with_id = dict(record)
+        rec_with_id["id"] = local_id
+        rec_with_id["row_num"] = insert_row_num
+        self._log_audit_events([rec_with_id], "Вставил пустую строку")
+        self._push_undo({"action": "add", "record_id": local_id, "snapshot": dict(record)})
+        self.reload_table(scroll_to_bottom=False)
+
+        for r_i in range(self.table_model.rowCount()):
+            r_obj = self.table_model.row_at(r_i)
+            if r_obj and int(r_obj.get("id") or 0) == local_id:
+                self.table_view.selectRow(r_i)
+                self.table_view.scrollTo(self.table_model.index(r_i, 0))
+                break
+
+        self.data_changed.emit()
+        self.request_flush_queue.emit()
+        self.status_message.emit(
+            f"Пустая строка вставлена в клиента «{org_clean}» ({anchor_date}) — дважды кликните по ней для редактирования"
+        )
+
     def _on_row_double_click(self, index: QModelIndex) -> None:
         rec = self.table_model.row_at(index.row())
         if not rec:
+            return
+        is_empty_slot = (
+            str(rec.get("cartridge") or "").strip() == "…"
+            and not str(rec.get("work") or "").strip()
+        )
+        if is_empty_slot and self._is_active_sheet_selected():
+            self._open_info_for(rec, start_in_edit=True)
             return
         if index.column() == 0 and self._is_active_sheet_selected():
             org = str(rec.get("org") or "").strip()
@@ -2238,7 +2318,7 @@ class EmployeeTab(QWidget):
                 payload={"events": created_events},
             )
 
-    def _open_info_for(self, rec: Dict[str, Any]) -> None:
+    def _open_info_for(self, rec: Dict[str, Any], start_in_edit: bool = False) -> None:
         fresh = self.cache_db.resolve_record(
             record_id=int(rec.get("id") or 0),
             file_id=str(rec.get("file_id") or self.table_cfg["spreadsheet_id"]),
@@ -2255,6 +2335,7 @@ class EmployeeTab(QWidget):
             audit_events=audit_events,
             cache_db=self.cache_db,
             parent=self,
+            start_in_edit=start_in_edit,
         )
         dlg.show_history_requested.connect(self.request_global_history.emit)
         dlg.record_edited.connect(lambda upd, orig=dict(target_rec): self._apply_record_edit(orig, upd))

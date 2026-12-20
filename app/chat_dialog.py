@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
+    QFontMetrics,
     QImage,
     QPixmap,
 )
@@ -296,10 +297,15 @@ class ChatDialog(QDialog):
         self.config = config
         self.cache_db = cache_db
         self._is_online: bool = bool(peer.get("online", True))
-        self._bubble_frames: List[QFrame] = []
+        self._bubble_entries: List[Dict[str, Any]] = []
         self._editing_msg_uid: str = ""
         self._session_unread_uids: Set[str] = set()
         self._unread_divider_shown: bool = False
+        self._geom_ready: bool = False
+        self._geom_save_timer = QTimer(self)
+        self._geom_save_timer.setSingleShot(True)
+        self._geom_save_timer.setInterval(450)
+        self._geom_save_timer.timeout.connect(self._save_chat_geometry)
 
         self.setWindowFlags(
             Qt.WindowType.Window
@@ -310,32 +316,112 @@ class ChatDialog(QDialog):
             | Qt.WindowType.WindowCloseButtonHint
         )
         self.setAcceptDrops(True)
-        self.resize(560, 600)
         self.setMinimumSize(420, 440)
+        self._restore_chat_geometry()
 
         self._build_ui()
         self.update_peer_info(peer, online=self._is_online)
         self.reload_history(preserve_unread_highlight=True)
+        QTimer.singleShot(250, lambda: setattr(self, "_geom_ready", True))
 
     @property
     def peer_uid(self) -> str:
         return str(self.peer.get("uid") or "")
 
+    def _restore_chat_geometry(self) -> None:
+        geom = self.config.get("chat_dialog_geometry") or {}
+        has_saved = isinstance(geom, dict) and bool(geom.get("width") and geom.get("height"))
+        w = max(420, int(geom.get("width") or 560)) if has_saved else 560
+        h = max(440, int(geom.get("height") or 600)) if has_saved else 600
+
+        gx = int(geom["x"]) if (has_saved and "x" in geom) else None
+        gy = int(geom["y"]) if (has_saved and "y" in geom) else None
+        screen = None
+        if gx is not None and gy is not None:
+            screen = QApplication.screenAt(QPoint(gx + 40, gy + 30))
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            max_w = max(420, avail.width() - 24)
+            max_h = max(440, avail.height() - 52)
+            w = min(w, max_w)
+            h = min(h, max_h)
+            self.resize(w, h)
+            if gx is not None and gy is not None:
+                min_x = avail.left() + 6
+                max_x = max(min_x, avail.right() - w - 10)
+                min_y = avail.top() + 30
+                max_y = max(min_y, avail.bottom() - h - 12)
+                self.move(max(min_x, min(gx, max_x)), max(min_y, min(gy, max_y)))
+        else:
+            self.resize(w, h)
+
+        if has_saved and geom.get("maximized"):
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+    def _save_chat_geometry(self) -> None:
+        try:
+            if self.isMinimized():
+                return
+            is_max = bool(self.isMaximized())
+            norm = self.normalGeometry()
+            rect = norm if (is_max and norm.width() >= 420 and norm.height() >= 440) else self.geometry()
+            if rect.width() >= 420 and rect.height() >= 440:
+                self.config.set(
+                    "chat_dialog_geometry",
+                    {
+                        "x": int(rect.x()),
+                        "y": int(rect.y()),
+                        "width": int(rect.width()),
+                        "height": int(rect.height()),
+                        "maximized": is_max,
+                    },
+                )
+        except Exception:
+            pass
+
     def _calc_bubble_max_width(self) -> int:
         vp = self.scroll.viewport() if hasattr(self, "scroll") else None
-        vp_w = vp.width() if (vp is not None and vp.width() > 200) else max(420, self.width() - 36)
-        return max(320, int(vp_w * 0.78))
+        vp_w = vp.width() if (vp is not None and vp.width() > 220) else max(380, self.width() - 42)
+        return max(260, int(vp_w * 0.84))
+
+    def _apply_bubble_width(self, entry: Dict[str, Any], max_w: int) -> None:
+        bubble: QFrame = entry["bubble"]
+        lbl: Optional[QLabel] = entry.get("label")
+        kind = str(entry.get("kind") or "text")
+        if lbl is not None:
+            raw_text = str(entry.get("raw_text") or "")
+            ts_text = str(entry.get("ts_text") or "")
+            fm = QFontMetrics(lbl.font())
+            adv = getattr(fm, "horizontalAdvance", fm.width)
+            max_line_w = max((adv(line) for line in (raw_text.splitlines() or [""])), default=0)
+            ts_w = int(adv(ts_text) * 0.88) if ts_text else 0
+            nat_w = max(max_line_w, ts_w) + 34
+            target_w = min(max_w, max(126, nat_w))
+            bubble.setFixedWidth(target_w)
+            lbl.setMaximumWidth(max(90, target_w - 22))
+            bubble.updateGeometry()
+        elif kind == "file":
+            bubble.setMinimumWidth(min(max_w, 300))
+            bubble.setMaximumWidth(max_w)
+            bubble.updateGeometry()
+        else:
+            bubble.setMaximumWidth(max_w)
+            bubble.updateGeometry()
 
     def _update_bubble_widths(self) -> None:
         mw = self._calc_bubble_max_width()
-        alive: List[QFrame] = []
-        for b in self._bubble_frames:
+        alive: List[Dict[str, Any]] = []
+        for entry in self._bubble_entries:
             try:
-                b.setMaximumWidth(mw)
-                alive.append(b)
+                self._apply_bubble_width(entry, mw)
+                alive.append(entry)
             except RuntimeError:
                 pass
-        self._bubble_frames = alive
+        self._bubble_entries = alive
+        if hasattr(self, "feed_body"):
+            self.feed_body.updateGeometry()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -565,7 +651,7 @@ class ChatDialog(QDialog):
             self.status_lbl.setStyleSheet("QLabel { font-size: 8.5pt; color: #7F8C8D; background: transparent; border: none; }")
 
     def reload_history(self, preserve_unread_highlight: bool = False) -> None:
-        self._bubble_frames.clear()
+        self._bubble_entries.clear()
         self._unread_divider_shown = False
         while self.feed_lay.count() > 1:
             it = self.feed_lay.takeAt(0)
@@ -736,8 +822,7 @@ class ChatDialog(QDialog):
             bubble.setStyleSheet(
                 "QFrame#ChatBubbleIn { background: #FFFFFF; border: 1px solid #D5E0DA; border-radius: 10px; }"
             )
-        self._bubble_frames.append(bubble)
-
+        t_lbl_ref: Optional[QLabel] = None
         b_lay = QVBoxLayout(bubble)
         b_lay.setContentsMargins(11, 7, 11, 6)
         b_lay.setSpacing(5)
@@ -826,8 +911,10 @@ class ChatDialog(QDialog):
                         lb, pos, mu, rt, ce
                     )
                 )
+                t_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
                 t_lbl.setStyleSheet("QLabel { font-size: 9.6pt; color: #1C2833; background: transparent; border: none; }")
                 b_lay.addWidget(t_lbl)
+                t_lbl_ref = t_lbl
 
         ts_parts = []
         if highlight_unread:
@@ -842,6 +929,23 @@ class ChatDialog(QDialog):
         ts_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         ts_lbl.setStyleSheet("QLabel { font-size: 7.8pt; color: #6E8276; background: transparent; border: none; }")
         b_lay.addWidget(ts_lbl)
+
+        ts_plain_parts = []
+        if highlight_unread:
+            ts_plain_parts.append("новое")
+        if is_edited:
+            ts_plain_parts.append("изм.")
+        if ts_raw:
+            ts_plain_parts.append(ts_raw)
+        entry_info: Dict[str, Any] = {
+            "bubble": bubble,
+            "label": t_lbl_ref,
+            "raw_text": text if t_lbl_ref is not None else fname,
+            "kind": "text" if t_lbl_ref is not None else kind,
+            "ts_text": " · ".join(ts_plain_parts),
+        }
+        self._bubble_entries.append(entry_info)
+        self._apply_bubble_width(entry_info, self._calc_bubble_max_width())
 
         if is_out:
             row_lay.addStretch(1)
@@ -1069,8 +1173,28 @@ class ChatDialog(QDialog):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._update_bubble_widths()
+        if getattr(self, "_geom_ready", False) and not self.isMinimized():
+            self._geom_save_timer.start()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if getattr(self, "_geom_ready", False) and not self.isMinimized() and not self.isMaximized():
+            self._geom_save_timer.start()
+
+    def closeEvent(self, event) -> None:
+        self._geom_save_timer.stop()
+        self._save_chat_geometry()
+        super().closeEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._geom_save_timer.stop()
+        self._save_chat_geometry()
+        super().hideEvent(event)
 
     def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.WindowStateChange and getattr(self, "_geom_ready", False):
+            if not self.isMinimized():
+                self._geom_save_timer.start()
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             self.cache_db.mark_chat_read(self.peer_uid)
             self.marked_read.emit(self.peer_uid)

@@ -2147,15 +2147,22 @@ class RepairPopupButton(QWidget):
 
         bottom_row = QHBoxLayout()
         bottom_row.setContentsMargins(0, 2, 0, 0)
+        bottom_row.setSpacing(6)
         self._btn_add_part = QPushButton("+ Добавить деталь")
         self._btn_add_part.setProperty("smallBtn", True)
         self._btn_add_part.clicked.connect(self._on_add_part)
         self._btn_clear = QPushButton("Сбросить")
         self._btn_clear.setProperty("smallBtn", True)
         self._btn_clear.clicked.connect(self.clear_selection)
+        self._btn_apply = QPushButton("Применить")
+        self._btn_apply.setObjectName("PrimaryBtn")
+        self._btn_apply.setProperty("smallBtn", True)
+        self._btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_apply.clicked.connect(self._on_apply)
         bottom_row.addWidget(self._btn_add_part)
         bottom_row.addStretch()
         bottom_row.addWidget(self._btn_clear)
+        bottom_row.addWidget(self._btn_apply)
         self._popup_lay.addLayout(bottom_row)
 
         self.main_btn.clicked.connect(self._toggle_popup)
@@ -2237,23 +2244,29 @@ class RepairPopupButton(QWidget):
             self.main_btn.setStyleSheet("")
             self.setToolTip("Открыть список работ по ремонту (не смещает таблицу)")
 
+    def _on_apply(self) -> None:
+        self._popup.hide()
+        self.selection_changed.emit()
+
     def _toggle_popup(self) -> None:
         if self._popup.isVisible():
             self._popup.hide()
             return
         if (time.monotonic() - self._popup.closed_at) < 0.25:
             return
-        popup_w = 400
+        popup_w = 430
         self._grid_host.setFixedWidth(popup_w - 22)
         rows_cnt = max(1, (len(self._checkboxes) + 1) // 2)
-        h_needed = rows_cnt * 30 + 62
+        h_needed = rows_cnt * 30 + 66
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
         if screen:
             avail = screen.availableGeometry()
             if pos.x() + popup_w > avail.right():
                 pos.setX(max(avail.left() + 4, avail.right() - popup_w - 4))
-        self._popup.setGeometry(pos.x(), pos.y(), popup_w, max(96, h_needed))
+            if pos.y() + h_needed > avail.bottom():
+                pos.setY(max(avail.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - h_needed - 4))
+        self._popup.setGeometry(pos.x(), pos.y(), popup_w, max(100, h_needed))
         self._popup.show()
 
 

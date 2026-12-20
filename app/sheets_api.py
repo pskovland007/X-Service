@@ -1547,6 +1547,7 @@ class SheetsClient:
         active_year: str = "2027",
         is_retry: bool = False,
         hint_last_row: int = 0,
+        synced_row_nums: Optional[set] = None,
     ) -> int:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
@@ -1562,17 +1563,19 @@ class SheetsClient:
         rec_master = str(record.get("master", "")).strip()
         rec_date = normalize_date_str(str(record.get("date_str", "")))
 
-        # Idempotent duplicate protection:
-        # - On any retry (attempts > 0): check ALL cartridges (both numbered & unnumbered inkjet)
-        # - On first attempt: check ONLY numbered cartridges (unique serial № cannot appear twice in same order/day),
-        #   so two intentional identical unnumbered inkjet cartridges still append cleanly!
+        # Smart idempotent duplicate protection:
+        # Excludes row_nums already linked to confirmed local records (synced_row_nums),
+        # so 2+ intentional identical unnumbered inkjet cartridges (440/440, 441/441)
+        # NEVER collapse into one row even after a transient network retry!
+        synced_set = set(synced_row_nums or ())
         if is_retry or rec_num:
             want_org = self._norm_client_cmp(rec_org)
             want_cart = rec_cart.lower()
             want_num = rec_num.lower()
             want_works = {w.lower() for w in (rec_work_cloud, rec_work_raw) if w}
             want_master = rec_master.lower()
-            for r_tail in reversed(recent_rows):
+            matched_rows: List[int] = []
+            for r_tail in recent_rows:
                 if rec_date and r_tail["date_str"] != rec_date:
                     continue
                 if self._norm_client_cmp(r_tail["org"]) != want_org:
@@ -1586,7 +1589,11 @@ class SheetsClient:
                 tail_w = r_tail["work"].lower()
                 if want_works and tail_w not in want_works and not any(tail_w.startswith(w) for w in want_works):
                     continue
-                existing_rn = int(r_tail["row_num"])
+                matched_rows.append(int(r_tail["row_num"]))
+
+            unmatched = [rn for rn in matched_rows if rn not in synced_set]
+            if unmatched:
+                existing_rn = unmatched[-1]
                 _LOG.warning(
                     "Защита от дубля (картриджи): запись «%s / %s №%s» уже есть в строке %d — повторная запись пропущена (is_retry=%s)",
                     rec_org,
@@ -1627,9 +1634,24 @@ class SheetsClient:
             sheet_date,
         ]
 
+        # Proactively expand sheet grid when near bottom so append_row never fails at the last row
+        last_known_row = max(
+            int(hint_last_row or 0),
+            int(recent_rows[-1]["row_num"]) if recent_rows else 1,
+        )
+        if ws.row_count <= last_known_row + 5:
+            _retry_on_quota(
+                lambda: ws.resize(rows=max(ws.row_count, last_known_row + 250), cols=max(ws.col_count, 6))
+            )
+
         # Never blindly retry append_row on socket reset or 5xx: let the queue retry with tail dedup check!
         resp = _retry_on_quota(
-            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:F1"),
+            lambda: ws.append_row(
+                row_values,
+                value_input_option="USER_ENTERED",
+                insert_data_option="INSERT_ROWS",
+                table_range="A1:F1",
+            ),
             retry_on_reset=False,
             retry_on_5xx=False,
         )
@@ -1655,6 +1677,99 @@ class SheetsClient:
         except Exception as det_exc:
             _LOG.warning("Основная строка %d записана, но не удалось дописать _Детали: %s", row_num, det_exc)
         return row_num
+
+    def insert_work_record_at(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        insert_row_num: int,
+        record: Dict[str, Any],
+    ) -> int:
+        target_rn = max(2, int(insert_row_num or 2))
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self.ensure_active_sheet(sh, sheet_name)
+
+        prev_org, prev_date = "", ""
+        if target_rn > 2:
+            for win_span in (40, 250, target_rn):
+                w_start = max(2, target_rn - win_span)
+                above = _retry_on_quota(
+                    lambda s_r=w_start, e_r=target_rn - 1: ws.get(
+                        f"A{s_r}:F{e_r}", value_render_option="FORMATTED_VALUE"
+                    )
+                ) or []
+                slash_ord_i = detect_slash_date_order(r[5] for r in above if len(r) > 5 and r[5])
+                p_org, p_date = "", ""
+                for r in above:
+                    pad = list(r) + [""] * max(0, 6 - len(r))
+                    if pad[0].strip():
+                        p_org = pad[0].strip()
+                    d_c = sanitize_date_str(pad[5], slash_order=slash_ord_i)
+                    if d_c:
+                        p_date = d_c
+                if p_org and not prev_org:
+                    prev_org = p_org
+                if p_date and not prev_date:
+                    prev_date = p_date
+                if (prev_org and prev_date) or w_start <= 2:
+                    break
+
+        rec_org = str(record.get("org", "")).strip()
+        rec_date = normalize_date_str(str(record.get("date_str", "")))
+        same_day = bool(prev_date and rec_date and prev_date == rec_date)
+        same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
+        sheet_org = "" if (same_org or (int(record.get("org_explicit", 0)) == 0 and same_day)) else rec_org
+        sheet_date = "" if same_day else rec_date
+
+        cart_val = str(record.get("cartridge") or "").strip() or "…"
+        row_values = [
+            sheet_org,
+            cart_val,
+            str(record.get("number") or ""),
+            format_work_for_cloud(record),
+            str(record.get("master") or ""),
+            sheet_date,
+        ]
+
+        if ws.row_count <= target_rn + 5:
+            _retry_on_quota(
+                lambda: ws.resize(rows=max(ws.row_count, target_rn + 250), cols=max(ws.col_count, 6))
+            )
+
+        _retry_on_quota(
+            lambda: ws.insert_row(row_values, index=target_rn, value_input_option="USER_ENTERED"),
+            retry_on_reset=False,
+            retry_on_5xx=False,
+        )
+
+        if not record.get("billed"):
+            try:
+                self._reset_row_col_a_white(sh, ws, target_rn)
+            except Exception as bg_exc:
+                _LOG.warning("Не удалось сбросить цвет ячейки A%d: %s", target_rn, bg_exc)
+
+        try:
+            ws_det = sh.worksheet(DETAILS_SHEET_NAME)
+            vals = ws_det.get("A2:B", value_render_option="FORMATTED_VALUE") or []
+            updates = []
+            for idx, r in enumerate(vals, start=2):
+                if len(r) >= 2 and r[0].strip() == sheet_name:
+                    try:
+                        r_target = int(r[1].strip())
+                    except ValueError:
+                        continue
+                    if r_target >= target_rn:
+                        updates.append({"range": f"B{idx}", "values": [[str(r_target + 1)]]})
+            if updates:
+                _retry_on_quota(lambda: ws_det.batch_update(updates, value_input_option="USER_ENTERED"))
+        except Exception:
+            pass
+
+        try:
+            self._upsert_details_row(sh, sheet_name, target_rn, record, is_new_row=True)
+        except Exception as det_exc:
+            _LOG.warning("Вставленная строка %d записана, но не удалось дописать _Детали: %s", target_rn, det_exc)
+        return target_rn
 
     def _upsert_details_row(
         self,
@@ -3790,8 +3905,20 @@ class SheetsClient:
                 return existing_rn
 
         row_values = self._build_computer_row_values(record)
+        if ws.row_count <= max(int(hint_last_row or 0), 1) + 5:
+            _retry_on_quota(
+                lambda: ws.resize(
+                    rows=max(ws.row_count, int(hint_last_row or 1) + 250),
+                    cols=max(ws.col_count, len(COMPUTER_ACTIVE_HEADERS)),
+                )
+            )
         resp = _retry_on_quota(
-            lambda: ws.append_row(row_values, value_input_option="USER_ENTERED", table_range="A1:M1"),
+            lambda: ws.append_row(
+                row_values,
+                value_input_option="USER_ENTERED",
+                insert_data_option="INSERT_ROWS",
+                table_range="A1:M1",
+            ),
             retry_on_reset=False,
             retry_on_5xx=False,
         )
@@ -3885,10 +4012,24 @@ class SheetsClient:
                 is_retry_op = int(op.get("attempts") or 0) > 0
                 if op_type == "add_record":
                     hint_r = cache_db.get_max_row_num("records", tbl["spreadsheet_id"], sheet_name)
+                    synced_rns = cache_db.get_synced_matching_row_nums(
+                        tbl["spreadsheet_id"],
+                        sheet_name,
+                        str(payload.get("date_str") or ""),
+                        str(payload.get("org") or ""),
+                        str(payload.get("cartridge") or ""),
+                        str(payload.get("number") or ""),
+                        str(payload.get("master") or ""),
+                    )
                     cache_db.mark_add_in_flight(local_id)
                     try:
                         row_num = self.append_work_record(
-                            tbl, payload, active_year=sheet_name, is_retry=is_retry_op, hint_last_row=hint_r
+                            tbl,
+                            payload,
+                            active_year=sheet_name,
+                            is_retry=is_retry_op,
+                            hint_last_row=hint_r,
+                            synced_row_nums=synced_rns,
                         )
                     finally:
                         cache_db.clear_add_in_flight(local_id)
@@ -3897,6 +4038,16 @@ class SheetsClient:
                             local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
                         )
                         cache_db.update_audit_row_num(local_id, row_num)
+                elif op_type == "insert_record_at":
+                    target_ins_row = int(payload.get("insert_row_num") or payload.get("row_num") or 0)
+                    if target_ins_row >= 2:
+                        row_num = self.insert_work_record_at(tbl, sheet_name, target_ins_row, payload)
+                        if local_id > 0:
+                            cache_db.mark_record_synced(
+                                local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                            )
+                            cache_db.update_audit_row_num(local_id, row_num)
+                        deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "edit_record":
                     rec = cache_db.resolve_record(
                         record_id=local_id,
