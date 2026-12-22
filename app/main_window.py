@@ -4687,7 +4687,7 @@ class MainWindow(QMainWindow):
         from app.info_dialog import InfoDialog
         dlg = InfoDialog(rec, self.config, can_edit=can_edit, audit_events=audit_events, cache_db=self.cache_db, parent=self)
         dlg.show_history_requested.connect(self._jump_to_global_history)
-        dlg.record_edited.connect(self._on_search_record_edited)
+        dlg.record_edited.connect(lambda upd, orig=dict(rec): self._on_search_record_edited(upd, original=orig))
         dlg.delete_requested.connect(self._on_search_record_deleted)
         dlg.exec()
 
@@ -4702,24 +4702,34 @@ class MainWindow(QMainWindow):
             return
         snap = self.cache_db.delete_local_record(rec_id)
         if snap:
-            if snap.get("pending"):
-                self.cache_db.remove_pending_ops_for_record(rec_id)
-            elif int(snap.get("row_num") or 0) >= 2:
+            self.cache_db.remove_pending_ops_for_record(rec_id)
+            if not snap.get("_was_offline_only") and int(snap.get("row_num") or 0) >= 2:
                 self.cache_db.enqueue_op(
                     op_type="delete_record",
                     file_id=fid,
                     file_name=str(snap.get("file_name") or ""),
                     sheet_name=str(snap.get("sheet_name") or self.config.get("active_year", "2027")),
                     local_record_id=rec_id,
-                    payload={"row_num": int(snap["row_num"])},
+                    payload={
+                        "row_num": int(snap["row_num"]),
+                        "expected": {
+                            "org": str(snap.get("org") or "").strip(),
+                            "cartridge": str(snap.get("cartridge") or "").strip(),
+                            "number": str(snap.get("number") or "").strip(),
+                            "work": str(snap.get("work") or "").strip(),
+                            "date_str": normalize_date_str(str(snap.get("date_str") or "")),
+                        },
+                    },
                 )
         self._on_any_data_changed()
         self._start_sync(only_flush_queue=True, silent=True)
 
-    def _on_search_record_edited(self, updated: Dict[str, Any]) -> None:
+    def _on_search_record_edited(self, updated: Dict[str, Any], original: Optional[Dict[str, Any]] = None) -> None:
         rec_id = int(updated.get("id") or 0)
         if rec_id <= 0:
             return
+        orig_snap = dict(original) if isinstance(original, dict) else (self.cache_db.get_record_by_id(rec_id) or {})
+        was_pending = bool(orig_snap.get("pending"))
         updated["pending"] = True
         actual_id = self.cache_db.update_record_local(rec_id, updated)
         if actual_id > 0:
@@ -4746,14 +4756,24 @@ class MainWindow(QMainWindow):
                 local_record_id=0,
                 payload={"events": [ev]},
             )
-        self.cache_db.enqueue_op(
-            op_type="edit_record",
-            file_id=str(updated.get("file_id") or ""),
-            file_name=str(updated.get("file_name") or ""),
-            sheet_name=str(updated.get("sheet_name") or self.config.get("active_year", "2027")),
-            local_record_id=rec_id,
-            payload=updated,
-        )
+        if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, updated)):
+            edit_pl = dict(updated)
+            if orig_snap:
+                edit_pl["expected"] = {
+                    "org": str(orig_snap.get("org") or "").strip(),
+                    "cartridge": str(orig_snap.get("cartridge") or "").strip(),
+                    "number": str(orig_snap.get("number") or "").strip(),
+                    "work": str(orig_snap.get("work") or "").strip(),
+                    "date_str": normalize_date_str(str(orig_snap.get("date_str") or "")),
+                }
+            self.cache_db.enqueue_op(
+                op_type="edit_record",
+                file_id=str(updated.get("file_id") or ""),
+                file_name=str(updated.get("file_name") or ""),
+                sheet_name=str(updated.get("sheet_name") or self.config.get("active_year", "2027")),
+                local_record_id=rec_id,
+                payload=edit_pl,
+            )
         self._on_any_data_changed()
         for tab in self.employee_tabs.values():
             tab.reload_table(scroll_to_bottom=False)

@@ -645,6 +645,12 @@ class InfoDialog(QDialog):
             return
 
         updated = dict(self.record)
+        orig_org_raw = str(self.record.get("org") or "").strip()
+        orig_org_cmp = "__fl__" if is_individual_client(orig_org_raw) else orig_org_raw.lower()
+        new_org_cmp = "__fl__" if is_individual_client(org) else org.lower()
+        if orig_org_cmp != new_org_cmp:
+            # Client changed explicitly: force recalculation (or explicit write for Физ. лицо) instead of keeping stale org_explicit=0!
+            updated["org_explicit"] = 1 if is_individual_client(org) else -1
         updated["org"] = org
         updated["cartridge"] = cart
         updated["number"] = num

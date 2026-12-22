@@ -13,6 +13,7 @@ from app.date_utils import normalize_date_str
 from app.paths import get_db_path
 
 FL_SYNONYMS = {"фл", "физ. лицо", "физ лицо", "физ. лицо (фл)", "физлицо"}
+OFFLINE_ROW_BASE = 1_000_000
 
 
 def is_individual_client(name: str) -> bool:
@@ -1012,8 +1013,8 @@ class CacheDB:
             protected_rows = {
                 int(row["row_num"])
                 for row in conn.execute(
-                    "SELECT row_num FROM records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2",
-                    (file_id, sheet_name),
+                    "SELECT row_num FROM records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2 AND row_num < ?",
+                    (file_id, sheet_name, OFFLINE_ROW_BASE),
                 ).fetchall()
             }
             for op_row in conn.execute(
@@ -1023,7 +1024,7 @@ class CacheDB:
                 try:
                     pl = json.loads(op_row["payload_json"] or "{}")
                     rn = int(pl.get("row_num") or pl.get("insert_row_num") or 0)
-                    if rn >= 2:
+                    if 2 <= rn < OFFLINE_ROW_BASE:
                         protected_rows.add(rn)
                 except Exception:
                     pass
@@ -1123,11 +1124,18 @@ class CacheDB:
         with self._connect() as conn:
             row_num = int(rec.get("row_num") or 0)
             if row_num <= 0:
-                max_r = conn.execute(
-                    "SELECT COALESCE(MAX(row_num), 1) FROM records WHERE file_id = ? AND sheet_name = ?",
-                    (rec["file_id"], rec["sheet_name"]),
-                ).fetchone()[0]
-                row_num = int(max_r) + 1
+                if pending:
+                    max_off = conn.execute(
+                        "SELECT COALESCE(MAX(row_num), ?) FROM records WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
+                        (OFFLINE_ROW_BASE, rec["file_id"], rec["sheet_name"], OFFLINE_ROW_BASE),
+                    ).fetchone()[0]
+                    row_num = max(OFFLINE_ROW_BASE, int(max_off)) + 1
+                else:
+                    max_r = conn.execute(
+                        "SELECT COALESCE(MAX(row_num), 1) FROM records WHERE file_id = ? AND sheet_name = ? AND row_num < ?",
+                        (rec["file_id"], rec["sheet_name"], OFFLINE_ROW_BASE),
+                    ).fetchone()[0]
+                    row_num = int(max_r) + 1
 
             cur = conn.execute(
                 """
@@ -1198,43 +1206,13 @@ class CacheDB:
 
         with self._connect() as conn:
             conn.execute(
-                "UPDATE records SET row_num = row_num + 1 WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
-                (file_id, sheet_name, target_rn),
+                "UPDATE records SET row_num = row_num + 1 WHERE file_id = ? AND sheet_name = ? AND row_num >= ? AND row_num < ?",
+                (file_id, sheet_name, target_rn, OFFLINE_ROW_BASE),
             )
             conn.execute(
-                "UPDATE record_audit SET row_num = row_num + 1 WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
-                (file_id, sheet_name, target_rn),
+                "UPDATE record_audit SET row_num = row_num + 1 WHERE file_id = ? AND sheet_name = ? AND row_num >= ? AND row_num < ?",
+                (file_id, sheet_name, target_rn, OFFLINE_ROW_BASE),
             )
-            for op_row in conn.execute(
-                """
-                SELECT id, op_type, payload_json FROM pending_ops
-                WHERE file_id = ? AND sheet_name = ?
-                  AND op_type IN ('edit_record', 'delete_record', 'insert_record_at', 'set_billed')
-                """,
-                (file_id, sheet_name),
-            ).fetchall():
-                try:
-                    pl = json.loads(op_row["payload_json"] or "{}")
-                except Exception:
-                    continue
-                changed = False
-                for key_rn in ("row_num", "insert_row_num"):
-                    if key_rn in pl and int(pl.get(key_rn) or 0) >= target_rn:
-                        pl[key_rn] = int(pl[key_rn]) + 1
-                        changed = True
-                if isinstance(pl.get("row_nums"), list):
-                    new_rns = [
-                        (int(x) + 1 if int(x) >= target_rn else int(x))
-                        for x in pl["row_nums"]
-                    ]
-                    if new_rns != pl["row_nums"]:
-                        pl["row_nums"] = new_rns
-                        changed = True
-                if changed:
-                    conn.execute(
-                        "UPDATE pending_ops SET payload_json = ? WHERE id = ?",
-                        (json.dumps(pl, ensure_ascii=False), int(op_row["id"])),
-                    )
 
             cur = conn.execute(
                 """
@@ -1295,7 +1273,7 @@ class CacheDB:
             rows = conn.execute(
                 """
                 SELECT row_num, org, master FROM records
-                WHERE file_id = ? AND sheet_name = ? AND pending = 0 AND row_num >= 2
+                WHERE file_id = ? AND sheet_name = ? AND pending = 0 AND row_num >= 2 AND row_num < 1000000
                   AND date_str = ? AND cartridge_lower = ? AND number = ?
                 """,
                 (str(file_id or ""), str(sheet_name or ""), dt, cart_l, num_s),
@@ -1386,16 +1364,25 @@ class CacheDB:
         rec = self.get_record_by_id(record_id)
         if not rec:
             return None
+        rn = int(rec.get("row_num") or 0)
         with self._connect() as conn:
-            had_pending_insert = conn.execute(
-                "SELECT 1 FROM pending_ops WHERE local_record_id = ? AND op_type = 'insert_record_at' LIMIT 1",
+            had_pending_create = conn.execute(
+                "SELECT 1 FROM pending_ops WHERE local_record_id = ? AND op_type IN ('add_record', 'insert_record_at') LIMIT 1",
                 (int(record_id),),
             ).fetchone()
+            was_offline_only = bool(had_pending_create) or (rn >= OFFLINE_ROW_BASE) or (rn < 2)
+            rec["_had_pending_create"] = bool(had_pending_create)
+            rec["_was_offline_only"] = was_offline_only
             conn.execute("DELETE FROM records WHERE id = ?", (record_id,))
-            if had_pending_insert and int(rec.get("row_num") or 0) >= 2:
+            # Synchronously shift lower in-sheet rows down by -1 so subsequent local edits/deletes hit exact positions!
+            if 2 <= rn < OFFLINE_ROW_BASE:
                 conn.execute(
-                    "UPDATE records SET row_num = row_num - 1 WHERE file_id = ? AND sheet_name = ? AND row_num > ?",
-                    (rec["file_id"], rec["sheet_name"], int(rec["row_num"])),
+                    "UPDATE records SET row_num = row_num - 1 WHERE file_id = ? AND sheet_name = ? AND row_num > ? AND row_num < ?",
+                    (rec["file_id"], rec["sheet_name"], rn, OFFLINE_ROW_BASE),
+                )
+                conn.execute(
+                    "UPDATE record_audit SET row_num = row_num - 1 WHERE file_id = ? AND sheet_name = ? AND row_num > ? AND row_num < ?",
+                    (rec["file_id"], rec["sheet_name"], rn, OFFLINE_ROW_BASE),
                 )
         return rec
 
@@ -1414,9 +1401,12 @@ class CacheDB:
         sheet_name = str(updates.get("sheet_name") or "").strip()
         row_num = int(updates.get("row_num") or 0)
 
+        has_org_exp = "org_explicit" in updates and updates.get("org_explicit") is not None
+        org_exp_val = int(updates.get("org_explicit", -1)) if has_org_exp else None
         vals = (
             org,
             org.lower(),
+            org_exp_val,
             cart,
             cart.lower(),
             num,
@@ -1432,7 +1422,9 @@ class CacheDB:
         )
         upd_sql = """
             UPDATE records SET
-                org = ?, org_lower = ?, cartridge = ?, cartridge_lower = ?,
+                org = ?, org_lower = ?,
+                org_explicit = COALESCE(?, org_explicit),
+                cartridge = ?, cartridge_lower = ?,
                 number = ?, work = ?, work_lower = ?, master = ?, date_str = ?,
                 wear = ?, comment = ?, comment_lower = ?, details_json = ?,
                 pending = CASE WHEN pending = 1 THEN 1 ELSE ? END
@@ -1546,8 +1538,8 @@ class CacheDB:
             return 0
         with self._connect() as conn:
             row = conn.execute(
-                f"SELECT COALESCE(MAX(row_num), 0) AS mx FROM {table_name} WHERE file_id = ? AND sheet_name = ?",
-                (str(file_id or ""), str(sheet_name or "")),
+                f"SELECT COALESCE(MAX(row_num), 0) AS mx FROM {table_name} WHERE file_id = ? AND sheet_name = ? AND row_num < ?",
+                (str(file_id or ""), str(sheet_name or ""), OFFLINE_ROW_BASE),
             ).fetchone()
             return int(row["mx"] or 0) if row else 0
 
@@ -4157,6 +4149,44 @@ class CacheDB:
                 (str(file_id or ""), str(batch_key or "")),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_buffer_item_by_id(self, item_id: int) -> Optional[Dict[str, Any]]:
+        if int(item_id or 0) <= 0:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM work_buffer_items WHERE id = ?", (int(item_id),)).fetchone()
+            return dict(row) if row else None
+
+    def update_buffer_item(self, item_id: int, updates: Dict[str, Any]) -> bool:
+        iid = int(item_id or 0)
+        if iid <= 0:
+            return False
+        org = str(updates.get("org") or "").strip()
+        batch_key = str(updates.get("batch_key") or ("__fl__" if is_individual_client(org) else org.lower())).strip()
+        cart = str(updates.get("cartridge") or "").strip()
+        num = str(updates.get("number") or "").strip()
+        work = str(updates.get("work") or "").strip()
+        master = str(updates.get("master") or "").strip()
+        date_str = normalize_date_str(str(updates.get("date_str") or ""))
+        wear = int(updates.get("wear") or 0)
+        comment = str(updates.get("comment") or "").strip()
+        details_json = str(updates.get("details_json") or "").strip()
+        is_ink = 1 if updates.get("is_inkjet") else 0
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE work_buffer_items SET
+                    batch_key = ?, org = ?, cartridge = ?, number = ?, work = ?,
+                    master = ?, date_str = ?, wear = ?, comment = ?, details_json = ?, is_inkjet = ?
+                WHERE id = ?
+                """,
+                (batch_key, org, cart, num, work, master, date_str, wear, comment, details_json, is_ink, iid),
+            )
+            if org and not is_individual_client(org):
+                self._upsert_catalog_org_locked(conn, org, add_count=0, overwrite_case=False)
+            if cart and cart != "…":
+                self._upsert_catalog_model_locked(conn, cart, is_inkjet=is_ink, add_count=0, overwrite_case=False, update_inkjet=True)
+            return int(cur.rowcount or 0) > 0
 
     def delete_buffer_items_batch(self, item_ids: List[int]) -> int:
         clean_ids = [int(i) for i in (item_ids or []) if int(i) > 0]

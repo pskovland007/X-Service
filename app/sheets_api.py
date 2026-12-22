@@ -531,11 +531,12 @@ class SheetsClient:
                 vals = [float(x) for x in cur_to if x is not None]
                 kwargs["timeout"] = max(vals + [eff_timeout])
 
+            is_safe_read = str(method or "").strip().upper() in ("GET", "HEAD", "OPTIONS")
             for attempt in range(len(waits) + 1):
                 try:
                     return orig_request(method, url, *args, **kwargs)
                 except Exception as exc:
-                    if not _is_socket_reset_error(exc) or attempt >= len(waits):
+                    if (not is_safe_read) or (not _is_socket_reset_error(exc)) or attempt >= len(waits):
                         raise
                     _LOG.warning("Разрыв соединения (%s) при %s — повтор %d/%d", exc, method, attempt + 1, len(waits))
                     try:
@@ -1484,13 +1485,16 @@ class SheetsClient:
 
     def _inspect_cartridge_sheet_tail(
         self, ws: Any, tail_limit: int = 30, hint_last_row: int = 0
-    ) -> Tuple[str, str, List[Dict[str, Any]]]:
-        def _parse_slice(vals_slice: List[List[str]], start_r: int) -> Tuple[str, str, List[Dict[str, Any]]]:
+    ) -> Tuple[int, str, str, List[Dict[str, Any]]]:
+        def _parse_slice(vals_slice: List[List[str]], start_r: int) -> Tuple[int, str, str, List[Dict[str, Any]]]:
             slash_ord = detect_slash_date_order(r[5] for r in vals_slice if len(r) > 5 and r[5])
+            l_row = start_r - 1
             l_org = ""
             l_date = ""
             rec_list: List[Dict[str, Any]] = []
             for idx_r, row_r in enumerate(vals_slice, start=start_r):
+                if any(str(c or "").strip() for c in row_r[:6]):
+                    l_row = idx_r
                 padded = list(row_r) + [""] * max(0, 6 - len(row_r))
                 org_raw = padded[0].strip()
                 cart = _clean_num_str(padded[1])
@@ -1517,19 +1521,20 @@ class SheetsClient:
                 )
                 if len(rec_list) > tail_limit:
                     rec_list.pop(0)
-            return l_org, l_date, rec_list
+            return l_row, l_org, l_date, rec_list
 
         max_grid = int(getattr(ws, "row_count", 0) or 0)
-        if hint_last_row > 150 and (max_grid == 0 or hint_last_row - 100 <= max(2, max_grid - 1)):
-            tail_start = max(2, hint_last_row - 100)
+        clean_hint = int(hint_last_row or 0)
+        if 150 < clean_hint < 1_000_000 and (max_grid == 0 or clean_hint - 120 <= max(2, max_grid - 1)):
+            tail_start = max(2, clean_hint - 120)
             try:
                 tail_vals = _retry_on_quota(
                     lambda s_r=tail_start: ws.get(f"A{s_r}:F", value_render_option="FORMATTED_VALUE")
                 ) or []
                 if tail_vals:
-                    lo, ld, rr = _parse_slice(tail_vals, tail_start)
-                    if lo and ld:
-                        return lo, ld, rr
+                    lr, lo, ld, rr = _parse_slice(tail_vals, tail_start)
+                    if lr >= tail_start and lo and ld:
+                        return lr, lo, ld, rr
             except Exception:
                 pass
 
@@ -1537,7 +1542,7 @@ class SheetsClient:
         return _parse_slice(values, 2)
 
     def _find_last_effective_org_and_date(self, ws: Any) -> Tuple[str, str]:
-        last_org, last_date, _recent = self._inspect_cartridge_sheet_tail(ws, tail_limit=1)
+        _lr, last_org, last_date, _recent = self._inspect_cartridge_sheet_tail(ws, tail_limit=1)
         return last_org, last_date
 
     def append_work_record(
@@ -1552,7 +1557,7 @@ class SheetsClient:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_active_sheet(sh, active_year)
 
-        last_org, last_date, recent_rows = self._inspect_cartridge_sheet_tail(
+        last_row, last_org, last_date, recent_rows = self._inspect_cartridge_sheet_tail(
             ws, tail_limit=30, hint_last_row=hint_last_row
         )
         rec_org = str(record.get("org", "")).strip()
@@ -1609,19 +1614,36 @@ class SheetsClient:
                 return existing_rn
 
         same_day = bool(last_date and rec_date and last_date == rec_date)
+        same_org_batch = bool(
+            same_day
+            and last_org
+            and rec_org
+            and self._norm_client_cmp(last_org) == self._norm_client_cmp(rec_org)
+        )
         org_explicit_flag = record.get("org_explicit", -1)
 
-        same_org_batch = bool(same_day and last_org and rec_org and last_org.lower() == rec_org.lower())
-        # Honor org_explicit=1 ONLY for separate walk-in 'Физ. лицо' customers;
-        # consecutive entries for the SAME organization on the same day always merge into one block!
-        if same_org_batch and not is_individual_client(rec_org):
-            sheet_org = ""
-        elif org_explicit_flag == 1:
+        # Strict Column A guard: NEVER leave Column A blank unless the actual row directly above in Google
+        # belongs to the SAME client on the SAME day (and same walk-in batch for Физ. лицо)!
+        if not same_org_batch:
             sheet_org = rec_org
-        elif org_explicit_flag == 0 and same_day:
+        elif not is_individual_client(rec_org):
             sheet_org = ""
         else:
-            sheet_org = "" if same_org_batch else rec_org
+            if org_explicit_flag == 1:
+                sheet_org = rec_org
+            elif org_explicit_flag == 0:
+                prev_sig = record.get("batch_prev_sig")
+                if isinstance(prev_sig, dict) and recent_rows:
+                    top_r = recent_rows[-1]
+                    sig_ok = (
+                        top_r["cartridge"].lower() == _clean_num_str(prev_sig.get("cartridge") or "").lower()
+                        and top_r["number"].lower() == _clean_num_str(prev_sig.get("number") or "").lower()
+                    )
+                    sheet_org = "" if sig_ok else rec_org
+                else:
+                    sheet_org = ""
+            else:
+                sheet_org = rec_org
 
         sheet_date = "" if same_day else rec_date
 
@@ -1634,35 +1656,24 @@ class SheetsClient:
             sheet_date,
         ]
 
-        # Proactively expand sheet grid when near bottom so append_row never fails at the last row
-        last_known_row = max(
-            int(hint_last_row or 0),
-            int(recent_rows[-1]["row_num"]) if recent_rows else 1,
-        )
-        if ws.row_count <= last_known_row + 5:
+        # Explicit target row after the TRUE last non-empty row across ALL columns A:F!
+        # Completely replaces ws.append_row so Google Sheets can NEVER insert a row in the middle of a client batch!
+        target_row = max(int(last_row or 1) + 1, 2)
+        if ws.row_count <= target_row + 5:
             _retry_on_quota(
-                lambda: ws.resize(rows=max(ws.row_count, last_known_row + 250), cols=max(ws.col_count, 6))
+                lambda: ws.resize(rows=max(ws.row_count, target_row + 250), cols=max(ws.col_count, 6))
             )
 
-        # Never blindly retry append_row on socket reset or 5xx: let the queue retry with tail dedup check!
-        resp = _retry_on_quota(
-            lambda: ws.append_row(
-                row_values,
+        _retry_on_quota(
+            lambda: ws.update(
+                range_name=f"A{target_row}:F{target_row}",
+                values=[row_values],
                 value_input_option="USER_ENTERED",
-                insert_data_option="INSERT_ROWS",
-                table_range="A1:F1",
             ),
             retry_on_reset=False,
             retry_on_5xx=False,
         )
-        row_num = 0
-        try:
-            updated_range = resp.get("updates", {}).get("updatedRange", "")
-            m = re.search(r"![A-Z]+(\d+)", updated_range)
-            if m:
-                row_num = int(m.group(1))
-        except Exception:
-            row_num = 0
+        row_num = target_row
 
         # Explicitly clear inherited green fill in Column A on newly appended unbilled rows
         if row_num >= 2 and not record.get("billed"):
@@ -1717,8 +1728,10 @@ class SheetsClient:
         rec_org = str(record.get("org", "")).strip()
         rec_date = normalize_date_str(str(record.get("date_str", "")))
         same_day = bool(prev_date and rec_date and prev_date == rec_date)
-        same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
-        sheet_org = "" if (same_org or (int(record.get("org_explicit", 0)) == 0 and same_day)) else rec_org
+        same_org = bool(
+            same_day and prev_org and rec_org and self._norm_client_cmp(prev_org) == self._norm_client_cmp(rec_org)
+        )
+        sheet_org = "" if same_org else rec_org
         sheet_date = "" if same_day else rec_date
 
         cart_val = str(record.get("cartridge") or "").strip() or "…"
@@ -1843,53 +1856,181 @@ class SheetsClient:
 
         _retry_on_quota(lambda: ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1"), retry_on_reset=False, retry_on_5xx=False)
 
+    def _row_matches_expected_fingerprint(self, row_info: Dict[str, Any], expected: Dict[str, Any]) -> bool:
+        if not row_info or not isinstance(expected, dict):
+            return False
+        exp_cart = _clean_num_str(expected.get("cartridge") or "").lower()
+        row_cart = str(row_info.get("cartridge") or "").lower()
+        if exp_cart == "…":
+            if row_cart not in ("…", ""):
+                return False
+        elif exp_cart and row_cart != exp_cart:
+            return False
+
+        exp_num = _clean_num_str(expected.get("number") or "").lower()
+        row_num_s = str(row_info.get("number") or "").lower()
+        if exp_num != row_num_s:
+            return False
+
+        exp_org = self._norm_client_cmp(str(expected.get("org") or ""))
+        row_org = self._norm_client_cmp(str(row_info.get("eff_org") or ""))
+        if exp_org and row_org and exp_org != row_org:
+            return False
+
+        exp_date = normalize_date_str(str(expected.get("date_str") or ""))
+        row_date = str(row_info.get("eff_date") or "")
+        if exp_date and row_date and exp_date != row_date:
+            return False
+
+        # For unnumbered cartridges (inkjet), also verify work prefix so we distinguish e.g. Заправка vs Списать
+        if not exp_num:
+            exp_work = str(expected.get("work") or "").strip().lower()
+            row_work = str(row_info.get("work") or "").strip().lower()
+            if exp_work and row_work and row_work != exp_work and not row_work.startswith(exp_work) and not exp_work.startswith(row_work):
+                return False
+        return True
+
+    def _inspect_cartridge_window_and_locate(
+        self,
+        ws: Any,
+        target_row: int,
+        expected: Optional[Dict[str, Any]] = None,
+        search_radius: int = 30,
+    ) -> Tuple[int, Dict[int, Dict[str, Any]]]:
+        """
+        Reads a single window around `target_row` (expanding upward only if needed to resolve inherited org/date),
+        verifies the row fingerprint against `expected`, and searches ±search_radius rows if the sheet shifted.
+        Returns (resolved_row_num_or_0, rows_map).
+        """
+        rn_in = int(target_row or 0)
+        if rn_in < 2:
+            return 0, {}
+        max_grid = int(getattr(ws, "row_count", 0) or 0)
+        w_end = rn_in + max(search_radius, 5)
+        if max_grid >= 2:
+            w_end = min(w_end, max_grid)
+
+        rows_map: Dict[int, Dict[str, Any]] = {}
+        for up_span in (45, 250, rn_in):
+            w_start = max(2, rn_in - up_span)
+            raw_vals = _retry_on_quota(
+                lambda s_r=w_start, e_r=w_end: ws.get(f"A{s_r}:F{e_r}", value_render_option="FORMATTED_VALUE")
+            ) or []
+            slash_ord = detect_slash_date_order(r[5] for r in raw_vals if len(r) > 5 and r[5])
+            cur_org = ""
+            cur_date = ""
+            rows_map = {}
+            for offset, r in enumerate(raw_vals):
+                r_idx = w_start + offset
+                pad = list(r) + [""] * max(0, 6 - len(r))
+                raw_o = pad[0].strip()
+                cart = _clean_num_str(pad[1])
+                num = _clean_num_str(pad[2])
+                work = pad[3].strip()
+                master = pad[4].strip()
+                raw_d = sanitize_date_str(pad[5], slash_order=slash_ord)
+                if raw_o:
+                    cur_org = raw_o
+                if raw_d:
+                    cur_date = raw_d
+                rows_map[r_idx] = {
+                    "row_num": r_idx,
+                    "raw_org": raw_o,
+                    "eff_org": raw_o or cur_org,
+                    "cartridge": cart,
+                    "number": num,
+                    "work": work,
+                    "master": master,
+                    "raw_date": raw_d,
+                    "eff_date": raw_d or cur_date,
+                    "is_empty": not bool(raw_o or cart or num or work),
+                }
+            # Ensure we resolved effective org & date at or before target_row (or reached top of sheet)
+            target_info = rows_map.get(rn_in)
+            has_context = bool(target_info and target_info["eff_org"] and target_info["eff_date"])
+            if has_context or w_start <= 2:
+                break
+
+        if not isinstance(expected, dict) or not expected:
+            return rn_in, rows_map
+
+        cand_exact = rows_map.get(rn_in)
+        if cand_exact is not None and not cand_exact["is_empty"] and self._row_matches_expected_fingerprint(cand_exact, expected):
+            return rn_in, rows_map
+
+        # Sheet shifted (e.g. concurrent delete/insert on another PC) — search outward within ±search_radius
+        best_match = 0
+        best_dist = search_radius + 1
+        for r_idx, r_info in rows_map.items():
+            if r_info["is_empty"]:
+                continue
+            dist = abs(r_idx - rn_in)
+            if dist > search_radius or dist >= best_dist:
+                continue
+            if self._row_matches_expected_fingerprint(r_info, expected):
+                best_dist = dist
+                best_match = r_idx
+        if best_match >= 2:
+            _LOG.warning(
+                "Сдвиг строки обнаружен по отпечатку: ожидалась строка %d, найдена в %d (%s / %s №%s)",
+                rn_in,
+                best_match,
+                expected.get("org") or "—",
+                expected.get("cartridge") or "—",
+                expected.get("number") or "—",
+            )
+            return best_match, rows_map
+
+        _LOG.warning(
+            "Защита от промаха: строка %d не совпала с отпечатком (%s / %s №%s) в окне ±%d — операция безопасно пропущена",
+            rn_in,
+            expected.get("org") or "—",
+            expected.get("cartridge") or "—",
+            expected.get("number") or "—",
+            search_radius,
+        )
+        return 0, rows_map
+
     def update_work_record(
         self,
         table_cfg: Dict[str, Any],
         sheet_name: str,
         row_num: int,
         record: Dict[str, Any],
-    ) -> None:
+        expected: Optional[Dict[str, Any]] = None,
+    ) -> int:
         if row_num < 2:
-            return
+            return 0
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
 
+        eff_exp = expected if isinstance(expected, dict) else (record.get("expected") if isinstance(record.get("expected"), dict) else None)
+        resolved_row, rows_map = self._inspect_cartridge_window_and_locate(ws, row_num, expected=eff_exp)
+        if resolved_row < 2:
+            return 0
+
         prev_org, prev_date = "", ""
-        if row_num > 2:
-            for win_span in (40, 250, row_num):
-                w_start = max(2, row_num - win_span)
-                above = _retry_on_quota(
-                    lambda s_r=w_start, e_r=row_num - 1: ws.get(f"A{s_r}:F{e_r}", value_render_option="FORMATTED_VALUE")
-                ) or []
-                slash_ord_u = detect_slash_date_order(r[5] for r in above if len(r) > 5 and r[5])
-                p_org, p_date = "", ""
-                for r in above:
-                    pad = list(r) + [""] * max(0, 6 - len(r))
-                    if pad[0].strip():
-                        p_org = pad[0].strip()
-                    d_c = sanitize_date_str(pad[5], slash_order=slash_ord_u)
-                    if d_c:
-                        p_date = d_c
-                if p_org and not prev_org:
-                    prev_org = p_org
-                if p_date and not prev_date:
-                    prev_date = p_date
-                if (prev_org and prev_date) or w_start <= 2:
-                    break
+        for r_idx in sorted(k for k in rows_map.keys() if k < resolved_row):
+            ri = rows_map[r_idx]
+            if ri["raw_org"]:
+                prev_org = ri["raw_org"]
+            if ri["raw_date"]:
+                prev_date = ri["raw_date"]
 
         rec_org = str(record.get("org", "")).strip()
         rec_date = normalize_date_str(str(record.get("date_str", "")))
         same_day = bool(prev_date and rec_date and prev_date == rec_date)
+        same_org = bool(
+            same_day and prev_org and rec_org and self._norm_client_cmp(prev_org) == self._norm_client_cmp(rec_org)
+        )
         org_explicit_flag = record.get("org_explicit", -1)
 
-        if org_explicit_flag == 1:
+        if not same_org:
             sheet_org = rec_org
-        elif org_explicit_flag == 0 and same_day:
-            sheet_org = ""
+        elif org_explicit_flag == 1:
+            sheet_org = rec_org
         else:
-            same_org = bool(same_day and prev_org and rec_org and prev_org.lower() == rec_org.lower())
-            sheet_org = "" if same_org else rec_org
+            sheet_org = ""
 
         row_values = [
             sheet_org,
@@ -1899,20 +2040,75 @@ class SheetsClient:
             record.get("master", ""),
             "" if same_day else rec_date,
         ]
-        _retry_on_quota(lambda: ws.update(range_name=f"A{row_num}:F{row_num}", values=[row_values], value_input_option="USER_ENTERED"))
-        self._upsert_details_row(sh, sheet_name, row_num, record)
+
+        # Protect the row immediately BELOW so changing client or date on resolved_row NEVER pulls row+1 with it!
+        batch_updates: List[Dict[str, Any]] = [
+            {"range": f"A{resolved_row}:F{resolved_row}", "values": [row_values]}
+        ]
+        old_info = rows_map.get(resolved_row) or {}
+        below_info = rows_map.get(resolved_row + 1)
+        if below_info and not below_info["is_empty"]:
+            old_eff_org = str(old_info.get("eff_org") or "")
+            old_eff_date = str(old_info.get("eff_date") or "")
+            if (
+                not below_info["raw_org"]
+                and old_eff_org
+                and self._norm_client_cmp(old_eff_org) != self._norm_client_cmp(rec_org)
+            ):
+                batch_updates.append({"range": f"A{resolved_row + 1}", "values": [[old_eff_org]]})
+            if (
+                not below_info["raw_date"]
+                and old_eff_date
+                and rec_date
+                and old_eff_date != rec_date
+            ):
+                batch_updates.append({"range": f"F{resolved_row + 1}", "values": [[old_eff_date]]})
+
+        if len(batch_updates) == 1:
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name=f"A{resolved_row}:F{resolved_row}",
+                    values=[row_values],
+                    value_input_option="USER_ENTERED",
+                )
+            )
+        else:
+            _retry_on_quota(lambda: ws.batch_update(batch_updates, value_input_option="USER_ENTERED"))
+
+        self._upsert_details_row(sh, sheet_name, resolved_row, record)
+        return resolved_row
 
     def delete_work_record(
         self,
         table_cfg: Dict[str, Any],
         sheet_name: str,
         row_num: int,
-    ) -> None:
+        expected: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         if row_num < 2:
-            return
+            return False
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
-        _retry_on_quota(lambda: ws.delete_rows(row_num))
+
+        resolved_row, rows_map = self._inspect_cartridge_window_and_locate(ws, row_num, expected=expected)
+        if resolved_row < 2:
+            return False
+
+        # Protect the row immediately BELOW BEFORE deleting resolved_row:
+        # if resolved_row held the client name in Col A or date in Col F and row+1 had them blank,
+        # carry them down into row+1 first so row+1 never merges into the wrong client/date above!
+        cur_info = rows_map.get(resolved_row)
+        below_info = rows_map.get(resolved_row + 1)
+        if cur_info and below_info and not below_info["is_empty"]:
+            carry_updates: List[Dict[str, Any]] = []
+            if cur_info["raw_org"] and not below_info["raw_org"]:
+                carry_updates.append({"range": f"A{resolved_row + 1}", "values": [[cur_info["raw_org"]]]})
+            if cur_info["raw_date"] and not below_info["raw_date"]:
+                carry_updates.append({"range": f"F{resolved_row + 1}", "values": [[cur_info["raw_date"]]]})
+            if carry_updates:
+                _retry_on_quota(lambda: ws.batch_update(carry_updates, value_input_option="USER_ENTERED"))
+
+        _retry_on_quota(lambda: ws.delete_rows(resolved_row))
 
         try:
             ws_det = sh.worksheet(DETAILS_SHEET_NAME)
@@ -1925,9 +2121,9 @@ class SheetsClient:
                         r_target = int(r[1].strip())
                     except ValueError:
                         continue
-                    if r_target == row_num:
+                    if r_target == resolved_row:
                         del_det_rows.append(idx)
-                    elif r_target > row_num:
+                    elif r_target > resolved_row:
                         updates.append({"range": f"B{idx}", "values": [[str(r_target - 1)]]})
             if updates:
                 ws_det.batch_update(updates, value_input_option="USER_ENTERED")
@@ -1935,6 +2131,7 @@ class SheetsClient:
                 ws_det.delete_rows(det_idx)
         except Exception:
             pass
+        return True
 
     def _reset_row_col_a_white(self, sh: Any, ws: Any, row_num: int) -> None:
         """
@@ -4057,15 +4254,23 @@ class SheetsClient:
                     )
                     target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
                     actual_id = int((rec or {}).get("id") or local_id or 0)
-                    if target_row >= 2:
-                        self.update_work_record(tbl, sheet_name, target_row, payload)
-                        cache_db.mark_record_synced(
-                            actual_id, target_row, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                    if 2 <= target_row < 1_000_000:
+                        resolved_rn = self.update_work_record(
+                            tbl, sheet_name, target_row, payload, expected=payload.get("expected")
                         )
+                        if resolved_rn >= 2:
+                            cache_db.mark_record_synced(
+                                actual_id, resolved_rn, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                            )
+                        else:
+                            # Fingerprint did not match — do not touch foreign row, force clean resync!
+                            deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "delete_record":
                     target_row = int(payload.get("row_num") or 0)
-                    if target_row >= 2:
-                        self.delete_work_record(tbl, sheet_name, target_row)
+                    if 2 <= target_row < 1_000_000:
+                        self.delete_work_record(
+                            tbl, sheet_name, target_row, expected=payload.get("expected")
+                        )
                         deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "sync_price":
                     main_tbl = self.config.get_main_table() or tbl
@@ -4223,7 +4428,8 @@ class SheetsClient:
                     remaining = cache_db.count_pending_ops()
                     return flushed, remaining, err_txt
                 attempts = cache_db.record_pending_op_failure(op["id"], err_txt)
-                if attempts >= 5:
+                never_drop_ops = ("add_record", "insert_record_at", "add_printer_record", "add_computer_record")
+                if attempts >= 5 and op_type not in never_drop_ops:
                     _LOG.error("Удаляем заблокированную операцию #%s (%s) после %d неудачных попыток: %s", op["id"], op_type, attempts, err_txt)
                     cache_db.delete_pending_op(op["id"])
                     continue

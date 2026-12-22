@@ -99,6 +99,16 @@ def _norm_org_key(org: str) -> str:
     return s.lower()
 
 
+def _make_record_fingerprint(rec: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        "org": str(rec.get("org") or "").strip(),
+        "cartridge": str(rec.get("cartridge") or "").strip(),
+        "number": str(rec.get("number") or "").strip(),
+        "work": str(rec.get("work") or "").strip(),
+        "date_str": normalize_date_str(str(rec.get("date_str") or "")),
+    }
+
+
 class EmployeeTableModel(QAbstractTableModel):
     HEADERS = ["Клиент", "Картридж", "№", "Вып. работа", "Сотрудник", "Износ"]
 
@@ -381,6 +391,7 @@ class BufferBatchDialog(QDialog):
         file_id: str,
         batch_key: str,
         cache_db: CacheDB,
+        config: Optional[AppConfig] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -388,6 +399,7 @@ class BufferBatchDialog(QDialog):
         self.file_id = file_id
         self.batch_key = batch_key
         self.cache_db = cache_db
+        self.config = config
         self.items: List[Dict[str, Any]] = list(items)
         self.result_action: str = ""  # "continue" | "finalize" | "cancel_batch"
         self.was_modified: bool = False
@@ -401,7 +413,7 @@ class BufferBatchDialog(QDialog):
         hdr = QLabel(
             f"<b>Отложенная партия: {org_name}</b><br>"
             f"<span style='color:#566573;font-size:9pt;'>"
-            f"Все присвоенные номера уже закреплены за этими картриджами. "
+            f"Двойной клик по строке — редактировать. Все присвоенные номера уже закреплены за этими картриджами. "
             f"Нажмите «Завершить партию», чтобы перенести весь блок целиком в журнал и Google Таблицу."
             f"</span>"
         )
@@ -424,6 +436,7 @@ class BufferBatchDialog(QDialog):
         h_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         h_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         h_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.doubleClicked.connect(self._on_row_double_clicked)
         root.addWidget(self.table, 1)
 
         btn_row = QHBoxLayout()
@@ -474,6 +487,68 @@ class BufferBatchDialog(QDialog):
         self.btn_finalize.setText(f"Завершить партию в журнал ({cnt} шт.)")
         self.btn_finalize.setEnabled(cnt > 0)
         self.btn_del_sel.setEnabled(cnt > 0)
+
+    def _on_row_double_clicked(self, index: QModelIndex) -> None:
+        row = index.row()
+        if not (0 <= row < len(self.items)) or self.config is None:
+            return
+        item = dict(self.items[row])
+        item_id = int(item.get("id") or 0)
+        if item_id <= 0:
+            return
+        rec_for_dlg = {
+            "id": item_id,
+            "file_id": str(item.get("file_id") or self.file_id),
+            "file_name": str(item.get("file_name") or ""),
+            "sheet_name": str(item.get("sheet_name") or "В работе"),
+            "row_num": row + 1,
+            "is_archive": False,
+            "org": str(item.get("org") or self.org_name),
+            "cartridge": str(item.get("cartridge") or ""),
+            "number": str(item.get("number") or ""),
+            "work": str(item.get("work") or ""),
+            "master": str(item.get("master") or ""),
+            "date_str": str(item.get("date_str") or datetime.now().strftime("%d.%m.%Y")),
+            "wear": int(item.get("wear") or 0),
+            "comment": str(item.get("comment") or ""),
+            "billed": False,
+            "details_json": str(item.get("details_json") or ""),
+            "is_inkjet": bool(item.get("is_inkjet")),
+            "pending": False,
+        }
+        dlg = InfoDialog(
+            rec_for_dlg,
+            self.config,
+            can_edit=True,
+            audit_events=[],
+            cache_db=self.cache_db,
+            parent=self,
+            start_in_edit=True,
+        )
+
+        def _on_buf_edited(upd: Dict[str, Any], iid: int = item_id) -> None:
+            new_org = str(upd.get("org") or self.org_name).strip()
+            upd_clean = dict(upd)
+            upd_clean["org"] = new_org
+            upd_clean["batch_key"] = _norm_org_key(new_org)
+            if self.cache_db.update_buffer_item(iid, upd_clean):
+                self.was_modified = True
+                self._reload_rows()
+                if not self.items:
+                    self.result_action = "cancel_batch"
+                    self.accept()
+
+        def _on_buf_deleted(_target: Dict[str, Any], iid: int = item_id) -> None:
+            self.cache_db.delete_buffer_items_batch([iid])
+            self.was_modified = True
+            self._reload_rows()
+            if not self.items:
+                self.result_action = "cancel_batch"
+                self.accept()
+
+        dlg.record_edited.connect(_on_buf_edited)
+        dlg.delete_requested.connect(_on_buf_deleted)
+        dlg.exec()
 
     def _delete_selected_rows(self) -> None:
         sel = self.table.selectionModel()
@@ -1763,6 +1838,7 @@ class EmployeeTab(QWidget):
             file_id=self.table_cfg["spreadsheet_id"],
             batch_key=batch_key,
             cache_db=self.cache_db,
+            config=self.config,
             parent=self,
         )
         dlg.exec()
@@ -1858,9 +1934,8 @@ class EmployeeTab(QWidget):
                 continue
             snap = self.cache_db.delete_local_record(rec_id)
             if snap:
-                if snap.get("pending"):
-                    self.cache_db.remove_pending_ops_for_record(rec_id)
-                else:
+                self.cache_db.remove_pending_ops_for_record(rec_id)
+                if not snap.get("_was_offline_only"):
                     row_num = int(snap.get("row_num") or 0)
                     if row_num >= 2:
                         self.cache_db.enqueue_op(
@@ -1869,7 +1944,7 @@ class EmployeeTab(QWidget):
                             file_name=self.table_cfg["name"],
                             sheet_name=str(snap.get("sheet_name") or self.active_year),
                             local_record_id=rec_id,
-                            payload={"row_num": row_num},
+                            payload={"row_num": row_num, "expected": _make_record_fingerprint(snap)},
                         )
 
         self._refresh_buffer_bar()
@@ -1887,6 +1962,7 @@ class EmployeeTab(QWidget):
         finish_date = datetime.now().strftime("%d.%m.%Y")
         created_records: List[Dict[str, Any]] = []
 
+        prev_buf_sig = None
         for idx, it in enumerate(items):
             org = str(it.get("org") or org_name).strip()
             org_exp = 1 if idx == 0 else 0
@@ -1906,6 +1982,12 @@ class EmployeeTab(QWidget):
                 "billed": False,
                 "details_json": str(it.get("details_json") or ""),
                 "is_inkjet": bool(it.get("is_inkjet")),
+            }
+            if org_exp == 0 and is_individual_client(org) and prev_buf_sig:
+                rec["batch_prev_sig"] = dict(prev_buf_sig)
+            prev_buf_sig = {
+                "cartridge": str(it.get("cartridge") or "").strip(),
+                "number": str(it.get("number") or "").strip(),
             }
             local_id = self.cache_db.insert_local_record(rec, pending=True)
             self.cache_db.enqueue_op(
@@ -1958,6 +2040,14 @@ class EmployeeTab(QWidget):
             return
 
         org_explicit = self._compute_org_explicit_for_new_row(org, date_str, force_continue_batch=False)
+        batch_prev_sig = None
+        if org_explicit == 0 and is_individual_client(org):
+            _prev_r = self.cache_db.get_last_sheet_record(self.table_cfg["spreadsheet_id"], self.active_year)
+            if _prev_r:
+                batch_prev_sig = {
+                    "cartridge": str(_prev_r.get("cartridge") or "").strip(),
+                    "number": str(_prev_r.get("number") or "").strip(),
+                }
 
         record = {
             "file_id": self.table_cfg["spreadsheet_id"],
@@ -1976,6 +2066,8 @@ class EmployeeTab(QWidget):
             "details_json": json.dumps(details, ensure_ascii=False),
             "is_inkjet": is_inkjet,
         }
+        if batch_prev_sig:
+            record["batch_prev_sig"] = batch_prev_sig
 
         local_id = self.cache_db.insert_local_record(record, pending=True)
         self.cache_db.enqueue_op(
@@ -2361,13 +2453,15 @@ class EmployeeTab(QWidget):
             rec_id = actual_id
 
         if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, updated)):
+            edit_payload = dict(updated)
+            edit_payload["expected"] = _make_record_fingerprint(original)
             self.cache_db.enqueue_op(
                 op_type="edit_record",
                 file_id=file_id,
                 file_name=self.table_cfg["name"],
                 sheet_name=sheet_name,
                 local_record_id=rec_id,
-                payload=updated,
+                payload=edit_payload,
             )
 
         if push_undo:
@@ -2402,9 +2496,8 @@ class EmployeeTab(QWidget):
             snap = self.cache_db.delete_local_record(rec_id)
             if snap:
                 deleted_snapshots.append(snap)
-                if snap.get("pending"):
-                    self.cache_db.remove_pending_ops_for_record(rec_id)
-                else:
+                self.cache_db.remove_pending_ops_for_record(rec_id)
+                if not snap.get("_was_offline_only"):
                     row_num = int(snap.get("row_num") or 0)
                     if row_num >= 2:
                         self.cache_db.enqueue_op(
@@ -2413,7 +2506,7 @@ class EmployeeTab(QWidget):
                             file_name=self.table_cfg["name"],
                             sheet_name=str(snap.get("sheet_name") or self.active_year),
                             local_record_id=rec_id,
-                            payload={"row_num": row_num},
+                            payload={"row_num": row_num, "expected": _make_record_fingerprint(snap)},
                         )
 
         if deleted_snapshots:
@@ -2434,16 +2527,15 @@ class EmployeeTab(QWidget):
             rec_id = int(entry.get("record_id") or 0)
             cur = self.cache_db.delete_local_record(rec_id)
             if cur:
-                if cur.get("pending"):
-                    self.cache_db.remove_pending_ops_for_record(rec_id)
-                elif int(cur.get("row_num") or 0) >= 2:
+                self.cache_db.remove_pending_ops_for_record(rec_id)
+                if not cur.get("_was_offline_only") and int(cur.get("row_num") or 0) >= 2:
                     self.cache_db.enqueue_op(
                         op_type="delete_record",
                         file_id=self.table_cfg["spreadsheet_id"],
                         file_name=self.table_cfg["name"],
-                        sheet_name=self.active_year,
+                        sheet_name=str(cur.get("sheet_name") or self.active_year),
                         local_record_id=rec_id,
-                        payload={"row_num": int(cur["row_num"])},
+                        payload={"row_num": int(cur["row_num"]), "expected": _make_record_fingerprint(cur)},
                     )
         elif act == "delete":
             for snap in entry.get("snapshots") or []:
