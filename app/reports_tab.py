@@ -39,6 +39,13 @@ from app.reports_logic import (
     compute_printer_report,
     filter_out_migrated_computer_records,
 )
+from app.yearly_highlights import (
+    WEEKDAY_SHORT_RU,
+    build_yearly_highlights_print_html,
+    compute_cartridge_yearly_highlights,
+    compute_printer_yearly_highlights,
+    inject_html_before_body_end,
+)
 from app.widgets import UnifiedSelectBox
 
 
@@ -243,6 +250,107 @@ class _HorizontalMasterChart(QWidget):
         p.end()
 
 
+class _WeekdayRhythmChart(QWidget):
+    """Compact QPainter bar chart showing workload distribution across weekdays (Пн–Вс) + calendar records."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._counts: List[int] = [0] * 7
+        self._title: str = "Ритм мастерской по дням недели"
+        self._summary: str = ""
+        self.setMinimumHeight(190)
+
+    def set_data(self, counts: List[int], title: str = "", summary: str = "") -> None:
+        arr = [int(x or 0) for x in (counts or [])]
+        while len(arr) < 7:
+            arr.append(0)
+        self._counts = arr[:7]
+        if title:
+            self._title = title
+        self._summary = summary or ""
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        p.fillRect(QRectF(0, 0, w, h), QColor("#FFFFFF"))
+
+        f_hdr = QFont("Segoe UI", 9.5)
+        f_hdr.setBold(True)
+        p.setFont(f_hdr)
+        p.setPen(QColor("#145A32"))
+        p.drawText(QRectF(6, 2, w - 12, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+
+        top_y = 24.0
+        if self._summary:
+            f_sub = QFont("Segoe UI", 8.2)
+            p.setFont(f_sub)
+            p.setPen(QColor("#566573"))
+            p.drawText(QRectF(6, top_y, w - 12, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._summary)
+            top_y += 20.0
+
+        pad_l, pad_r, pad_t, pad_b = 10.0, 10.0, top_y + 12.0, 24.0
+        chart_w = max(60.0, w - pad_l - pad_r)
+        chart_h = max(40.0, h - pad_t - pad_b)
+
+        max_v = max(self._counts) if self._counts else 0
+        if max_v <= 0:
+            p.setPen(QColor("#7F8C8D"))
+            p.drawText(QRectF(0, pad_t, w, chart_h), Qt.AlignmentFlag.AlignCenter, "Нет данных за год")
+            p.end()
+            return
+
+        # Baseline
+        p.setPen(QPen(QColor("#D5E2DA"), 1.0))
+        p.drawLine(int(pad_l), int(pad_t + chart_h), int(w - pad_r), int(pad_t + chart_h))
+
+        slot_w = chart_w / 7.0
+        bar_w = max(14.0, min(36.0, slot_w * 0.56))
+        f_val = QFont("Segoe UI", 8)
+        f_val.setBold(True)
+        f_lbl = QFont("Segoe UI", 8.5)
+
+        for idx in range(7):
+            val = self._counts[idx]
+            cx = pad_l + idx * slot_w + slot_w / 2.0
+            bx = cx - bar_w / 2.0
+            is_peak = val == max_v and val > 0
+            is_wknd = idx >= 5
+
+            if val > 0:
+                bh = max(4.0, (val / max_v) * (chart_h - 14.0))
+                by = pad_t + chart_h - bh
+                p.setPen(Qt.PenStyle.NoPen)
+                if is_peak:
+                    col = QColor("#198744")
+                elif is_wknd:
+                    col = QColor("#A9C3B4")
+                else:
+                    col = QColor("#67B887")
+                p.setBrush(col)
+                p.drawRoundedRect(QRectF(bx, by, bar_w, bh), 4.0, 4.0)
+
+                p.setFont(f_val)
+                p.setPen(QColor("#145A32") if is_peak else QColor("#2C3E50"))
+                p.drawText(
+                    QRectF(cx - slot_w * 0.5, by - 16, slot_w, 15),
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"{val:,}".replace(",", " "),
+                )
+
+            p.setFont(f_lbl)
+            p.setPen(QColor("#145A32") if is_peak else (QColor("#9A5B52") if is_wknd else QColor("#566573")))
+            p.drawText(
+                QRectF(cx - slot_w * 0.5, pad_t + chart_h + 3, slot_w, 18),
+                Qt.AlignmentFlag.AlignCenter,
+                WEEKDAY_SHORT_RU[idx],
+            )
+
+        p.end()
+
+
 class _ReportPrintPreviewDialog(QDialog):
     """Print / PDF preview dialog for Monthly & Yearly Reports."""
 
@@ -327,6 +435,7 @@ class ReportsTab(QWidget):
         self._section: str = "cartridges"  # "cartridges" | "printers" | "client"
         self._mode: str = "month"          # "month" | "year"
         self._last_report: Dict[str, Any] = {}
+        self._last_yearly_highlights: Dict[str, Any] = {}
 
         self._build_ui()
         self._apply_styles()
@@ -585,6 +694,159 @@ class ReportsTab(QWidget):
         self.months_card.setVisible(False)
         b_lay.addWidget(self.months_card)
 
+        # ==================== YEARLY HIGHLIGHTS DASHBOARD (Year mode: Cartridges & Printers) ====================
+        self.yearly_highlights_host = QWidget()
+        self.yearly_highlights_host.setObjectName("YearlyHighlightsHost")
+        self.yearly_highlights_host.setStyleSheet("QWidget#YearlyHighlightsHost { background: transparent; }")
+        yh_lay = QVBoxLayout(self.yearly_highlights_host)
+        yh_lay.setContentsMargins(0, 2, 0, 0)
+        yh_lay.setSpacing(10)
+
+        # Banner card with title + Year-over-Year pills
+        yh_hdr_card = QFrame()
+        yh_hdr_card.setObjectName("YearlyBannerCard")
+        yh_hdr_lay = QHBoxLayout(yh_hdr_card)
+        yh_hdr_lay.setContentsMargins(14, 9, 14, 9)
+        yh_hdr_lay.setSpacing(10)
+        self.yh_banner_title = QLabel("Итоги года — расширенная аналитика")
+        self.yh_banner_title.setStyleSheet("font-size: 10.5pt; font-weight: 800; color: #145A32; background: transparent;")
+        self.yh_yoy_lbl = QLabel("")
+        self.yh_yoy_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.yh_yoy_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.yh_yoy_lbl.setStyleSheet("font-size: 8.8pt; color: #566573; background: transparent;")
+        yh_hdr_lay.addWidget(self.yh_banner_title)
+        yh_hdr_lay.addStretch(1)
+        yh_hdr_lay.addWidget(self.yh_yoy_lbl)
+        yh_lay.addWidget(yh_hdr_card)
+
+        # 4 Highlight KPI Cards ("Вау-блок" масштаба года)
+        yh_kpi_row = QHBoxLayout()
+        yh_kpi_row.setSpacing(10)
+        self.yh_k1_t, self.yh_k1_v, self.yh_k1_s = self._make_kpi_card(yh_kpi_row, "МАТЕРИАЛЫ ГОДА", "#145A32", highlight=True)
+        self.yh_k2_t, self.yh_k2_v, self.yh_k2_s = self._make_kpi_card(yh_kpi_row, "ОБЪЁМ ПЕЧАТИ", "#198744", highlight=True)
+        self.yh_k3_t, self.yh_k3_v, self.yh_k3_s = self._make_kpi_card(yh_kpi_row, "ЭКО-ЭФФЕКТ", "#1B4F72", highlight=True)
+        self.yh_k4_t, self.yh_k4_v, self.yh_k4_s = self._make_kpi_card(yh_kpi_row, "ЮРЛИЦА / ФИЗ. ЛИЦА", "#2C3E50", highlight=True)
+        yh_lay.addLayout(yh_kpi_row)
+
+        # Row 1 of Yearly Detail Cards (Left: Parts or Brands+Classes | Right: Toners or Failure Structure)
+        yh_row1 = QHBoxLayout()
+        yh_row1.setSpacing(10)
+
+        yh_c1 = QFrame()
+        yh_c1.setObjectName("ReportCard")
+        yh_c1_lay = QVBoxLayout(yh_c1)
+        yh_c1_lay.setContentsMargins(12, 10, 12, 10)
+        yh_c1_lay.setSpacing(6)
+        self.yh_tbl1_hdr = QLabel("Детализация ремонтов и замен")
+        self.yh_tbl1_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        yh_c1_lay.addWidget(self.yh_tbl1_hdr)
+        self.yh_classes_lbl = QLabel("")
+        self.yh_classes_lbl.setWordWrap(True)
+        self.yh_classes_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.yh_classes_lbl.setStyleSheet(
+            "QLabel { background: #F4FAF6; border: 1px solid #D5E8DC; border-radius: 6px; "
+            "padding: 5px 8px; font-size: 8.6pt; color: #1C2833; }"
+        )
+        self.yh_classes_lbl.setVisible(False)
+        yh_c1_lay.addWidget(self.yh_classes_lbl)
+        self.yh_tbl1 = self._make_compact_table(["Операция / деталь", "Шт."], col_widths=[(1, 96)], min_h=190)
+        yh_c1_lay.addWidget(self.yh_tbl1)
+
+        yh_c2 = QFrame()
+        yh_c2.setObjectName("ReportCard")
+        yh_c2_lay = QVBoxLayout(yh_c2)
+        yh_c2_lay.setContentsMargins(12, 10, 12, 10)
+        yh_c2_lay.setSpacing(6)
+        self.yh_tbl2_hdr = QLabel("Рейтинг тонеров и чернил")
+        self.yh_tbl2_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        yh_c2_lay.addWidget(self.yh_tbl2_hdr)
+        self.yh_tbl2 = self._make_compact_table(["Материал", "Заправок"], col_widths=[(1, 96)], min_h=190)
+        yh_c2_lay.addWidget(self.yh_tbl2)
+
+        yh_row1.addWidget(yh_c1, 1)
+        yh_row1.addWidget(yh_c2, 1)
+        yh_lay.addLayout(yh_row1)
+
+        # Row 2 of Yearly Detail Cards (Left: Veterans by № or Mileage Veterans | Right: Frequent Guests [Printers] or Weekday Chart [Cartridges])
+        yh_row2 = QHBoxLayout()
+        yh_row2.setSpacing(10)
+
+        yh_c3 = QFrame()
+        yh_c3.setObjectName("ReportCard")
+        yh_c3_lay = QVBoxLayout(yh_c3)
+        yh_c3_lay.setContentsMargins(12, 10, 12, 10)
+        yh_c3_lay.setSpacing(6)
+        self.yh_tbl3_hdr = QLabel("«Долгожители года» (Топ картриджей по №)")
+        self.yh_tbl3_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        yh_c3_lay.addWidget(self.yh_tbl3_hdr)
+        self.yh_tbl3 = self._make_compact_table(
+            ["№", "Модель", "Клиент", "Визитов"],
+            col_widths=[(0, 74), (1, 124), (3, 76)],
+            stretch_col=2,
+            min_h=175,
+        )
+        yh_c3_lay.addWidget(self.yh_tbl3)
+
+        self.yh_guests_card = QFrame()
+        self.yh_guests_card.setObjectName("ReportCard")
+        yh_g_lay = QVBoxLayout(self.yh_guests_card)
+        yh_g_lay.setContentsMargins(12, 10, 12, 10)
+        yh_g_lay.setSpacing(6)
+        self.yh_guests_hdr = QLabel("«Частые гости» (повторные визиты по S/n)")
+        self.yh_guests_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        yh_g_lay.addWidget(self.yh_guests_hdr)
+        self.yh_guests_tbl = self._make_compact_table(
+            ["S/n", "Аппарат", "Клиент", "Визитов"],
+            col_widths=[(0, 96), (1, 130), (3, 72)],
+            stretch_col=2,
+            min_h=175,
+        )
+        yh_g_lay.addWidget(self.yh_guests_tbl)
+
+        self.yh_weekday_card_inline = QFrame()
+        self.yh_weekday_card_inline.setObjectName("ReportCard")
+        yh_wi_lay = QVBoxLayout(self.yh_weekday_card_inline)
+        yh_wi_lay.setContentsMargins(12, 10, 12, 10)
+        self.yh_weekday_chart_cart = _WeekdayRhythmChart()
+        yh_wi_lay.addWidget(self.yh_weekday_chart_cart)
+
+        yh_row2.addWidget(yh_c3, 1)
+        yh_row2.addWidget(self.yh_guests_card, 1)
+        yh_row2.addWidget(self.yh_weekday_card_inline, 1)
+        yh_lay.addLayout(yh_row2)
+
+        # Row 3 (Printers only): Top Clients for Equipment + Weekday Rhythm & Calendar Records
+        self.yh_prn_row3_host = QWidget()
+        self.yh_prn_row3_host.setStyleSheet("background: transparent;")
+        yh_r3 = QHBoxLayout(self.yh_prn_row3_host)
+        yh_r3.setContentsMargins(0, 0, 0, 0)
+        yh_r3.setSpacing(10)
+
+        yh_pc = QFrame()
+        yh_pc.setObjectName("ReportCard")
+        yh_pc_lay = QVBoxLayout(yh_pc)
+        yh_pc_lay.setContentsMargins(12, 10, 12, 10)
+        yh_pc_lay.setSpacing(6)
+        yh_pc_hdr = QLabel("Топ клиентов по технике за год")
+        yh_pc_hdr.setStyleSheet("font-size: 10pt; font-weight: 700; color: #145A32; background: transparent;")
+        yh_pc_lay.addWidget(yh_pc_hdr)
+        self.yh_prn_clients_tbl = self._make_compact_table(["Клиент", "Шт. (%)"], col_widths=[(1, 96)], min_h=190)
+        yh_pc_lay.addWidget(self.yh_prn_clients_tbl)
+
+        yh_pw = QFrame()
+        yh_pw.setObjectName("ReportCard")
+        yh_pw_lay = QVBoxLayout(yh_pw)
+        yh_pw_lay.setContentsMargins(12, 10, 12, 10)
+        self.yh_weekday_chart_prn = _WeekdayRhythmChart()
+        yh_pw_lay.addWidget(self.yh_weekday_chart_prn)
+
+        yh_r3.addWidget(yh_pc, 1)
+        yh_r3.addWidget(yh_pw, 1)
+        yh_lay.addWidget(self.yh_prn_row3_host)
+
+        self.yearly_highlights_host.setVisible(False)
+        b_lay.addWidget(self.yearly_highlights_host)
+
         # Top 2 tables side-by-side (dynamic titles)
         tops_row = QHBoxLayout()
         tops_row.setSpacing(10)
@@ -606,9 +868,9 @@ class ReportsTab(QWidget):
         return page
 
     @staticmethod
-    def _make_kpi_card(parent_row: QHBoxLayout, title: str, accent_hex: str):
+    def _make_kpi_card(parent_row: QHBoxLayout, title: str, accent_hex: str, highlight: bool = False):
         card = QFrame()
-        card.setObjectName("ReportCard")
+        card.setObjectName("YearlyKpiCard" if highlight else "ReportCard")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(2)
@@ -653,6 +915,30 @@ class ReportsTab(QWidget):
         parent_row.addWidget(card, 1)
         return hdr, tbl
 
+    @staticmethod
+    def _make_compact_table(
+        headers: List[str],
+        col_widths: Optional[List[Any]] = None,
+        stretch_col: int = 0,
+        min_h: int = 180,
+    ) -> QTableWidget:
+        tbl = QTableWidget(0, len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.verticalHeader().setVisible(False)
+        tbl.verticalHeader().setDefaultSectionSize(26)
+        tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        tbl.setAlternatingRowColors(True)
+        tbl.setMinimumHeight(min_h)
+        th = tbl.horizontalHeader()
+        for c in range(len(headers)):
+            th.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch if c == stretch_col else QHeaderView.ResizeMode.Fixed)
+        for c, w in (col_widths or []):
+            if 0 <= int(c) < len(headers):
+                th.setSectionResizeMode(int(c), QHeaderView.ResizeMode.Fixed)
+                tbl.setColumnWidth(int(c), int(w))
+        return tbl
+
     def _apply_styles(self) -> None:
         self.setStyleSheet(
             """
@@ -662,6 +948,16 @@ class ReportsTab(QWidget):
             QFrame#ReportLockCard, QFrame#ReportCard {
                 background-color: #FFFFFF;
                 border: 1px solid #C8D8CE;
+                border-radius: 10px;
+            }
+            QFrame#YearlyBannerCard {
+                background-color: #E9F7EF;
+                border: 1.5px solid #A9DFBF;
+                border-radius: 10px;
+            }
+            QFrame#YearlyKpiCard {
+                background-color: #F7FCF9;
+                border: 1px solid #B7DFC7;
                 border-radius: 10px;
             }
             QFrame#ReportSegFrame {
@@ -718,12 +1014,15 @@ class ReportsTab(QWidget):
         self.file_combo.setVisible(self._section == "cartridges")
         self.btn_print_rep.setVisible(not is_client)
         self.ext_payout_card.setVisible(self._section == "computers")
+        self.months_card.setVisible((not is_client) and self._mode == "year")
+        self.yearly_highlights_host.setVisible(self._mode == "year" and self._section in ("cartridges", "printers"))
         self.body_stack.setCurrentIndex(1 if is_client else 0)
 
     def _set_mode(self, mode: str) -> None:
         self._mode = "year" if mode == "year" else "month"
         self.month_combo.setVisible(self._mode == "month")
         self.months_card.setVisible(self._mode == "year")
+        self.yearly_highlights_host.setVisible(self._mode == "year" and self._section in ("cartridges", "printers"))
         self.recalculate()
 
     def refresh_controls_and_recalculate(self) -> None:
@@ -778,6 +1077,7 @@ class ReportsTab(QWidget):
         year = int(self.year_combo.currentData() or datetime.now().year)
         month = int(self.month_combo.currentData() or datetime.now().month)
 
+        self._last_yearly_highlights = {}
         if self._section == "printers":
             if preloaded_records is not None:
                 records = preloaded_records
@@ -789,6 +1089,12 @@ class ReportsTab(QWidget):
             rep = compute_printer_report(records, mode=self._mode, year=year, month=month)
             self._last_report = rep
             self._render_printer_report(rep)
+            if self._mode == "year":
+                hl = compute_printer_yearly_highlights(records, year=year)
+                self._last_yearly_highlights = hl
+                self._render_printer_yearly_highlights(hl)
+            else:
+                self.yearly_highlights_host.setVisible(False)
         elif self._section == "computers":
             records = (
                 preloaded_records
@@ -797,6 +1103,7 @@ class ReportsTab(QWidget):
             )
             rep = compute_computer_report(records, mode=self._mode, year=year, month=month)
             self._last_report = rep
+            self.yearly_highlights_host.setVisible(False)
             self._render_computer_report(rep)
         else:
             file_id = str(self.file_combo.currentData() or "")
@@ -814,6 +1121,20 @@ class ReportsTab(QWidget):
             )
             self._last_report = rep
             self._render_cartridge_report(rep)
+            if self._mode == "year":
+                price_items = self.cache_db.get_price_items(category="all_cartridges")
+                toners_cfg = list(self.config.get("toners") or [])
+                hl = compute_cartridge_yearly_highlights(
+                    records,
+                    year=year,
+                    file_id=file_id,
+                    price_items=price_items,
+                    known_toners=toners_cfg,
+                )
+                self._last_yearly_highlights = hl
+                self._render_cartridge_yearly_highlights(hl)
+            else:
+                self.yearly_highlights_host.setVisible(False)
 
     def _render_cartridge_report(self, rep: Dict[str, Any]) -> None:
         scope_lbl = self.file_combo.currentText() or "Все файлы"
@@ -1088,6 +1409,248 @@ class ReportsTab(QWidget):
             c_it.setFont(fb)
             tbl.setItem(r, 1, c_it)
 
+    @staticmethod
+    def _format_yoy_rich_text(yoy: Dict[str, Any]) -> str:
+        if not yoy or not yoy.get("has_prev"):
+            prev_y = yoy.get("prev_year") if isinstance(yoy, dict) else ""
+            return f"<span style='color:#7F8C8D;'>Нет данных за {prev_y} г. для сравнения</span>" if prev_y else ""
+        parts: List[str] = [f"<span style='color:#566573;'>К {yoy['prev_year']} г.:</span>"]
+        for lbl, key in (("Всего", "total_pct"), ("Ремонты", "repairs_pct"), ("Ср./день", "avg_pct"), ("Клиенты", "clients_pct")):
+            val = yoy.get(key)
+            if val is None:
+                continue
+            sign = "+" if val > 0 else ""
+            col = "#145A32" if val > 0 else ("#922B21" if val < 0 else "#566573")
+            parts.append(f"<span style='color:{col};font-weight:700;'>{lbl}: {sign}{val:.1f}%</span>")
+        return " &nbsp;•&nbsp; ".join(parts)
+
+    @staticmethod
+    def _format_calendar_summary(hl: Dict[str, Any]) -> str:
+        parts: List[str] = []
+        pd = hl.get("peak_day")
+        pm = hl.get("peak_month")
+        qm = hl.get("quiet_month")
+        if pd:
+            parts.append(f"Пик дня: {pd['date_str']} ({pd['count']})")
+        if pm:
+            parts.append(f"Топ месяц: {pm['name']} ({pm['count']})")
+        if qm:
+            parts.append(f"Тихий: {qm['name']} ({qm['count']})")
+        return "  •  ".join(parts)
+
+    @staticmethod
+    def _fmt_big_pages(pages: int) -> str:
+        v = int(pages or 0)
+        if v >= 1_000_000:
+            return f"~{v / 1_000_000.0:.2f} млн".replace(".", ",")
+        if v >= 10_000:
+            return f"~{v / 1_000.0:.1f} тыс.".replace(".", ",")
+        return f"{v:,}".replace(",", " ")
+
+    def _render_cartridge_yearly_highlights(self, hl: Dict[str, Any]) -> None:
+        self.yearly_highlights_host.setVisible(True)
+        yr = int(hl.get("year") or datetime.now().year)
+        self.yh_banner_title.setText(f"Итоги {yr} года — масштаб и детализация работ")
+        self.yh_yoy_lbl.setText(self._format_yoy_rich_text(hl.get("yoy") or {}))
+
+        # 4 Showcase KPI cards
+        t_kg = str(hl.get("toner_kg", 0.0)).replace(".", ",")
+        ink_ml = int(hl.get("ink_total_ml") or 0)
+        self.yh_k1_t.setText("РАСХОД МАТЕРИАЛОВ")
+        self.yh_k1_v.setText(f"~{t_kg} кг")
+        if ink_ml > 0:
+            self.yh_k1_s.setText(f"тонера  •  чернил: {ink_ml:,} мл".replace(",", " "))
+        else:
+            self.yh_k1_s.setText(f"тонера на {hl.get('laser_refills', 0):,} заправок".replace(",", " "))
+
+        self.yh_k2_t.setText("ОБЪЁМ ПЕЧАТИ КЛИЕНТОВ")
+        self.yh_k2_v.setText(self._fmt_big_pages(int(hl.get("est_total_pages") or 0)))
+        self.yh_k2_s.setText("стр. по ресурсу заправленных")
+
+        self.yh_k3_t.setText("ЭКО-ЭФФЕКТ ГОДА")
+        self.yh_k3_v.setText(f"{int(hl.get('eco_saved_count') or 0):,}".replace(",", " "))
+        self.yh_k3_s.setText(f"вторая жизнь (~{int(hl.get('eco_plastic_kg') or 0):,} кг пластика)".replace(",", " "))
+
+        self.yh_k4_t.setText("ЮРЛИЦА / ФИЗ. ЛИЦА")
+        self.yh_k4_v.setText(f"{hl.get('b2b_pct', 0):.0f}% / {hl.get('b2c_pct', 0):.0f}%")
+        new_c = hl.get("new_orgs_count")
+        new_part = f"  •  Новых: +{new_c}" if new_c is not None else ""
+        self.yh_k4_s.setText(f"Орг.: {hl.get('unique_orgs', 0)}{new_part}")
+
+        # Row 1: Parts & Statuses | Toners & Ink
+        self.yh_classes_lbl.setVisible(False)
+        self.yh_tbl1_hdr.setText("Детализация ремонтов и замен")
+        self.yh_tbl1.setHorizontalHeaderLabels(["Операция / деталь", "Шт."])
+        parts_rows = hl.get("parts_rows") or []
+        self.yh_tbl1.setRowCount(max(1, len(parts_rows)))
+        if parts_rows:
+            for r, it in enumerate(parts_rows):
+                self.yh_tbl1.setItem(r, 0, QTableWidgetItem(str(it["name"])))
+                self._set_center_cell(self.yh_tbl1, r, 1, f"{int(it['count']):,}".replace(",", " "), bold=True)
+        else:
+            self.yh_tbl1.setItem(0, 0, QTableWidgetItem("Замен деталей не отмечено"))
+            self._set_center_cell(self.yh_tbl1, 0, 1, "—")
+
+        self.yh_tbl2_hdr.setText("Рейтинг тонеров и чернил")
+        self.yh_tbl2.setHorizontalHeaderLabels(["Материал", "Заправок"])
+        toner_rows = hl.get("toner_rows") or []
+        self.yh_tbl2.setRowCount(max(1, len(toner_rows)))
+        if toner_rows:
+            for r, it in enumerate(toner_rows):
+                self.yh_tbl2.setItem(r, 0, QTableWidgetItem(str(it["name"])))
+                self._set_center_cell(self.yh_tbl2, r, 1, f"{int(it['count']):,}".replace(",", " "), bold=True)
+        else:
+            self.yh_tbl2.setItem(0, 0, QTableWidgetItem("Тонеры в записях не указывались"))
+            self._set_center_cell(self.yh_tbl2, 0, 1, "—")
+
+        # Row 2: Veterans by № | Weekday Rhythm Chart (inline)
+        self.yh_guests_card.setVisible(False)
+        self.yh_prn_row3_host.setVisible(False)
+        self.yh_weekday_card_inline.setVisible(True)
+
+        uniq_n = int(hl.get("unique_numbers") or 0)
+        self.yh_tbl3_hdr.setText(f"«Долгожители года» (уникальных №: {uniq_n:,})".replace(",", " "))
+        self.yh_tbl3.setHorizontalHeaderLabels(["№", "Модель", "Клиент", "Визитов"])
+        vets = hl.get("veterans") or []
+        self.yh_tbl3.setRowCount(max(1, len(vets)))
+        if vets:
+            for r, v in enumerate(vets):
+                self._set_left_bold(self.yh_tbl3, r, 0, f"№ {v['number']}")
+                self.yh_tbl3.setItem(r, 1, QTableWidgetItem(str(v["cartridge"])))
+                self.yh_tbl3.setItem(r, 2, QTableWidgetItem(str(v["org"])))
+                self._set_center_cell(self.yh_tbl3, r, 3, str(v["visits"]), bold=True)
+        else:
+            self.yh_tbl3.setItem(0, 0, QTableWidgetItem("—"))
+            self.yh_tbl3.setItem(0, 1, QTableWidgetItem("Нет повторных визитов"))
+            self.yh_tbl3.setItem(0, 2, QTableWidgetItem(""))
+            self._set_center_cell(self.yh_tbl3, 0, 3, "—")
+
+        self.yh_weekday_chart_cart.set_data(
+            hl.get("weekday_counts") or [0] * 7,
+            title="Ритм по дням недели и рекорды года",
+            summary=self._format_calendar_summary(hl),
+        )
+
+    def _render_printer_yearly_highlights(self, hl: Dict[str, Any]) -> None:
+        self.yearly_highlights_host.setVisible(True)
+        yr = int(hl.get("year") or datetime.now().year)
+        self.yh_banner_title.setText(f"Итоги {yr} года — парк техники и структура работ")
+        self.yh_yoy_lbl.setText(self._format_yoy_rich_text(hl.get("yoy") or {}))
+
+        # 4 Showcase KPI cards (NO money, NO component brands!)
+        tot_p = int(hl.get("total_fleet_pages") or 0)
+        avg_p = int(hl.get("avg_device_pages") or 0)
+        self.yh_k1_t.setText("СУММАРНЫЙ ПРОБЕГ ПАРКА")
+        self.yh_k1_v.setText(self._fmt_big_pages(tot_p) if tot_p > 0 else "—")
+        if avg_p > 0:
+            self.yh_k1_s.setText(f"стр.  •  ср. {avg_p:,} стр./аппарат".replace(",", " "))
+        else:
+            self.yh_k1_s.setText("счётчики за год не указаны")
+
+        ftf = hl.get("first_time_fix_pct")
+        self.yh_k2_t.setText("ОЖИВИЛИ С ПЕРВОГО РАЗА")
+        self.yh_k2_v.setText(f"{ftf:.1f}%" if ftf is not None else "—")
+        if ftf is not None:
+            self.yh_k2_s.setText(f"без возврата 30 дн. (S/n: {hl.get('unique_serials', 0)})")
+        else:
+            self.yh_k2_s.setText(f"уникальных S/n: {hl.get('unique_serials', 0)}")
+
+        self.yh_k3_t.setText("ЮРЛИЦА / ФИЗ. ЛИЦА")
+        self.yh_k3_v.setText(f"{hl.get('b2b_pct', 0):.0f}% / {hl.get('b2c_pct', 0):.0f}%")
+        new_c = hl.get("new_clients_count")
+        new_part = f"  •  Новых: +{new_c}" if new_c is not None else ""
+        self.yh_k3_s.setText(f"Орг.: {hl.get('unique_orgs', 0)}{new_part}")
+
+        self.yh_k4_t.setText("КОМАНДНЫЕ РЕМОНТЫ")
+        self.yh_k4_v.setText(f"{int(hl.get('team_repairs_count') or 0):,}".replace(",", " "))
+        self.yh_k4_s.setText("сложных аппаратов сделано вдвоём")
+
+        # Row 1: Brands + Device classes | Failure / work categories
+        classes = hl.get("device_classes") or []
+        if classes:
+            cls_txt = " &nbsp;•&nbsp; ".join(
+                f"<b>{c['name']}</b>: {c['count']} ({c['pct']:.0f}%)" for c in classes
+            )
+            self.yh_classes_lbl.setText(f"<span style='color:#145A32;font-weight:700;'>Классы:</span> {cls_txt}")
+            self.yh_classes_lbl.setVisible(True)
+        else:
+            self.yh_classes_lbl.setVisible(False)
+
+        self.yh_tbl1_hdr.setText("Топ брендов техники")
+        self.yh_tbl1.setHorizontalHeaderLabels(["Бренд", "Шт. (%)"])
+        brands = hl.get("top_brands") or []
+        self.yh_tbl1.setRowCount(max(1, len(brands)))
+        if brands:
+            for r, it in enumerate(brands):
+                self.yh_tbl1.setItem(r, 0, QTableWidgetItem(f"{r + 1}. {it['name']}"))
+                self._set_center_cell(self.yh_tbl1, r, 1, f"{it['count']} ({it['pct']:.0f}%)", bold=True)
+        else:
+            self.yh_tbl1.setItem(0, 0, QTableWidgetItem("Нет данных"))
+            self._set_center_cell(self.yh_tbl1, 0, 1, "—")
+
+        self.yh_tbl2_hdr.setText("Структура поломок (по видам работ)")
+        self.yh_tbl2.setHorizontalHeaderLabels(["Категория", "Шт. (%)"])
+        cats = hl.get("work_categories") or []
+        self.yh_tbl2.setRowCount(max(1, len(cats)))
+        if cats:
+            for r, it in enumerate(cats):
+                self.yh_tbl2.setItem(r, 0, QTableWidgetItem(str(it["name"])))
+                self._set_center_cell(self.yh_tbl2, r, 1, f"{it['count']} ({it['pct']:.0f}%)", bold=True)
+        else:
+            self.yh_tbl2.setItem(0, 0, QTableWidgetItem("Нет данных"))
+            self._set_center_cell(self.yh_tbl2, 0, 1, "—")
+
+        # Row 2: Mileage Veterans | Frequent Guests (S/n)
+        self.yh_weekday_card_inline.setVisible(False)
+        self.yh_guests_card.setVisible(True)
+        self.yh_prn_row3_host.setVisible(True)
+
+        self.yh_tbl3_hdr.setText("«Ветераны пробега» (Топ по счётчику)")
+        self.yh_tbl3.setHorizontalHeaderLabels(["Аппарат", "Клиент", "S/n", "Пробег"])
+        m_vets = hl.get("mileage_veterans") or []
+        self.yh_tbl3.setRowCount(max(1, len(m_vets)))
+        if m_vets:
+            for r, v in enumerate(m_vets):
+                self.yh_tbl3.setItem(r, 0, QTableWidgetItem(str(v["device"])))
+                self.yh_tbl3.setItem(r, 1, QTableWidgetItem(str(v["client"])))
+                self.yh_tbl3.setItem(r, 2, QTableWidgetItem(str(v["serial"])))
+                self._set_center_cell(self.yh_tbl3, r, 3, f"{int(v['pages']):,}".replace(",", " "), bold=True)
+        else:
+            self.yh_tbl3.setItem(0, 0, QTableWidgetItem("Счётчики не заполнены"))
+            for c in (1, 2, 3):
+                self._set_center_cell(self.yh_tbl3, 0, c, "—")
+
+        guests = hl.get("frequent_guests") or []
+        self.yh_guests_tbl.setRowCount(max(1, len(guests)))
+        if guests:
+            for r, g in enumerate(guests):
+                self._set_left_bold(self.yh_guests_tbl, r, 0, str(g["serial"]))
+                self.yh_guests_tbl.setItem(r, 1, QTableWidgetItem(str(g["device"])))
+                self.yh_guests_tbl.setItem(r, 2, QTableWidgetItem(str(g["client"])))
+                self._set_center_cell(self.yh_guests_tbl, r, 3, str(g["visits"]), bold=True)
+        else:
+            self.yh_guests_tbl.setItem(0, 0, QTableWidgetItem("—"))
+            self.yh_guests_tbl.setItem(0, 1, QTableWidgetItem("Повторных визитов по S/n нет"))
+            self.yh_guests_tbl.setItem(0, 2, QTableWidgetItem(""))
+            self._set_center_cell(self.yh_guests_tbl, 0, 3, "—")
+
+        # Row 3: Top Clients for Equipment | Weekday Rhythm Chart
+        p_cls = hl.get("top_clients") or []
+        self.yh_prn_clients_tbl.setRowCount(max(1, len(p_cls)))
+        if p_cls:
+            for r, it in enumerate(p_cls):
+                self.yh_prn_clients_tbl.setItem(r, 0, QTableWidgetItem(f"{r + 1}. {it['name']}"))
+                self._set_center_cell(self.yh_prn_clients_tbl, r, 1, f"{it['count']} ({it['pct']:.0f}%)", bold=True)
+        else:
+            self.yh_prn_clients_tbl.setItem(0, 0, QTableWidgetItem("Нет данных"))
+            self._set_center_cell(self.yh_prn_clients_tbl, 0, 1, "—")
+
+        self.yh_weekday_chart_prn.set_data(
+            hl.get("weekday_counts") or [0] * 7,
+            title="Ритм мастерской (Пн–Вс) и рекорды года",
+            summary=self._format_calendar_summary(hl),
+        )
+
     def _open_print_preview(self) -> None:
         if not self._last_report:
             self.recalculate()
@@ -1106,6 +1669,10 @@ class ReportsTab(QWidget):
             scope_lbl = self.file_combo.currentText() or "Все файлы"
             html = build_report_print_html(self._last_report, org_name=org_name, scope_label=scope_lbl)
             pdf_name = f"Отчёт_Картриджи_X-Сервис_{period_tag}.pdf"
+
+        if self._mode == "year" and self._section in ("cartridges", "printers") and self._last_yearly_highlights:
+            extra_html = build_yearly_highlights_print_html(self._last_yearly_highlights)
+            html = inject_html_before_body_end(html, extra_html)
 
         dlg = _ReportPrintPreviewDialog(html, pdf_name, parent=self)
         dlg.exec()
