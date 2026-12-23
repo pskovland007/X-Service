@@ -30,7 +30,7 @@ def _get_credentials_cls():
         _CREDENTIALS_CLS = _Creds
     return _CREDENTIALS_CLS
 
-from app.cache_db import CacheDB, is_individual_client, sanitize_date_str
+from app.cache_db import CacheDB, _resolve_canonical_name, is_individual_client, sanitize_date_str
 from app.config import AppConfig
 from app.date_utils import detect_slash_date_order, normalize_date_str
 from app.logger import get_logger
@@ -653,6 +653,32 @@ class SheetsClient:
             return False
         with self._client_lock:
             return (sh_id, title) in self._verified_headers
+
+    def _invalidate_spreadsheet_cache(self, spreadsheet_id: str) -> None:
+        sid = str(spreadsheet_id or "").strip()
+        if not sid:
+            return
+        with self._client_lock:
+            self._sh_cache.pop(sid, None)
+            for k in [k for k in self._ws_cache.keys() if k[0] == sid]:
+                self._ws_cache.pop(k, None)
+            for k in [k for k in self._verified_headers if k[0] == sid]:
+                self._verified_headers.discard(k)
+
+    @staticmethod
+    def _resize_worksheet_and_sync_props(ws: Any, rows: int, cols: int) -> None:
+        new_r = max(1, int(rows))
+        new_c = max(1, int(cols))
+        _retry_on_quota(lambda: ws.resize(rows=new_r, cols=new_c))
+        try:
+            props = getattr(ws, "_properties", None)
+            if isinstance(props, dict):
+                gp = props.setdefault("gridProperties", {})
+                if isinstance(gp, dict):
+                    gp["rowCount"] = new_r
+                    gp["columnCount"] = new_c
+        except Exception:
+            pass
 
     def open_spreadsheet(self, spreadsheet_id: str, force_refresh: bool = False) -> Any:
         sid = str(spreadsheet_id or "").strip()
@@ -1291,6 +1317,7 @@ class SheetsClient:
     def reserve_number_block(
         self, main_table: Dict[str, Any], master: str = "", block_size: int = 5
     ) -> Tuple[int, int]:
+        eff_bs = max(1, int(block_size or 5))
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         ws_set = self._ensure_settings_sheet(sh)
         smap = self._read_settings_map(ws_set)
@@ -1305,13 +1332,26 @@ class SheetsClient:
             base = default_start
             ws_set.append_row(["counter_base", str(base)], value_input_option="USER_ENTERED")
 
+        anchor_row = 0
+        anchor_val = 0
+        if "counter_anchor_row" in smap and "counter_anchor_value" in smap:
+            try:
+                anchor_row = int(re.sub(r"[^0-9]", "", smap["counter_anchor_row"][1]) or "0")
+                anchor_val = int(re.sub(r"[^0-9]", "", smap["counter_anchor_value"][1]) or "0")
+            except ValueError:
+                anchor_row, anchor_val = 0, 0
+
         ws_cnt = self._ensure_counter_sheet(sh)
         host = socket.gethostname()
         ts = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-        resp = ws_cnt.append_row(
-            [ts, f"{master or 'ПК'} ({host})", str(block_size)],
-            value_input_option="USER_ENTERED",
-            table_range="A1:C1",
+        resp = _retry_on_quota(
+            lambda: ws_cnt.append_row(
+                [ts, f"{master or 'ПК'} ({host})", str(eff_bs)],
+                value_input_option="USER_ENTERED",
+                table_range="A1:C1",
+            ),
+            retry_on_reset=False,
+            retry_on_5xx=False,
         )
         updated_range = resp.get("updates", {}).get("updatedRange", "")
         m = re.search(r"![A-Z]+(\d+)", updated_range)
@@ -1319,36 +1359,85 @@ class SheetsClient:
             raise RuntimeError("Не удалось получить номер строки от Google при бронировании номеров.")
 
         row_idx = int(m.group(1))
-        block_index = max(0, row_idx - 2)
-        block_start = base + block_index * block_size
-        block_end = block_start + block_size - 1
+
+        # Exact variable-block-size calculation: sum actual sizes in Col C (and respect Col E high-water mark)
+        # so switching block_size (15 -> 5 -> any) can NEVER roll numbers backwards!
+        prev_rows = []
+        if row_idx > 2:
+            try:
+                prev_rows = _retry_on_quota(
+                    lambda: ws_cnt.get(f"A2:E{row_idx - 1}", value_render_option="FORMATTED_VALUE")
+                ) or []
+            except Exception:
+                prev_rows = []
+
+        use_anchor = bool(anchor_row >= 2 and anchor_val > 0 and row_idx >= anchor_row)
+        start_from_row = anchor_row if use_anchor else 2
+        running_sum = anchor_val if use_anchor else base
+        max_e_seen = 0
+
+        for offset, r_prev in enumerate(prev_rows):
+            r_num_sheet = 2 + offset
+            if r_num_sheet < start_from_row:
+                continue
+            pad = list(r_prev) + [""] * max(0, 5 - len(r_prev))
+            sz_digits = re.sub(r"[^0-9]", "", str(pad[2] or ""))
+            sz_i = int(sz_digits) if sz_digits else eff_bs
+            running_sum += max(1, sz_i)
+            e_digits = re.sub(r"[^0-9]", "", str(pad[4] or ""))
+            if e_digits:
+                try:
+                    max_e_seen = max(max_e_seen, int(e_digits))
+                except ValueError:
+                    pass
+
+        block_start = max(running_sum, (max_e_seen + 1) if max_e_seen > 0 else running_sum)
+        block_end = block_start + eff_bs - 1
 
         try:
-            ws_cnt.update(
-                range_name=f"D{row_idx}:E{row_idx}",
-                values=[[str(block_start), str(block_end)]],
-                value_input_option="USER_ENTERED",
+            _retry_on_quota(
+                lambda: ws_cnt.update(
+                    range_name=f"D{row_idx}:E{row_idx}",
+                    values=[[str(block_start), str(block_end)]],
+                    value_input_option="USER_ENTERED",
+                )
             )
         except Exception:
             pass
 
+        _LOG.info(
+            "Забронирован блок номеров: %d–%d (строка %d в Счётчике, размер %d, мастер=%s)",
+            block_start,
+            block_end,
+            row_idx,
+            eff_bs,
+            master or "ПК",
+        )
         self.config.set("counter_start", block_end + 1)
         return block_start, block_end
 
     def set_next_counter_value(self, main_table: Dict[str, Any], desired_next: int, block_size: int = 5) -> None:
+        eff_bs = max(1, int(block_size or 5))
         sh = self.open_spreadsheet(main_table["spreadsheet_id"])
         ws_cnt = self._ensure_counter_sheet(sh)
-        existing_rows = ws_cnt.get("A2:A", value_render_option="FORMATTED_VALUE") or []
+        existing_rows = _retry_on_quota(lambda: ws_cnt.get("A2:A", value_render_option="FORMATTED_VALUE")) or []
         next_block_index = len(existing_rows)
-        new_base = int(desired_next) - next_block_index * block_size
+        next_row_idx = next_block_index + 2
+        new_base = int(desired_next) - next_block_index * eff_bs
 
         ws_set = self._ensure_settings_sheet(sh)
         smap = self._read_settings_map(ws_set)
-        if "counter_base" in smap:
-            ws_set.update_cell(smap["counter_base"][0], 2, str(new_base))
-        else:
-            ws_set.append_row(["counter_base", str(new_base)], value_input_option="USER_ENTERED")
+        for k_name, k_val in (
+            ("counter_base", str(new_base)),
+            ("counter_anchor_row", str(next_row_idx)),
+            ("counter_anchor_value", str(int(desired_next))),
+        ):
+            if k_name in smap:
+                _retry_on_quota(lambda r_i=smap[k_name][0], v=k_val: ws_set.update_cell(r_i, 2, v))
+            else:
+                _retry_on_quota(lambda kn=k_name, v=k_val: ws_set.append_row([kn, v], value_input_option="USER_ENTERED"))
 
+        _LOG.info("Установлен стартовый № счётчика: %d (якорь со строки %d, пачка=%d)", int(desired_next), next_row_idx, eff_bs)
         self.config.set("counter_start", int(desired_next))
         self.config.clear_reserved_numbers()
 
@@ -1660,9 +1749,7 @@ class SheetsClient:
         # Completely replaces ws.append_row so Google Sheets can NEVER insert a row in the middle of a client batch!
         target_row = max(int(last_row or 1) + 1, 2)
         if ws.row_count <= target_row + 5:
-            _retry_on_quota(
-                lambda: ws.resize(rows=max(ws.row_count, target_row + 250), cols=max(ws.col_count, 6))
-            )
+            self._resize_worksheet_and_sync_props(ws, rows=max(ws.row_count, target_row + 250), cols=max(ws.col_count, 6))
 
         _retry_on_quota(
             lambda: ws.update(
@@ -1745,9 +1832,7 @@ class SheetsClient:
         ]
 
         if ws.row_count <= target_rn + 5:
-            _retry_on_quota(
-                lambda: ws.resize(rows=max(ws.row_count, target_rn + 250), cols=max(ws.col_count, 6))
-            )
+            self._resize_worksheet_and_sync_props(ws, rows=max(ws.row_count, target_rn + 250), cols=max(ws.col_count, 6))
 
         _retry_on_quota(
             lambda: ws.insert_row(row_values, index=target_rn, value_input_option="USER_ENTERED"),
@@ -1856,15 +1941,27 @@ class SheetsClient:
 
         _retry_on_quota(lambda: ws_det.append_row(det_values, value_input_option="USER_ENTERED", table_range="A1:J1"), retry_on_reset=False, retry_on_5xx=False)
 
-    def _row_matches_expected_fingerprint(self, row_info: Dict[str, Any], expected: Dict[str, Any]) -> bool:
+    def _row_matches_expected_fingerprint(
+        self,
+        row_info: Dict[str, Any],
+        expected: Dict[str, Any],
+        catalog_rules: Optional[Dict[str, Any]] = None,
+        is_exact_row: bool = False,
+    ) -> bool:
         if not row_info or not isinstance(expected, dict):
             return False
-        exp_cart = _clean_num_str(expected.get("cartridge") or "").lower()
-        row_cart = str(row_info.get("cartridge") or "").lower()
-        if exp_cart == "…":
-            if row_cart not in ("…", ""):
+        rules = catalog_rules if isinstance(catalog_rules, dict) else {}
+        org_ren = rules.get("org_renames") or {}
+        mod_ren = rules.get("model_renames") or {}
+
+        exp_cart_raw = _clean_num_str(expected.get("cartridge") or "")
+        row_cart_raw = str(row_info.get("cartridge") or "")
+        exp_cart = _resolve_canonical_name(exp_cart_raw, mod_ren).lower() if mod_ren else exp_cart_raw.lower()
+        row_cart = _resolve_canonical_name(row_cart_raw, mod_ren).lower() if mod_ren else row_cart_raw.lower()
+        if exp_cart_raw == "…":
+            if row_cart_raw not in ("…", ""):
                 return False
-        elif exp_cart and row_cart != exp_cart:
+        elif exp_cart and row_cart != exp_cart and row_cart_raw.lower() != exp_cart_raw.lower():
             return False
 
         exp_num = _clean_num_str(expected.get("number") or "").lower()
@@ -1872,15 +1969,22 @@ class SheetsClient:
         if exp_num != row_num_s:
             return False
 
-        exp_org = self._norm_client_cmp(str(expected.get("org") or ""))
-        row_org = self._norm_client_cmp(str(row_info.get("eff_org") or ""))
-        if exp_org and row_org and exp_org != row_org:
-            return False
-
         exp_date = normalize_date_str(str(expected.get("date_str") or ""))
         row_date = str(row_info.get("eff_date") or "")
         if exp_date and row_date and exp_date != row_date:
             return False
+
+        exp_org_raw = str(expected.get("org") or "").strip()
+        row_org_raw = str(row_info.get("eff_org") or "").strip()
+        exp_org_canon = exp_org_raw if is_individual_client(exp_org_raw) else (_resolve_canonical_name(exp_org_raw, org_ren) if org_ren else exp_org_raw)
+        row_org_canon = row_org_raw if is_individual_client(row_org_raw) else (_resolve_canonical_name(row_org_raw, org_ren) if org_ren else row_org_raw)
+        exp_org = self._norm_client_cmp(exp_org_canon)
+        row_org = self._norm_client_cmp(row_org_canon)
+        if exp_org and row_org and exp_org != row_org:
+            # Unique serial № + matching cartridge + matching date on the exact expected row
+            # uniquely identifies the cartridge even if client spelling/alias differs in raw sheet!
+            if not (exp_num and is_exact_row):
+                return False
 
         # For unnumbered cartridges (inkjet), also verify work prefix so we distinguish e.g. Заправка vs Списать
         if not exp_num:
@@ -1896,10 +2000,12 @@ class SheetsClient:
         target_row: int,
         expected: Optional[Dict[str, Any]] = None,
         search_radius: int = 30,
+        catalog_rules: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, Dict[int, Dict[str, Any]]]:
         """
         Reads a single window around `target_row` (expanding upward only if needed to resolve inherited org/date),
-        verifies the row fingerprint against `expected`, and searches ±search_radius rows if the sheet shifted.
+        verifies the row fingerprint against `expected` (honoring _Справочники rename rules!),
+        and searches ±search_radius rows if the sheet shifted.
         Returns (resolved_row_num_or_0, rows_map).
         """
         rn_in = int(target_row or 0)
@@ -1911,7 +2017,7 @@ class SheetsClient:
             w_end = min(w_end, max_grid)
 
         rows_map: Dict[int, Dict[str, Any]] = {}
-        for up_span in (45, 250, rn_in):
+        for up_span in (45, 250, 1500, rn_in):
             w_start = max(2, rn_in - up_span)
             raw_vals = _retry_on_quota(
                 lambda s_r=w_start, e_r=w_end: ws.get(f"A{s_r}:F{e_r}", value_render_option="FORMATTED_VALUE")
@@ -1955,7 +2061,11 @@ class SheetsClient:
             return rn_in, rows_map
 
         cand_exact = rows_map.get(rn_in)
-        if cand_exact is not None and not cand_exact["is_empty"] and self._row_matches_expected_fingerprint(cand_exact, expected):
+        if (
+            cand_exact is not None
+            and not cand_exact["is_empty"]
+            and self._row_matches_expected_fingerprint(cand_exact, expected, catalog_rules=catalog_rules, is_exact_row=True)
+        ):
             return rn_in, rows_map
 
         # Sheet shifted (e.g. concurrent delete/insert on another PC) — search outward within ±search_radius
@@ -1967,7 +2077,7 @@ class SheetsClient:
             dist = abs(r_idx - rn_in)
             if dist > search_radius or dist >= best_dist:
                 continue
-            if self._row_matches_expected_fingerprint(r_info, expected):
+            if self._row_matches_expected_fingerprint(r_info, expected, catalog_rules=catalog_rules, is_exact_row=False):
                 best_dist = dist
                 best_match = r_idx
         if best_match >= 2:
@@ -1998,6 +2108,7 @@ class SheetsClient:
         row_num: int,
         record: Dict[str, Any],
         expected: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
     ) -> int:
         if row_num < 2:
             return 0
@@ -2005,7 +2116,9 @@ class SheetsClient:
         ws = sh.worksheet(sheet_name)
 
         eff_exp = expected if isinstance(expected, dict) else (record.get("expected") if isinstance(record.get("expected"), dict) else None)
-        resolved_row, rows_map = self._inspect_cartridge_window_and_locate(ws, row_num, expected=eff_exp)
+        resolved_row, rows_map = self._inspect_cartridge_window_and_locate(
+            ws, row_num, expected=eff_exp, catalog_rules=catalog_rules
+        )
         if resolved_row < 2:
             return 0
 
@@ -2084,13 +2197,16 @@ class SheetsClient:
         sheet_name: str,
         row_num: int,
         expected: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
     ) -> bool:
         if row_num < 2:
             return False
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
 
-        resolved_row, rows_map = self._inspect_cartridge_window_and_locate(ws, row_num, expected=expected)
+        resolved_row, rows_map = self._inspect_cartridge_window_and_locate(
+            ws, row_num, expected=expected, catalog_rules=catalog_rules
+        )
         if resolved_row < 2:
             return False
 
@@ -2132,6 +2248,202 @@ class SheetsClient:
         except Exception:
             pass
         return True
+
+    @staticmethod
+    def _find_empty_row_runs(values: List[List[Any]], start_row: int = 2) -> Tuple[List[Tuple[int, int, int]], int, int]:
+        """
+        Scans A{start_row}:J values and finds contiguous runs of completely empty rows
+        strictly between non-empty data rows.
+        Returns (empty_runs[(start_r, end_r, count)], non_empty_count, last_non_empty_row).
+        """
+        empty_runs: List[Tuple[int, int, int]] = []
+        non_empty_count = 0
+        last_non_empty = 0
+        in_empty = False
+        run_start = 0
+
+        for offset, row in enumerate(values or []):
+            r_idx = start_row + offset
+            has_data = any(str(c or "").strip() != "" for c in row[:10])
+            if has_data:
+                non_empty_count += 1
+                if in_empty:
+                    empty_runs.append((run_start, r_idx - 1, r_idx - run_start))
+                    in_empty = False
+                last_non_empty = r_idx
+            else:
+                if not in_empty and last_non_empty > 0:
+                    in_empty = True
+                    run_start = r_idx
+
+        return empty_runs, non_empty_count, last_non_empty
+
+    def inspect_cartridge_sheet_gaps(
+        self,
+        table_cfg: Dict[str, Any],
+        active_year: str = "2027",
+    ) -> Dict[str, Any]:
+        """Read-only inspection of empty-row gaps in an active cartridge sheet and linked 'Детали' rows."""
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"], force_refresh=True)
+        ws = self.ensure_active_sheet(sh, active_year)
+        values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+        empty_runs, non_empty_count, last_non_empty = self._find_empty_row_runs(values, start_row=2)
+        total_empty = sum(cnt for _s, _e, cnt in empty_runs)
+        first_gap_row = empty_runs[0][0] if empty_runs else 0
+
+        details_to_update = 0
+        if empty_runs:
+            try:
+                ws_det = sh.worksheet(DETAILS_SHEET_NAME)
+                det_vals = _retry_on_quota(lambda: ws_det.get("A2:B", value_render_option="FORMATTED_VALUE")) or []
+                for r in det_vals:
+                    if len(r) >= 2 and str(r[0] or "").strip() == str(active_year):
+                        try:
+                            rn = int(float(str(r[1] or "").strip()))
+                        except ValueError:
+                            continue
+                        if any(e_r < rn for _s_r, e_r, _cnt in empty_runs):
+                            details_to_update += 1
+            except Exception:
+                pass
+
+        return {
+            "table_name": str(table_cfg.get("name") or ""),
+            "sheet_name": str(active_year),
+            "total_gaps": len(empty_runs),
+            "total_empty_rows": total_empty,
+            "non_empty_rows": non_empty_count,
+            "last_non_empty_row": last_non_empty,
+            "first_gap_row": first_gap_row,
+            "details_to_update": details_to_update,
+            "empty_runs": empty_runs,
+        }
+
+    def compact_cartridge_sheet_gaps(
+        self,
+        table_cfg: Dict[str, Any],
+        cache_db: CacheDB,
+        active_year: str = "2027",
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Safely removes ONLY completely empty rows strictly between data rows in an active cartridge sheet
+        using atomic bottom-to-top deleteDimension requests (preserving all values, dates & green fills),
+        automatically updates all shifted row references in 'Детали', and re-syncs the local cache.
+        """
+        sid = str(table_cfg["spreadsheet_id"])
+        with self._lock:
+            if cache_db.has_pending_ops_for_file(sid):
+                if progress_cb:
+                    progress_cb("Отправка несинхронизированных записей перед сжатием...")
+                _fl, rem, err = self._flush_pending_ops_locked(cache_db)
+                if rem > 0 and cache_db.has_pending_ops_for_file(sid):
+                    raise RuntimeError(
+                        f"Есть неотправленные локальные изменения ({rem} шт.) — дождитесь синхронизации: {err}"
+                    )
+
+            if progress_cb:
+                progress_cb(f"Чтение листа «{active_year}» таблицы «{table_cfg.get('name')}»...")
+            sh = self.open_spreadsheet(sid, force_refresh=True)
+            ws = self.ensure_active_sheet(sh, active_year)
+            values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+            empty_runs, non_empty_count, last_non_empty = self._find_empty_row_runs(values, start_row=2)
+
+            if not empty_runs:
+                return {
+                    "removed_rows": 0,
+                    "removed_gaps": 0,
+                    "updated_details": 0,
+                    "non_empty_rows": non_empty_count,
+                    "new_last_row": last_non_empty,
+                }
+
+            # Safety assertion: verify every single row inside every empty run is 100% blank across A:J!
+            for s_r, e_r, _cnt in empty_runs:
+                for check_r in range(s_r, e_r + 1):
+                    idx0 = check_r - 2
+                    if 0 <= idx0 < len(values):
+                        if any(str(c or "").strip() != "" for c in values[idx0][:10]):
+                            raise RuntimeError(f"Защита данных: строка {check_r} не пустая — сжатие отменено.")
+
+            total_empty = sum(cnt for _s, _e, cnt in empty_runs)
+            sheet_id = getattr(ws, "id", None)
+            if sheet_id is None:
+                raise RuntimeError("Не удалось определить sheetId листа для удаления пустых строк.")
+
+            # Order strictly BOTTOM-TO-TOP so deleting lower empty ranges NEVER shifts upper coordinates!
+            runs_desc = sorted(empty_runs, key=lambda x: x[0], reverse=True)
+            reqs = [
+                {
+                    "deleteDimension": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "dimension": "ROWS",
+                            "startIndex": s_r - 1,
+                            "endIndex": e_r,
+                        }
+                    }
+                }
+                for s_r, e_r, _cnt in runs_desc
+            ]
+
+            if progress_cb:
+                progress_cb(f"Удаление {total_empty:,} пустых строк ({len(empty_runs)} разрывов)...".replace(",", " "))
+            chunk_sz = 80
+            for i in range(0, len(reqs), chunk_sz):
+                batch_part = reqs[i : i + chunk_sz]
+                _retry_on_quota(
+                    lambda bp=batch_part: sh.batch_update({"requests": bp}),
+                    retry_on_reset=False,
+                    retry_on_5xx=False,
+                )
+
+            # Update every shifted row reference in sheet 'Детали' in one batch_update
+            updated_details = 0
+            try:
+                ws_det = sh.worksheet(DETAILS_SHEET_NAME)
+                det_vals = _retry_on_quota(lambda: ws_det.get("A2:B", value_render_option="FORMATTED_VALUE")) or []
+                det_updates: List[Dict[str, Any]] = []
+                for det_row_idx, r in enumerate(det_vals, start=2):
+                    if len(r) >= 2 and str(r[0] or "").strip() == str(active_year):
+                        try:
+                            old_rn = int(float(str(r[1] or "").strip()))
+                        except ValueError:
+                            continue
+                        shift = sum(cnt for _s_r, e_r, cnt in empty_runs if e_r < old_rn)
+                        if shift > 0:
+                            det_updates.append({"range": f"B{det_row_idx}", "values": [[str(old_rn - shift)]]})
+                if det_updates:
+                    if progress_cb:
+                        progress_cb(f"Обновление ссылок в листе «Детали» ({len(det_updates)} шт.)...")
+                    _retry_on_quota(lambda: ws_det.batch_update(det_updates, value_input_option="USER_ENTERED"))
+                    updated_details = len(det_updates)
+            except Exception as det_exc:
+                _LOG.warning("Сжатие выполнено, но не удалось обновить лист Детали: %s", det_exc)
+
+            self._invalidate_spreadsheet_cache(sid)
+            if progress_cb:
+                progress_cb("Обновление локального кэша и зелёных счетов...")
+            cache_db.set_meta(f"sheet_hash:{sid}:{active_year}", "")
+            self.sync_active_sheet(table_cfg, cache_db, active_year=active_year, full_color_scan=True)
+
+            new_last_row = max(1, last_non_empty - total_empty)
+            _LOG.info(
+                "Сжатие пустых строк «%s» (%s): удалено %d пустых строк (%d разрывов), обновлено Детали=%d, новая посл. строка=%d",
+                table_cfg.get("name"),
+                active_year,
+                total_empty,
+                len(empty_runs),
+                updated_details,
+                new_last_row,
+            )
+            return {
+                "removed_rows": total_empty,
+                "removed_gaps": len(empty_runs),
+                "updated_details": updated_details,
+                "non_empty_rows": non_empty_count,
+                "new_last_row": new_last_row,
+            }
 
     def _reset_row_col_a_white(self, sh: Any, ws: Any, row_num: int) -> None:
         """
@@ -4256,7 +4568,12 @@ class SheetsClient:
                     actual_id = int((rec or {}).get("id") or local_id or 0)
                     if 2 <= target_row < 1_000_000:
                         resolved_rn = self.update_work_record(
-                            tbl, sheet_name, target_row, payload, expected=payload.get("expected")
+                            tbl,
+                            sheet_name,
+                            target_row,
+                            payload,
+                            expected=payload.get("expected"),
+                            catalog_rules=cache_db.get_catalog_rules(),
                         )
                         if resolved_rn >= 2:
                             cache_db.mark_record_synced(
@@ -4269,7 +4586,11 @@ class SheetsClient:
                     target_row = int(payload.get("row_num") or 0)
                     if 2 <= target_row < 1_000_000:
                         self.delete_work_record(
-                            tbl, sheet_name, target_row, expected=payload.get("expected")
+                            tbl,
+                            sheet_name,
+                            target_row,
+                            expected=payload.get("expected"),
+                            catalog_rules=cache_db.get_catalog_rules(),
                         )
                         deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "sync_price":

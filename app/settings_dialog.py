@@ -481,6 +481,44 @@ class LocalFileEditDialog(QDialog):
         }
 
 
+class _CompactSheetWorker(QThread):
+    progress = Signal(str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        sheets: SheetsClient,
+        table_cfg: Dict[str, Any],
+        cache_db: CacheDB,
+        active_year: str,
+        mode: str = "scan",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.sheets = sheets
+        self.table_cfg = dict(table_cfg)
+        self.cache_db = cache_db
+        self.active_year = str(active_year or "2023")
+        self.mode = mode
+
+    def run(self) -> None:
+        try:
+            if self.mode == "scan":
+                self.progress.emit(f"Проверка пустых строк в «{self.table_cfg.get('name')}»...")
+                res = self.sheets.inspect_cartridge_sheet_gaps(self.table_cfg, active_year=self.active_year)
+            else:
+                res = self.sheets.compact_cartridge_sheet_gaps(
+                    self.table_cfg,
+                    self.cache_db,
+                    active_year=self.active_year,
+                    progress_cb=self.progress.emit,
+                )
+            self.finished_ok.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class _PasswordChangeDialog(QDialog):
     """Clean dialog for setting or changing Admin or Price/Reports password with confirmation."""
 
@@ -1512,6 +1550,42 @@ class SettingsDialog(QDialog):
 
         ta_lay.addWidget(adm_num_box)
 
+        adm_maint_box = QGroupBox("Обслуживание Google Таблиц (убрать пустые разрывы)")
+        am_lay = QVBoxLayout(adm_maint_box)
+        am_lay.setSpacing(6)
+        am_desc = QLabel(
+            "Автоматически находит и безопасно удаляет только полностью пустые строки между записями "
+            "на активном листе картриджей (сохраняя все данные, даты и зелёные счета) и обновляет ссылки в листе «Детали»."
+        )
+        am_desc.setWordWrap(True)
+        am_desc.setStyleSheet("QLabel { color: #566573; font-size: 8.7pt; background: transparent; border: none; }")
+        am_row = QHBoxLayout()
+        am_row.setSpacing(8)
+        self.compact_table_combo = QComboBox()
+        self.compact_table_combo.setFixedHeight(28)
+        self.compact_table_combo.setMinimumWidth(190)
+        for _t in config.get_tables():
+            if not _t.get("is_local"):
+                self.compact_table_combo.addItem(str(_t.get("name") or "Журнал"), dict(_t))
+        self.btn_compact_gaps = QPushButton("Проверить и убрать пустые строки...")
+        self.btn_compact_gaps.setObjectName("PrimaryBtn")
+        self.btn_compact_gaps.setFixedHeight(28)
+        self.btn_compact_gaps.clicked.connect(self._start_scan_empty_gaps)
+        am_row.addWidget(QLabel("Таблица:"))
+        am_row.addWidget(self.compact_table_combo)
+        am_row.addWidget(self.btn_compact_gaps)
+        am_row.addStretch(1)
+        self.compact_status_lbl = QLabel("")
+        self.compact_status_lbl.setWordWrap(True)
+        self.compact_status_lbl.setStyleSheet("QLabel { color: #1B4F72; font-size: 8.6pt; background: transparent; border: none; }")
+        self.compact_status_lbl.setVisible(False)
+        am_lay.addWidget(am_desc)
+        am_lay.addLayout(am_row)
+        am_lay.addWidget(self.compact_status_lbl)
+        ta_lay.addWidget(adm_maint_box)
+
+        self._compact_worker: Optional[_CompactSheetWorker] = None
+
         adm_pwd_box = QGroupBox("Управление паролями")
         ap_form = QFormLayout(adm_pwd_box)
         ap_form.setSpacing(10)
@@ -2379,6 +2453,111 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "Проверка", "Добавьте хотя бы одну Google Таблицу.")
             return
         self._test_all_connections()
+
+    def _start_scan_empty_gaps(self) -> None:
+        if self._compact_worker is not None and self._compact_worker.isRunning():
+            return
+        tbl = self.compact_table_combo.currentData() if hasattr(self, "compact_table_combo") else None
+        if not isinstance(tbl, dict) or not tbl.get("spreadsheet_id"):
+            QMessageBox.information(self, "Обслуживание", "Нет подключённых Google Таблиц картриджей.")
+            return
+        sid = str(tbl["spreadsheet_id"])
+        if self.cache_db.has_pending_ops_for_file(sid):
+            QMessageBox.warning(
+                self,
+                "Ожидание синхронизации",
+                f"По таблице «{tbl.get('name')}» есть ещё не отправленные локальные записи.\n"
+                "Дождитесь статуса «● Онлайн» и повторите проверку.",
+            )
+            return
+        active_year = str(self.config.get("active_year", "2023") or "2023")
+        self.btn_compact_gaps.setEnabled(False)
+        self.compact_table_combo.setEnabled(False)
+        self.compact_status_lbl.setText(f"Сканирование листа «{active_year}» таблицы «{tbl.get('name')}»...")
+        self.compact_status_lbl.setVisible(True)
+
+        w = _CompactSheetWorker(self.sheets, tbl, self.cache_db, active_year, mode="scan", parent=self)
+        w.progress.connect(self.compact_status_lbl.setText)
+        w.finished_ok.connect(lambda res, t=tbl, yr=active_year: self._on_scan_gaps_done(res, t, yr))
+        w.failed.connect(self._on_compact_failed)
+        self._compact_worker = w
+        w.start()
+
+    def _on_scan_gaps_done(self, info: Dict[str, Any], tbl: Dict[str, Any], active_year: str) -> None:
+        self.btn_compact_gaps.setEnabled(True)
+        self.compact_table_combo.setEnabled(True)
+        total_empty = int(info.get("total_empty_rows") or 0)
+        total_gaps = int(info.get("total_gaps") or 0)
+        non_empty = int(info.get("non_empty_rows") or 0)
+        det_cnt = int(info.get("details_to_update") or 0)
+        first_gap = int(info.get("first_gap_row") or 0)
+        tname = str(tbl.get("name") or "")
+
+        if total_empty <= 0:
+            self.compact_status_lbl.setText(f"Готово: в таблице «{tname}» (лист «{active_year}») пустых разрывов нет.")
+            QMessageBox.information(
+                self,
+                "Проверка завершена",
+                f"В таблице «{tname}» (лист «{active_year}») пустых разрывов нет — все {non_empty:,} строк уже идут подряд.".replace(",", " "),
+            )
+            return
+
+        self.compact_status_lbl.setText(
+            f"Найдено разрывов: {total_gaps} (пустых строк: {total_empty:,}, начиная со строки {first_gap:,}).".replace(",", " ")
+        )
+        ans = QMessageBox.question(
+            self,
+            "Убрать пустые строки",
+            f"В таблице «{tname}» (лист «{active_year}») найдено:\n"
+            f"• Разрывов между записями: {total_gaps}\n"
+            f"• Полностью пустых строк для удаления: {total_empty:,} (начиная со строки {first_gap:,})\n"
+            f"• Записей с данными (останутся нетронутыми): {non_empty:,}\n"
+            f"• Ссылок в листе «Детали» для автообновления: {det_cnt}\n\n"
+            f"Все записи, даты и зелёные счета полностью сохранятся.\n"
+            f"Попросите коллег 15 секунд не добавлять новые записи в «{tname}».\n\n"
+            f"Выполнить сжатие пустых строк сейчас?".replace(",", " "),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self.btn_compact_gaps.setEnabled(False)
+        self.compact_table_combo.setEnabled(False)
+        self.compact_status_lbl.setText("Запуск безопасного сжатия пустых строк...")
+        w = _CompactSheetWorker(self.sheets, tbl, self.cache_db, active_year, mode="compact", parent=self)
+        w.progress.connect(self.compact_status_lbl.setText)
+        w.finished_ok.connect(lambda res, tn=tname, yr=active_year: self._on_compact_done(res, tn, yr))
+        w.failed.connect(self._on_compact_failed)
+        self._compact_worker = w
+        w.start()
+
+    def _on_compact_done(self, res: Dict[str, Any], tname: str, active_year: str) -> None:
+        self.btn_compact_gaps.setEnabled(True)
+        self.compact_table_combo.setEnabled(True)
+        rem_rows = int(res.get("removed_rows") or 0)
+        rem_gaps = int(res.get("removed_gaps") or 0)
+        upd_det = int(res.get("updated_details") or 0)
+        new_last = int(res.get("new_last_row") or 0)
+        self.compact_status_lbl.setText(
+            f"Выполнено: удалено {rem_rows:,} пустых строк ({rem_gaps} разрывов), обновлено «Детали»: {upd_det}.".replace(",", " ")
+        )
+        self.archives_loaded.emit()
+        QMessageBox.information(
+            self,
+            "Таблица приведена в порядок",
+            f"Таблица «{tname}» (лист «{active_year}») успешно сжата!\n\n"
+            f"• Удалено пустых строк: {rem_rows:,} ({rem_gaps} разрывов)\n"
+            f"• Обновлено ссылок в листе «Детали»: {upd_det}\n"
+            f"• Новая последняя строка листа: {new_last:,}\n\n"
+            f"Локальный кэш уже обновлён. Остальные ПК подтянут порядок автоматически (или по кнопке «Обновить»).".replace(",", " "),
+        )
+
+    def _on_compact_failed(self, err: str) -> None:
+        self.btn_compact_gaps.setEnabled(True)
+        self.compact_table_combo.setEnabled(True)
+        self.compact_status_lbl.setText(f"Ошибка: {err}")
+        QMessageBox.critical(self, "Ошибка обслуживания таблицы", f"Не удалось выполнить сжатие пустых строк:\n\n{err}")
 
     def _push_counter(self) -> None:
         self._apply_draft_to_config(save=False)

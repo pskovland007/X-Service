@@ -1844,6 +1844,17 @@ class CacheDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def is_number_already_used(self, number: str) -> bool:
+        num = (number or "").strip()
+        if not num:
+            return False
+        with self._connect() as conn:
+            r1 = conn.execute("SELECT 1 FROM records WHERE number = ? LIMIT 1", (num,)).fetchone()
+            if r1 is not None:
+                return True
+            r2 = conn.execute("SELECT 1 FROM work_buffer_items WHERE number = ? LIMIT 1", (num,)).fetchone()
+            return r2 is not None
+
     def find_history_by_number(self, number: str, limit: int = 30) -> List[Dict[str, Any]]:
         num = (number or "").strip()
         if not num:

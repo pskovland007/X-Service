@@ -1566,19 +1566,36 @@ class EmployeeTab(QWidget):
             self.btn_new_num.setToolTip("Запас номеров пуст — нажмите для бронирования блока в Google.")
 
     def _pop_unique_number(self) -> Optional[int]:
-        num = self.config.pop_reserved_number()
+        skipped = 0
+        num = None
+        for _ in range(50):
+            cand = self.config.pop_reserved_number()
+            if cand is None:
+                break
+            if self.cache_db.is_number_already_used(str(cand)):
+                skipped += 1
+                continue
+            num = cand
+            break
+
         if num is None:
+            self.update_reserve_badge()
             self.request_reserve_numbers.emit()
+            extra_note = f" (пропущено уже занятых номеров из старого запаса: {skipped})" if skipped > 0 else ""
             QMessageBox.information(
                 self,
                 "Бронирование номеров",
-                "Локальный запас номеров сейчас пополняется из Google.\n"
+                f"Локальный запас номеров сейчас пополняется из Google{extra_note}.\n"
                 "Подождите 1–2 секунды и нажмите «+ Новый №» снова.",
             )
             return None
         self.update_reserve_badge()
         if len(self.config.get_reserved_numbers()) < 3:
             self.request_reserve_numbers.emit()
+        if skipped > 0:
+            self.status_message.emit(
+                f"Выдан свободный № {num} (автоматически пропущено занятых из старого запаса: {skipped})"
+            )
         return num
 
     def _assign_new_number(self) -> None:
