@@ -178,10 +178,10 @@ class EmployeeTableModel(QAbstractTableModel):
 
                 if idx_in_day == 0:
                     is_new_client = True
-                elif c_key != "__fl__" and c_key == prev_client:
-                    # Same organization on the same day always stays in one visual block
-                    is_new_client = False
                 elif org_exp == 1:
+                    # Explicit Column A entry starts an independent party block (for both orgs and Физ. лицо)
+                    is_new_client = True
+                elif c_key != prev_client:
                     is_new_client = True
                 elif org_exp == 0:
                     is_new_client = False
@@ -217,6 +217,11 @@ class EmployeeTableModel(QAbstractTableModel):
         return False
 
     def is_new_day_row(self, row: int) -> bool:
+        return False
+
+    def is_new_client_row(self, row: int) -> bool:
+        if 0 <= row < len(self._meta):
+            return bool(self._meta[row].get("is_new_client", False))
         return False
 
     def client_batch_row_indices(self, row: int) -> List[int]:
@@ -393,9 +398,11 @@ class BufferBatchDialog(QDialog):
         cache_db: CacheDB,
         config: Optional[AppConfig] = None,
         parent=None,
+        display_title: str = "",
     ):
         super().__init__(parent)
         self.org_name = org_name
+        self.display_title = (display_title or "").strip() or org_name
         self.file_id = file_id
         self.batch_key = batch_key
         self.cache_db = cache_db
@@ -404,14 +411,14 @@ class BufferBatchDialog(QDialog):
         self.result_action: str = ""  # "continue" | "finalize" | "cancel_batch"
         self.was_modified: bool = False
 
-        self.setWindowTitle(f"В работе — {org_name}")
+        self.setWindowTitle(f"В работе — {self.display_title}")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
         hdr = QLabel(
-            f"<b>Отложенная партия: {org_name}</b><br>"
+            f"<b>Отложенная партия: {self.display_title}</b><br>"
             f"<span style='color:#566573;font-size:9pt;'>"
             f"Двойной клик по строке — редактировать. Все присвоенные номера уже закреплены за этими картриджами. "
             f"Нажмите «Завершить партию», чтобы перенести весь блок целиком в журнал и Google Таблицу."
@@ -530,7 +537,11 @@ class BufferBatchDialog(QDialog):
             new_org = str(upd.get("org") or self.org_name).strip()
             upd_clean = dict(upd)
             upd_clean["org"] = new_org
-            upd_clean["batch_key"] = _norm_org_key(new_org)
+            # Preserve this batch's own batch_key (e.g. 'агроинформ::2') unless the user moved the item to another client!
+            if _norm_org_key(new_org) == _norm_org_key(self.org_name):
+                upd_clean["batch_key"] = self.batch_key
+            else:
+                upd_clean["batch_key"] = _norm_org_key(new_org)
             if self.cache_db.update_buffer_item(iid, upd_clean):
                 self.was_modified = True
                 self._reload_rows()
@@ -635,6 +646,7 @@ class EmployeeTab(QWidget):
         self._current_is_inkjet: bool = False
         self._duplicate_mode: bool = False
         self._client_explicitly_chosen: bool = True
+        self._active_buffer_batch_key: str = ""
         self._undo_stack: List[Dict[str, Any]] = []
         self._clipboard_records: List[Dict[str, Any]] = []
         self._inline_num_popup: Optional[InlineNumberPopup] = None
@@ -687,7 +699,7 @@ class EmployeeTab(QWidget):
 
         self.btn_new_client = QPushButton("Новый клиент")
         self.btn_new_client.setFixedSize(114, 28)
-        self.btn_new_client.setToolTip("Очистить поле клиента (пока не меняете — продолжаем этого же клиента)")
+        self.btn_new_client.setToolTip("Очистить поле клиента и начать новую партию (даже для той же организации — отдельно в журнале и в буфере «В работе»)")
         self.btn_new_client.clicked.connect(self._clear_client)
 
         row1_right = QHBoxLayout()
@@ -1193,6 +1205,35 @@ class EmployeeTab(QWidget):
             act_unbill.triggered.connect(lambda: self._mark_selected_billed(False))
             menu.addAction(act_unbill)
 
+            # Party split / merge actions for the selected row
+            sel_m = self.table_view.selectionModel()
+            sel_r_indices = sorted({i.row() for i in sel_m.selectedRows()}) if sel_m else []
+            can_split_party = False
+            can_merge_party = False
+            split_row_idx = -1
+            if len(sel_r_indices) == 1:
+                r0 = sel_r_indices[0]
+                cur_r = self.table_model.row_at(r0)
+                prev_r = self.table_model.row_at(r0 - 1) if r0 > 0 else None
+                if cur_r and prev_r and not bool(cur_r.get("is_archive")):
+                    same_day_prev = date_sort_key(str(cur_r.get("date_str") or "")) == date_sort_key(str(prev_r.get("date_str") or ""))
+                    if same_day_prev:
+                        if not self.table_model.is_new_client_row(r0):
+                            can_split_party = True
+                            split_row_idx = r0
+                        elif _norm_org_key(str(cur_r.get("org") or "")) == _norm_org_key(str(prev_r.get("org") or "")):
+                            can_merge_party = True
+                            split_row_idx = r0
+
+            if can_split_party:
+                act_split = QAction("Отделить в новую партию (с этой строки)", menu)
+                act_split.triggered.connect(lambda _chk=False, ri=split_row_idx: self._toggle_row_party_boundary(ri, split=True))
+                menu.addAction(act_split)
+            elif can_merge_party:
+                act_merge = QAction("Объединить с партией выше", menu)
+                act_merge.triggered.connect(lambda _chk=False, ri=split_row_idx: self._toggle_row_party_boundary(ri, split=False))
+                menu.addAction(act_merge)
+
             menu.addSeparator()
 
             act_to_buf = QAction("⏳ Отложить партию в буфер «В работе»", menu)
@@ -1240,6 +1281,28 @@ class EmployeeTab(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         ) == QMessageBox.StandardButton.Yes:
             self._delete_records(recs)
+
+    def _toggle_row_party_boundary(self, row_idx: int, split: bool = True) -> None:
+        if not self._is_active_sheet_selected():
+            return
+        rec = self.table_model.row_at(row_idx)
+        if not rec or bool(rec.get("is_archive")):
+            return
+        fresh = self.cache_db.resolve_record(
+            record_id=int(rec.get("id") or 0),
+            file_id=str(rec.get("file_id") or self.table_cfg["spreadsheet_id"]),
+            sheet_name=str(rec.get("sheet_name") or self.sheet_combo.currentText() or self.active_year),
+            row_num=int(rec.get("row_num") or 0),
+        )
+        orig = fresh or dict(rec)
+        upd = dict(orig)
+        upd["org_explicit"] = 1 if split else 0
+        self._apply_record_edit(orig, upd, push_undo=True)
+        org_disp = FL_DISPLAY if is_individual_client(str(orig.get("org") or "")) else str(orig.get("org") or "")
+        if split:
+            self.status_message.emit(f"Строка отделена в новую партию клиента «{org_disp}» (отмена — Ctrl+Z)")
+        else:
+            self.status_message.emit(f"Строка объединена с партией выше «{org_disp}» (отмена — Ctrl+Z)")
 
     def _open_table_settings(self) -> None:
         dlg = TableSettingsDialog(
@@ -1452,9 +1515,13 @@ class EmployeeTab(QWidget):
 
     def _on_client_explicitly_changed(self, _text: str = "") -> None:
         self._client_explicitly_chosen = True
+        self._active_buffer_batch_key = ""
+        self._refresh_buffer_bar()
 
     def _clear_client(self) -> None:
         self._client_explicitly_chosen = True
+        self._active_buffer_batch_key = ""
+        self._refresh_buffer_bar()
         self.client_box.clear()
         self.client_box.setFocus()
 
@@ -1731,10 +1798,8 @@ class EmployeeTab(QWidget):
         - Different client from previous row -> always 1
         - Same client on same day:
             * If force_continue_batch -> 0 (e.g. Ctrl+D / Ctrl+V continuation)
-            * If client is 'Физ. лицо':
-                - If user explicitly re-selected 'Физ. лицо' -> 1 (separate walk-in customer!)
-                - If user did NOT re-select -> 0 (multiple cartridges of the SAME walk-in customer!)
-            * If client is an organization -> 0 (batch continuation)
+            * If user clicked 'Новый клиент' or explicitly re-selected client -> 1 (starts a separate party!)
+            * If user did NOT change client -> 0 (continues the current party)
         """
         last_rec = self.cache_db.get_last_sheet_record(self.table_cfg["spreadsheet_id"], self.active_year)
         if not last_rec:
@@ -1747,11 +1812,34 @@ class EmployeeTab(QWidget):
             return 1
         if force_continue_batch:
             return 0
-        if is_individual_client(org) and self._client_explicitly_chosen:
+        if self._client_explicitly_chosen:
             return 1
         return 0
 
+    @staticmethod
+    def _batch_display_labels(batches: List[Dict[str, Any]]) -> Dict[str, str]:
+        """Returns clean display labels: 'Агроинформ' if single batch, or 'Агроинформ #1', 'Агроинформ #2' if >1."""
+        fam_counts: Dict[str, int] = {}
+        for b in batches:
+            fam = _norm_org_key(str(b.get("org") or "Клиент"))
+            fam_counts[fam] = fam_counts.get(fam, 0) + 1
+        fam_seen: Dict[str, int] = {}
+        labels: Dict[str, str] = {}
+        for b in batches:
+            bkey = str(b.get("batch_key") or "")
+            org = str(b.get("org") or "Клиент")
+            fam = _norm_org_key(org)
+            if fam_counts.get(fam, 0) > 1:
+                idx_num = fam_seen.get(fam, 0) + 1
+                fam_seen[fam] = idx_num
+                labels[bkey] = f"{org} #{idx_num}"
+            else:
+                labels[bkey] = org
+        return labels
+
     def _refresh_buffer_bar(self) -> None:
+        if not hasattr(self, "buffer_chips_flow"):
+            return
         while self.buffer_chips_flow.count():
             it = self.buffer_chips_flow.takeAt(0)
             if it.widget():
@@ -1763,23 +1851,44 @@ class EmployeeTab(QWidget):
 
         batches = self.cache_db.get_buffer_batches(self.table_cfg["spreadsheet_id"])
         if not batches:
+            self._active_buffer_batch_key = ""
             self.buffer_bar.setVisible(False)
             return
+
+        valid_keys = {str(b.get("batch_key") or "") for b in batches}
+        if self._active_buffer_batch_key and self._active_buffer_batch_key not in valid_keys:
+            self._active_buffer_batch_key = ""
+
+        disp_labels = self._batch_display_labels(batches)
+        cur_active_key = "" if self._client_explicitly_chosen else self._active_buffer_batch_key
 
         for b in batches:
             bkey = str(b.get("batch_key") or "")
             org = str(b.get("org") or "Клиент")
+            disp = disp_labels.get(bkey, org)
             cnt = int(b.get("item_count") or 0)
-            chip = QPushButton(f"{org} ({cnt} шт.)  ▸")
+            is_cur = bool(cur_active_key and bkey == cur_active_key)
+            chip = QPushButton(f"{disp} ({cnt} шт.)  ▸")
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.setFixedHeight(26)
-            chip.setStyleSheet(
-                "QPushButton { background-color: #FFFFFF; color: #7D6608; border: 1.5px solid #D68910; "
-                "border-radius: 13px; padding: 1px 12px; font-weight: 600; font-size: 9pt; }"
-                "QPushButton:hover { background-color: #FDEBD0; color: #5D4A04; }"
+            if is_cur:
+                chip.setStyleSheet(
+                    "QPushButton { background-color: #FCF3CF; color: #5D4A04; border: 2px solid #B7791F; "
+                    "border-radius: 13px; padding: 1px 12px; font-weight: 700; font-size: 9pt; }"
+                    "QPushButton:hover { background-color: #F9E79F; color: #4A3A03; }"
+                )
+                tip_extra = " (активна — след. «⏳ В работу» добавится сюда)"
+            else:
+                chip.setStyleSheet(
+                    "QPushButton { background-color: #FFFFFF; color: #7D6608; border: 1.5px solid #D68910; "
+                    "border-radius: 13px; padding: 1px 12px; font-weight: 600; font-size: 9pt; }"
+                    "QPushButton:hover { background-color: #FDEBD0; color: #5D4A04; }"
+                )
+                tip_extra = ""
+            chip.setToolTip(
+                f"Открыть отложенную партию «{disp}» ({cnt} шт.){tip_extra}: просмотр, редактирование, продолжить или завершить в журнал"
             )
-            chip.setToolTip(f"Открыть отложенную партию «{org}» ({cnt} шт.): просмотр, продолжить или завершить в журнал")
-            chip.clicked.connect(lambda _chk=False, k=bkey, o=org: self._open_buffer_batch(k, o))
+            chip.clicked.connect(lambda _chk=False, k=bkey, o=org, d=disp: self._open_buffer_batch(k, o, d))
             self.buffer_chips_flow.addWidget(chip)
 
         self.buffer_bar.setVisible(True)
@@ -1826,9 +1935,21 @@ class EmployeeTab(QWidget):
         if not entry:
             return
         org = entry["org"]
-        bkey = _norm_org_key(org)
+        base_key = _norm_org_key(org)
+        fid = self.table_cfg["spreadsheet_id"]
+
+        # Continue the currently active buffer batch unless user explicitly clicked 'Новый клиент' / switched client!
+        cur_bkey = self._active_buffer_batch_key
+        same_family_active = bool(
+            cur_bkey and (cur_bkey == base_key or cur_bkey.startswith(base_key + "::"))
+        )
+        if not self._client_explicitly_chosen and same_family_active:
+            bkey = cur_bkey
+        else:
+            bkey = self.cache_db.allocate_new_buffer_batch_key(fid, org)
+
         item = dict(entry)
-        item["file_id"] = self.table_cfg["spreadsheet_id"]
+        item["file_id"] = fid
         item["file_name"] = self.table_cfg["name"]
         item["sheet_name"] = self.active_year
         item["batch_key"] = bkey
@@ -1836,19 +1957,24 @@ class EmployeeTab(QWidget):
         self.cache_db.add_buffer_item(item)
         self._duplicate_mode = False
         self._client_explicitly_chosen = False
+        self._active_buffer_batch_key = bkey
         self._reset_after_add()
         self.reload_autocomplete()
         self._refresh_buffer_bar()
-        total_in_batch = len(self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], bkey))
+
+        all_batches = self.cache_db.get_buffer_batches(fid)
+        disp = self._batch_display_labels(all_batches).get(bkey, org)
+        total_in_batch = len(self.cache_db.get_buffer_items(fid, bkey))
         self.status_message.emit(
-            f"⏳ Отложено в буфер «{org}» ({total_in_batch} шт.) — можно обслужить другого клиента или продолжить партию"
+            f"⏳ Отложено в буфер «{disp}» ({total_in_batch} шт.) — «Новый клиент» начнёт отдельную партию"
         )
 
-    def _open_buffer_batch(self, batch_key: str, org_name: str) -> None:
+    def _open_buffer_batch(self, batch_key: str, org_name: str, display_title: str = "") -> None:
         items = self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], batch_key)
         if not items:
             self._refresh_buffer_bar()
             return
+        disp = (display_title or "").strip() or org_name
         dlg = BufferBatchDialog(
             org_name=org_name,
             items=items,
@@ -1857,15 +1983,21 @@ class EmployeeTab(QWidget):
             cache_db=self.cache_db,
             config=self.config,
             parent=self,
+            display_title=disp,
         )
         dlg.exec()
         if dlg.result_action == "continue":
             self.client_box.setText(org_name)
             self._client_explicitly_chosen = False
+            self._active_buffer_batch_key = batch_key
+            self._refresh_buffer_bar()
             self.cart_box.setFocus()
-            self.status_message.emit(f"Продолжаем партию «{org_name}» — добавляйте следующие картриджи через «⏳ В работу»")
+            self.status_message.emit(f"Продолжаем партию «{disp}» — добавляйте следующие картриджи через «⏳ В работу»")
         elif dlg.result_action == "finalize":
-            self._finalize_buffer_batch(batch_key, org_name)
+            self._finalize_buffer_batch(batch_key, org_name, display_title=disp)
+        elif dlg.result_action == "cancel_batch":
+            if self._active_buffer_batch_key == batch_key:
+                self._active_buffer_batch_key = ""
         if dlg.was_modified or dlg.result_action in ("cancel_batch", "finalize"):
             self._refresh_buffer_bar()
 
@@ -1921,16 +2053,36 @@ class EmployeeTab(QWidget):
         if ans != QMessageBox.StandardButton.Yes:
             return
 
-        # 1. Copy every record into persistent work_buffer_items in original chronological order
-        for r in batch_recs:
+        # 1. Copy every record into persistent work_buffer_items in original chronological order,
+        # allocating a fresh independent batch_key per distinct moved journal block!
+        fid = self.table_cfg["spreadsheet_id"]
+        row_to_bkey: Dict[int, str] = {}
+        for r_idx in sorted(expanded_rows):
+            if r_idx in row_to_bkey:
+                continue
+            r_obj = self.table_model.row_at(r_idx)
+            if not r_obj:
+                continue
+            org_r0 = str(r_obj.get("org") or "").strip()
+            org_c0 = FL_DISPLAY if is_individual_client(org_r0) else org_r0
+            alloc_k = self.cache_db.allocate_new_buffer_batch_key(fid, org_c0)
+            for grp_i in self.table_model.client_batch_row_indices(r_idx):
+                if grp_i in expanded_rows:
+                    row_to_bkey[grp_i] = alloc_k
+
+        for r_idx in sorted(expanded_rows):
+            r = self.table_model.row_at(r_idx)
+            if not r:
+                continue
             org_raw = str(r.get("org") or "").strip()
             org_clean = FL_DISPLAY if is_individual_client(org_raw) else org_raw
+            bkey_alloc = row_to_bkey.get(r_idx) or self.cache_db.allocate_new_buffer_batch_key(fid, org_clean)
             self.cache_db.add_buffer_item(
                 {
-                    "file_id": self.table_cfg["spreadsheet_id"],
+                    "file_id": fid,
                     "file_name": self.table_cfg["name"],
                     "sheet_name": str(r.get("sheet_name") or self.active_year),
-                    "batch_key": _norm_org_key(org_clean),
+                    "batch_key": bkey_alloc,
                     "org": org_clean,
                     "cartridge": str(r.get("cartridge") or ""),
                     "number": str(r.get("number") or ""),
@@ -1972,12 +2124,13 @@ class EmployeeTab(QWidget):
             f"⏳ Партия «{title_org}» ({len(batch_recs)} шт.) перенесена в буфер «В работе»"
         )
 
-    def _finalize_buffer_batch(self, batch_key: str, org_name: str) -> None:
+    def _finalize_buffer_batch(self, batch_key: str, org_name: str, display_title: str = "") -> None:
         items = self.cache_db.get_buffer_items(self.table_cfg["spreadsheet_id"], batch_key)
         if not items:
             return
         finish_date = datetime.now().strftime("%d.%m.%Y")
         created_records: List[Dict[str, Any]] = []
+        disp = (display_title or "").strip() or org_name
 
         prev_buf_sig = None
         for idx, it in enumerate(items):
@@ -2000,7 +2153,7 @@ class EmployeeTab(QWidget):
                 "details_json": str(it.get("details_json") or ""),
                 "is_inkjet": bool(it.get("is_inkjet")),
             }
-            if org_exp == 0 and is_individual_client(org) and prev_buf_sig:
+            if org_exp == 0 and prev_buf_sig:
                 rec["batch_prev_sig"] = dict(prev_buf_sig)
             prev_buf_sig = {
                 "cartridge": str(it.get("cartridge") or "").strip(),
@@ -2020,6 +2173,9 @@ class EmployeeTab(QWidget):
             created_records.append(rec_id_copy)
 
         self.cache_db.delete_buffer_batch(self.table_cfg["spreadsheet_id"], batch_key)
+        if self._active_buffer_batch_key == batch_key:
+            self._active_buffer_batch_key = ""
+        self._client_explicitly_chosen = True
         self._log_audit_events(created_records, f"Завершил партию ({len(created_records)} шт.)")
         self._refresh_buffer_bar()
         self.reload_autocomplete()
@@ -2027,7 +2183,7 @@ class EmployeeTab(QWidget):
         self.data_changed.emit()
         self.request_flush_queue.emit()
         self.status_message.emit(
-            f"Партия «{org_name}» ({len(created_records)} шт.) перенесена в журнал одним блоком"
+            f"Партия «{disp}» ({len(created_records)} шт.) перенесена в журнал отдельным блоком"
         )
 
     def _submit_record(self) -> None:
@@ -2058,7 +2214,7 @@ class EmployeeTab(QWidget):
 
         org_explicit = self._compute_org_explicit_for_new_row(org, date_str, force_continue_batch=False)
         batch_prev_sig = None
-        if org_explicit == 0 and is_individual_client(org):
+        if org_explicit == 0:
             _prev_r = self.cache_db.get_last_sheet_record(self.table_cfg["spreadsheet_id"], self.active_year)
             if _prev_r:
                 batch_prev_sig = {
@@ -2101,8 +2257,11 @@ class EmployeeTab(QWidget):
         self._log_audit_events([rec_with_id], "Создал запись")
         self._push_undo({"action": "add", "record_id": local_id, "snapshot": dict(record)})
         self._duplicate_mode = False
-        # Mark client as continuing so subsequent cartridges for same person stay in the same batch!
+        # Mark client as continuing so subsequent cartridges stay in the same party!
         self._client_explicitly_chosen = False
+        if self._active_buffer_batch_key:
+            self._active_buffer_batch_key = ""
+            self._refresh_buffer_bar()
         self._reset_after_add()
         self.reload_autocomplete()
         self.reload_table(scroll_to_bottom=True)
@@ -2491,6 +2650,8 @@ class EmployeeTab(QWidget):
                 diff_parts.append("комментарий")
             if int(original.get("wear") or 0) != int(updated.get("wear") or 0):
                 diff_parts.append("износ")
+            if int(original.get("org_explicit", -1)) != int(updated.get("org_explicit", -1)):
+                diff_parts.append("новая партия" if int(updated.get("org_explicit", -1)) == 1 else "объединил партию")
             self._log_audit_events([updated], "Изменил запись", details=", ".join(diff_parts))
             self._push_undo({"action": "edit", "record_id": rec_id, "previous": original})
             self.reload_table(scroll_to_bottom=False)

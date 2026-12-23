@@ -4130,6 +4130,37 @@ class CacheDB:
                 self._upsert_catalog_model_locked(conn, cart, is_inkjet=is_ink, add_count=1, overwrite_case=False, update_inkjet=False)
             return new_id
 
+    def allocate_new_buffer_batch_key(self, file_id: str, org: str) -> str:
+        """
+        Allocates a unique batch_key for a new independent deferred party of `org` in `file_id`:
+        - First active party -> base_key (e.g. 'агроинформ' or '__fl__')
+        - Subsequent parallel parties -> 'base_key::2', 'base_key::3', ...
+        """
+        o_clean = str(org or "").strip()
+        base = "__fl__" if is_individual_client(o_clean) else o_clean.lower()
+        if not base:
+            base = "client"
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT batch_key FROM work_buffer_items WHERE file_id = ?",
+                (str(file_id or ""),),
+            ).fetchall()
+        existing = [str(r["batch_key"] or "") for r in rows]
+        same_family = [k for k in existing if k == base or k.startswith(base + "::")]
+        if not same_family:
+            return base
+        max_n = 1
+        for k in same_family:
+            if k == base:
+                max_n = max(max_n, 1)
+            else:
+                tail = k.split("::", 1)[1]
+                try:
+                    max_n = max(max_n, int(tail))
+                except ValueError:
+                    max_n = max(max_n, 1)
+        return f"{base}::{max_n + 1}"
+
     def get_buffer_batches(self, file_id: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(

@@ -1711,28 +1711,27 @@ class SheetsClient:
         )
         org_explicit_flag = record.get("org_explicit", -1)
 
-        # Strict Column A guard: NEVER leave Column A blank unless the actual row directly above in Google
-        # belongs to the SAME client on the SAME day (and same walk-in batch for Физ. лицо)!
+        # Strict Column A guard:
+        # - NEVER leave Column A blank if the row directly above belongs to another client or another day.
+        # - Honor org_explicit == 1 for BOTH organizations and Физ. лицо so separate parties of the same
+        #   client on the same day stay cleanly separated in Google Sheets without dummy '1/2/3' suffixes!
         if not same_org_batch:
             sheet_org = rec_org
-        elif not is_individual_client(rec_org):
-            sheet_org = ""
-        else:
-            if org_explicit_flag == 1:
-                sheet_org = rec_org
-            elif org_explicit_flag == 0:
-                prev_sig = record.get("batch_prev_sig")
-                if isinstance(prev_sig, dict) and recent_rows:
-                    top_r = recent_rows[-1]
-                    sig_ok = (
-                        top_r["cartridge"].lower() == _clean_num_str(prev_sig.get("cartridge") or "").lower()
-                        and top_r["number"].lower() == _clean_num_str(prev_sig.get("number") or "").lower()
-                    )
-                    sheet_org = "" if sig_ok else rec_org
-                else:
-                    sheet_org = ""
+        elif org_explicit_flag == 1:
+            sheet_org = rec_org
+        elif org_explicit_flag == 0:
+            prev_sig = record.get("batch_prev_sig")
+            if isinstance(prev_sig, dict) and recent_rows:
+                top_r = recent_rows[-1]
+                sig_ok = (
+                    top_r["cartridge"].lower() == _clean_num_str(prev_sig.get("cartridge") or "").lower()
+                    and top_r["number"].lower() == _clean_num_str(prev_sig.get("number") or "").lower()
+                )
+                sheet_org = "" if sig_ok else rec_org
             else:
-                sheet_org = rec_org
+                sheet_org = ""
+        else:
+            sheet_org = rec_org if is_individual_client(rec_org) else ""
 
         sheet_date = "" if same_day else rec_date
 
@@ -2133,8 +2132,11 @@ class SheetsClient:
         rec_org = str(record.get("org", "")).strip()
         rec_date = normalize_date_str(str(record.get("date_str", "")))
         same_day = bool(prev_date and rec_date and prev_date == rec_date)
+        org_ren = (catalog_rules or {}).get("org_renames") or {}
+        prev_org_c = prev_org if is_individual_client(prev_org) else (_resolve_canonical_name(prev_org, org_ren) if org_ren else prev_org)
+        rec_org_c = rec_org if is_individual_client(rec_org) else (_resolve_canonical_name(rec_org, org_ren) if org_ren else rec_org)
         same_org = bool(
-            same_day and prev_org and rec_org and self._norm_client_cmp(prev_org) == self._norm_client_cmp(rec_org)
+            same_day and prev_org and rec_org and self._norm_client_cmp(prev_org_c) == self._norm_client_cmp(rec_org_c)
         )
         org_explicit_flag = record.get("org_explicit", -1)
 
