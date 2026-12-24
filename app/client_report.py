@@ -1244,7 +1244,18 @@ class ClientReportWidget(QWidget):
             grouped_c.setdefault(key, []).append(rec)
         for (fid, fname, sh), recs in grouped_c.items():
             rec_ids = [int(x["id"]) for x in recs if int(x.get("id") or 0) > 0]
-            row_nums = [int(x["row_num"]) for x in recs if int(x.get("row_num") or 0) >= 2 and not x.get("pending")]
+            row_nums = [int(x["row_num"]) for x in recs if 2 <= int(x.get("row_num") or 0) < 1_000_000 and not x.get("pending")]
+            row_fps_c = {
+                str(int(x["row_num"])): {
+                    "org": str(x.get("org") or "").strip(),
+                    "cartridge": str(x.get("cartridge") or "").strip(),
+                    "number": str(x.get("number") or "").strip(),
+                    "work": str(x.get("work") or "").strip(),
+                    "date_str": normalize_date_str(str(x.get("date_str") or "")),
+                }
+                for x in recs
+                if 2 <= int(x.get("row_num") or 0) < 1_000_000 and not x.get("pending")
+            }
             if rec_ids:
                 self.cache_db.set_records_billed_local(rec_ids, True)
                 if fid:
@@ -1254,7 +1265,7 @@ class ClientReportWidget(QWidget):
                         file_name=fname,
                         sheet_name=sh,
                         local_record_id=0,
-                        payload={"billed": True, "record_ids": rec_ids, "row_nums": row_nums},
+                        payload={"billed": True, "record_ids": rec_ids, "row_nums": row_nums, "row_fingerprints": row_fps_c},
                     )
 
         grouped_p: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
@@ -1263,7 +1274,17 @@ class ClientReportWidget(QWidget):
             grouped_p.setdefault(key, []).append(rec)
         for (fid, fname, sh), recs in grouped_p.items():
             rec_ids = [int(x["id"]) for x in recs if int(x.get("id") or 0) > 0]
-            row_nums = [int(x["row_num"]) for x in recs if int(x.get("row_num") or 0) >= 2 and not x.get("pending")]
+            row_nums = [int(x["row_num"]) for x in recs if 2 <= int(x.get("row_num") or 0) < 1_000_000 and not x.get("pending")]
+            row_fps_p = {
+                str(int(x["row_num"])): {
+                    "client": str(x.get("client") or "").strip(),
+                    "device": str(x.get("device") or "").strip(),
+                    "serial": str(x.get("serial") or "").strip(),
+                    "date_str": normalize_date_str(str(x.get("date_str") or "")),
+                }
+                for x in recs
+                if 2 <= int(x.get("row_num") or 0) < 1_000_000 and not x.get("pending")
+            }
             if rec_ids:
                 self.cache_db.set_printer_records_billed_local(rec_ids, True)
                 if fid and fid != "LOCAL_PRINTERS_TEST":
@@ -1273,7 +1294,7 @@ class ClientReportWidget(QWidget):
                         file_name=fname,
                         sheet_name=sh,
                         local_record_id=0,
-                        payload={"billed": True, "record_ids": rec_ids, "row_nums": row_nums},
+                        payload={"billed": True, "record_ids": rec_ids, "row_nums": row_nums, "row_fingerprints": row_fps_p},
                     )
 
         self.recalculate()

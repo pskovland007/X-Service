@@ -968,18 +968,21 @@ class SheetsClient:
                 by_key[(num, cart.lower(), date_str)] = entry
         return by_row, by_key
 
-    def _read_column_a_green_rows_range(
+    def _read_column_a_green_rows_checked(
         self,
         sh: Any,
         sheet_name: str,
         start_row: int,
         end_row: int,
         progress_cb: Optional[Callable[[str], None]] = None,
-    ) -> set:
-        """Reads green fills on column A in large 10,000-row batches with automatic 429 quota recovery."""
+    ) -> Tuple[set, bool]:
+        """
+        Reads green fills on column A in 10,000-row batches with automatic 429 quota recovery.
+        Returns (green_rows_set, all_chunks_succeeded). Never silently wipes green fills on network failure!
+        """
         green_rows = set()
         if end_row < start_row:
-            return green_rows
+            return green_rows, True
         safe_title = sheet_name.replace("'", "''")
         sub_step = 10000
         fields = (
@@ -987,6 +990,7 @@ class SheetsClient:
             "effectiveFormat(backgroundColor,backgroundColorStyle.rgbColor)"
             ")"
         )
+        all_ok = True
         cur = start_row
         while cur <= end_row:
             sub_end = min(cur + sub_step - 1, end_row)
@@ -1005,12 +1009,31 @@ class SheetsClient:
                             vals = r_obj.get("values") or []
                             if vals and _cell_has_green_fill(vals[0]):
                                 green_rows.add(cur + offset)
-            except Exception:
-                pass
+            except Exception as exc:
+                all_ok = False
+                _LOG.warning(
+                    "Не удалось прочитать зелёные отметки %s (%s) — сохраняем кэш счетов без сброса: %s",
+                    rng,
+                    sheet_name,
+                    exc,
+                )
             cur = sub_end + 1
             if cur <= end_row:
                 time.sleep(0.35)
-        return green_rows
+        return green_rows, all_ok
+
+    def _read_column_a_green_rows_range(
+        self,
+        sh: Any,
+        sheet_name: str,
+        start_row: int,
+        end_row: int,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> set:
+        greens, _ok = self._read_column_a_green_rows_checked(
+            sh, sheet_name, start_row, end_row, progress_cb=progress_cb
+        )
+        return greens
 
     def _read_column_a_green_rows(self, sh: Any, sheet_name: str, row_count: int) -> set:
         if row_count <= 0:
@@ -1040,13 +1063,19 @@ class SheetsClient:
                 pass
         ws = self.ensure_active_sheet(sh, active_year)
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
-        if values and not full_color_scan and len(values) > 2000 and cache_db.count_sheet_records(_g_sid, active_year) > 0:
-            tail_start = max(2, len(values) + 1 - 2000)
-            tail_greens = self._read_column_a_green_rows_range(sh, active_year, tail_start, len(values) + 1)
-            cached_greens = cache_db.get_billed_row_nums("records", _g_sid, active_year)
-            green_rows = {rn for rn in cached_greens if rn < tail_start} | tail_greens
+        cached_greens = cache_db.get_billed_row_nums("records", _g_sid, active_year)
+        if values and not full_color_scan and len(values) > 10000 and cache_db.count_sheet_records(_g_sid, active_year) > 0:
+            tail_start = max(2, len(values) + 1 - 10000)
+            tail_greens, ok_g = self._read_column_a_green_rows_checked(sh, active_year, tail_start, len(values) + 1)
+            if ok_g:
+                green_rows = {rn for rn in cached_greens if rn < tail_start} | tail_greens
+            else:
+                green_rows = cached_greens | tail_greens
+        elif values:
+            all_greens, ok_g = self._read_column_a_green_rows_checked(sh, active_year, 2, len(values) + 1)
+            green_rows = all_greens if ok_g else (cached_greens | all_greens)
         else:
-            green_rows = self._read_column_a_green_rows(sh, active_year, len(values))
+            green_rows = set()
         details_by_row, details_by_key = self._read_details_map(sh, active_year)
 
         slash_ord = detect_slash_date_order(r[5] for r in values if len(r) > 5 and r[5])
@@ -2506,6 +2535,276 @@ class SheetsClient:
         }
         _retry_on_quota(lambda: sh.batch_update({"requests": [req]}))
 
+    def _resolve_cartridge_billed_rows(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_nums: List[int],
+        row_fingerprints: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+        search_radius: int = 30,
+    ) -> Tuple[List[int], bool]:
+        """Verifies target cartridge rows before painting green/white; tracks ±30 row shifts in 1 API call."""
+        valid = sorted({int(r) for r in (row_nums or []) if 2 <= int(r) < 1_000_000})
+        if not valid or not isinstance(row_fingerprints, dict) or not row_fingerprints:
+            return valid, False
+
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self._get_cached_worksheet(sh, sheet_name)
+        min_rn, max_rn = valid[0], valid[-1]
+        if (max_rn - min_rn) > 400:
+            resolved_all: List[int] = []
+            any_shifted = False
+            for rn in valid:
+                exp = row_fingerprints.get(str(rn))
+                if not isinstance(exp, dict) or not exp:
+                    resolved_all.append(rn)
+                    continue
+                res_rn, _rmap = self._inspect_cartridge_window_and_locate(
+                    ws, rn, expected=exp, search_radius=search_radius, catalog_rules=catalog_rules
+                )
+                if res_rn >= 2:
+                    if res_rn != rn:
+                        any_shifted = True
+                    resolved_all.append(res_rn)
+                else:
+                    any_shifted = True
+            return sorted(set(resolved_all)), any_shifted
+
+        max_grid = int(getattr(ws, "row_count", 0) or 0)
+        w_end = max_rn + max(search_radius, 5)
+        if max_grid >= 2:
+            w_end = min(w_end, max_grid)
+        rows_map: Dict[int, Dict[str, Any]] = {}
+        for up_span in (45, 250, 1500, min_rn):
+            w_start = max(2, min_rn - up_span)
+            raw_vals = _retry_on_quota(
+                lambda s_r=w_start, e_r=w_end: ws.get(f"A{s_r}:F{e_r}", value_render_option="FORMATTED_VALUE")
+            ) or []
+            slash_ord = detect_slash_date_order(r[5] for r in raw_vals if len(r) > 5 and r[5])
+            cur_org, cur_date = "", ""
+            rows_map = {}
+            for offset, r in enumerate(raw_vals):
+                r_idx = w_start + offset
+                pad = list(r) + [""] * max(0, 6 - len(r))
+                raw_o = pad[0].strip()
+                cart = _clean_num_str(pad[1])
+                num = _clean_num_str(pad[2])
+                work = pad[3].strip()
+                master = pad[4].strip()
+                raw_d = sanitize_date_str(pad[5], slash_order=slash_ord)
+                if raw_o:
+                    cur_org = raw_o
+                if raw_d:
+                    cur_date = raw_d
+                rows_map[r_idx] = {
+                    "row_num": r_idx,
+                    "raw_org": raw_o,
+                    "eff_org": raw_o or cur_org,
+                    "cartridge": cart,
+                    "number": num,
+                    "work": work,
+                    "master": master,
+                    "raw_date": raw_d,
+                    "eff_date": raw_d or cur_date,
+                    "is_empty": not bool(raw_o or cart or num or work),
+                }
+            first_info = rows_map.get(min_rn)
+            if (first_info and first_info["eff_org"] and first_info["eff_date"]) or w_start <= 2:
+                break
+
+        resolved: List[int] = []
+        used: set = set()
+        any_shifted = False
+        for rn in valid:
+            exp = row_fingerprints.get(str(rn))
+            if not isinstance(exp, dict) or not exp:
+                resolved.append(rn)
+                used.add(rn)
+                continue
+            cand = rows_map.get(rn)
+            if (
+                cand is not None
+                and not cand["is_empty"]
+                and rn not in used
+                and self._row_matches_expected_fingerprint(cand, exp, catalog_rules=catalog_rules, is_exact_row=True)
+            ):
+                resolved.append(rn)
+                used.add(rn)
+                continue
+            best_m, best_d = 0, search_radius + 1
+            for r_idx, r_info in rows_map.items():
+                if r_info["is_empty"] or r_idx in used:
+                    continue
+                dist = abs(r_idx - rn)
+                if dist > search_radius or dist >= best_d:
+                    continue
+                if self._row_matches_expected_fingerprint(r_info, exp, catalog_rules=catalog_rules, is_exact_row=False):
+                    best_d, best_m = dist, r_idx
+            if best_m >= 2:
+                any_shifted = True
+                _LOG.warning(
+                    "Сдвиг строки при выставлении счёта (картриджи): ожидалась %d -> найдена в %d (%s / %s №%s)",
+                    rn,
+                    best_m,
+                    exp.get("org") or "—",
+                    exp.get("cartridge") or "—",
+                    exp.get("number") or "—",
+                )
+                resolved.append(best_m)
+                used.add(best_m)
+            else:
+                any_shifted = True
+                _LOG.warning(
+                    "Защита счёта (картриджи): строка %d не совпала с отпечатком (%s / %s №%s) в окне ±%d — пропущена",
+                    rn,
+                    exp.get("org") or "—",
+                    exp.get("cartridge") or "—",
+                    exp.get("number") or "—",
+                    search_radius,
+                )
+        return sorted(set(resolved)), any_shifted
+
+    def _resolve_printer_billed_rows(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_nums: List[int],
+        row_fingerprints: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+        search_radius: int = 30,
+    ) -> Tuple[List[int], bool]:
+        """Verifies target printer rows before painting green/white; tracks ±30 row shifts in 1 API call."""
+        valid = sorted({int(r) for r in (row_nums or []) if 2 <= int(r) < 1_000_000})
+        if not valid or not isinstance(row_fingerprints, dict) or not row_fingerprints:
+            return valid, False
+
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self._get_cached_worksheet(sh, sheet_name)
+        has_receipt = self._get_printer_has_receipt(sh, ws, sheet_name)
+        org_ren = (catalog_rules or {}).get("org_renames") or {}
+
+        def _norm_prn_cl(s: str) -> str:
+            st = str(s or "").strip()
+            if not st:
+                return ""
+            if is_individual_client(st):
+                return "__fl__"
+            canon = _resolve_canonical_name(st, org_ren) if org_ren else st
+            return self._norm_client_cmp(canon)
+
+        def _match_prn(r_info: Dict[str, Any], exp: Dict[str, Any], is_exact: bool) -> bool:
+            exp_dev = str(exp.get("device") or "").strip().lower()
+            row_dev = str(r_info.get("device") or "").strip().lower()
+            if exp_dev and row_dev and exp_dev != row_dev:
+                return False
+            exp_sn = _clean_num_str(exp.get("serial") or "").lower()
+            row_sn = str(r_info.get("serial") or "").lower()
+            if exp_sn != row_sn:
+                return False
+            exp_dt = normalize_date_str(str(exp.get("date_str") or ""))
+            row_dt = str(r_info.get("eff_date") or "")
+            if exp_dt and row_dt and exp_dt != row_dt:
+                return False
+            exp_cl = _norm_prn_cl(str(exp.get("client") or ""))
+            row_cl = _norm_prn_cl(str(r_info.get("client") or ""))
+            if exp_cl and row_cl and exp_cl != row_cl:
+                if not (exp_sn and is_exact):
+                    return False
+            return True
+
+        clusters: List[List[int]] = []
+        for rn in valid:
+            if not clusters or (rn - clusters[-1][-1]) > 400:
+                clusters.append([rn])
+            else:
+                clusters[-1].append(rn)
+
+        resolved: List[int] = []
+        used: set = set()
+        any_shifted = False
+        max_grid = int(getattr(ws, "row_count", 0) or 0)
+
+        for cl_rows in clusters:
+            c_min, c_max = cl_rows[0], cl_rows[-1]
+            w_end = c_max + max(search_radius, 5)
+            if max_grid >= 2:
+                w_end = min(w_end, max_grid)
+            rows_map: Dict[int, Dict[str, Any]] = {}
+            for up_span in (45, 250, c_min):
+                w_start = max(2, c_min - up_span)
+                raw_vals = _retry_on_quota(
+                    lambda s_r=w_start, e_r=w_end: ws.get(f"A{s_r}:K{e_r}", value_render_option="FORMATTED_VALUE")
+                ) or []
+                d_col = 6 if has_receipt else 5
+                slash_ord = detect_slash_date_order(r[d_col] for r in raw_vals if len(r) > d_col and r[d_col])
+                cur_date = ""
+                rows_map = {}
+                for offset, r in enumerate(raw_vals):
+                    r_idx = w_start + offset
+                    pad = list(r) + [""] * max(0, 11 - len(r))
+                    client = pad[0].strip()
+                    device = pad[2].strip() if has_receipt else pad[1].strip()
+                    serial = _clean_num_str(pad[3] if has_receipt else pad[2])
+                    raw_d = sanitize_date_str(pad[d_col], slash_order=slash_ord)
+                    if raw_d:
+                        cur_date = raw_d
+                    rows_map[r_idx] = {
+                        "row_num": r_idx,
+                        "client": client,
+                        "device": device,
+                        "serial": serial,
+                        "eff_date": raw_d or cur_date,
+                        "is_empty": not bool(client or device or serial),
+                    }
+                first_info = rows_map.get(c_min)
+                if (first_info and first_info["eff_date"]) or w_start <= 2:
+                    break
+
+            for rn in cl_rows:
+                exp = row_fingerprints.get(str(rn))
+                if not isinstance(exp, dict) or not exp:
+                    resolved.append(rn)
+                    used.add(rn)
+                    continue
+                cand = rows_map.get(rn)
+                if cand is not None and not cand["is_empty"] and rn not in used and _match_prn(cand, exp, True):
+                    resolved.append(rn)
+                    used.add(rn)
+                    continue
+                best_m, best_d = 0, search_radius + 1
+                for r_idx, r_info in rows_map.items():
+                    if r_info["is_empty"] or r_idx in used:
+                        continue
+                    dist = abs(r_idx - rn)
+                    if dist > search_radius or dist >= best_d:
+                        continue
+                    if _match_prn(r_info, exp, False):
+                        best_d, best_m = dist, r_idx
+                if best_m >= 2:
+                    any_shifted = True
+                    _LOG.warning(
+                        "Сдвиг строки при выставлении счёта (принтеры): ожидалась %d -> найдена в %d (%s / %s S/n:%s)",
+                        rn,
+                        best_m,
+                        exp.get("client") or "—",
+                        exp.get("device") or "—",
+                        exp.get("serial") or "—",
+                    )
+                    resolved.append(best_m)
+                    used.add(best_m)
+                else:
+                    any_shifted = True
+                    _LOG.warning(
+                        "Защита счёта (принтеры): строка %d не совпала с отпечатком (%s / %s S/n:%s) в окне ±%d — пропущена",
+                        rn,
+                        exp.get("client") or "—",
+                        exp.get("device") or "—",
+                        exp.get("serial") or "—",
+                        search_radius,
+                    )
+        return sorted(set(resolved)), any_shifted
+
     def set_rows_billed(
         self,
         table_cfg: Dict[str, Any],
@@ -3703,17 +4002,19 @@ class SheetsClient:
         values = _retry_on_quota(lambda: ws.get("A2:K", value_render_option="FORMATTED_VALUE")) or []
         green_rows: set = set()
         if values:
+            p_sid = str(table_cfg["spreadsheet_id"])
+            cached_greens = cache_db.get_billed_row_nums("printer_records", p_sid, active_year)
             try:
-                p_sid = str(table_cfg["spreadsheet_id"])
-                if not full_color_scan and len(values) > 2000 and cache_db.count_printer_sheet_records(p_sid, active_year) > 0:
-                    tail_start = max(2, len(values) + 1 - 2000)
-                    tail_greens = self._read_column_a_green_rows_range(sh, active_year, tail_start, len(values) + 1)
-                    cached_greens = cache_db.get_billed_row_nums("printer_records", p_sid, active_year)
-                    green_rows = {rn for rn in cached_greens if rn < tail_start} | tail_greens
+                if not full_color_scan and len(values) > 10000 and cache_db.count_printer_sheet_records(p_sid, active_year) > 0:
+                    tail_start = max(2, len(values) + 1 - 10000)
+                    tail_greens, ok_g = self._read_column_a_green_rows_checked(sh, active_year, tail_start, len(values) + 1)
+                    green_rows = ({rn for rn in cached_greens if rn < tail_start} | tail_greens) if ok_g else (cached_greens | tail_greens)
                 else:
-                    green_rows = self._read_column_a_green_rows_range(sh, active_year, 2, len(values) + 1)
-            except Exception:
-                green_rows = set()
+                    all_greens, ok_g = self._read_column_a_green_rows_checked(sh, active_year, 2, len(values) + 1)
+                    green_rows = all_greens if ok_g else (cached_greens | all_greens)
+            except Exception as g_exc:
+                _LOG.warning("Ошибка чтения цветов (принтеры «%s») — сохраняем кэш: %s", active_year, g_exc)
+                green_rows = set(cached_greens)
 
         prn_date_samples = []
         for _r in values:
@@ -4248,17 +4549,19 @@ class SheetsClient:
         values = _retry_on_quota(lambda: ws.get("A2:M", value_render_option="FORMATTED_VALUE")) or []
         green_rows: set = set()
         if values:
+            c_sid = str(table_cfg["spreadsheet_id"])
+            cached_greens = cache_db.get_billed_row_nums("computer_records", c_sid, active_sheet)
             try:
-                c_sid = str(table_cfg["spreadsheet_id"])
-                if not full_color_scan and len(values) > 2000 and cache_db.count_computer_sheet_records(c_sid, active_sheet) > 0:
-                    tail_start = max(2, len(values) + 1 - 2000)
-                    tail_greens = self._read_column_a_green_rows_range(sh, active_sheet, tail_start, len(values) + 1)
-                    cached_greens = cache_db.get_billed_row_nums("computer_records", c_sid, active_sheet)
-                    green_rows = {rn for rn in cached_greens if rn < tail_start} | tail_greens
+                if not full_color_scan and len(values) > 10000 and cache_db.count_computer_sheet_records(c_sid, active_sheet) > 0:
+                    tail_start = max(2, len(values) + 1 - 10000)
+                    tail_greens, ok_g = self._read_column_a_green_rows_checked(sh, active_sheet, tail_start, len(values) + 1)
+                    green_rows = ({rn for rn in cached_greens if rn < tail_start} | tail_greens) if ok_g else (cached_greens | tail_greens)
                 else:
-                    green_rows = self._read_column_a_green_rows_range(sh, active_sheet, 2, len(values) + 1)
-            except Exception:
-                green_rows = set()
+                    all_greens, ok_g = self._read_column_a_green_rows_checked(sh, active_sheet, 2, len(values) + 1)
+                    green_rows = all_greens if ok_g else (cached_greens | all_greens)
+            except Exception as g_exc:
+                _LOG.warning("Ошибка чтения цветов (компьютеры «%s») — сохраняем кэш: %s", active_sheet, g_exc)
+                green_rows = set(cached_greens)
 
         records = self._parse_computer_rows(values, start_row=2, green_rows=green_rows)
         file_id = table_cfg["spreadsheet_id"]
@@ -4652,7 +4955,24 @@ class SheetsClient:
                         if r_obj and 2 <= int(r_obj.get("row_num") or 0) < 1_000_000:
                             row_nums.append(int(r_obj["row_num"]))
                     if row_nums:
-                        self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
+                        final_rows, shifted_b = self._resolve_cartridge_billed_rows(
+                            tbl,
+                            sheet_name,
+                            row_nums,
+                            row_fingerprints=payload.get("row_fingerprints"),
+                            catalog_rules=cache_db.get_catalog_rules(),
+                        )
+                        if final_rows:
+                            self.set_rows_billed(tbl, sheet_name, final_rows, billed=billed)
+                            _LOG.info(
+                                "Счёт (картриджи «%s» / %s): %s для строк %s",
+                                tbl.get("name"),
+                                sheet_name,
+                                "выставлен" if billed else "снят",
+                                final_rows[:12],
+                            )
+                        if shifted_b:
+                            deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "add_audit":
                     events = payload.get("events") or []
                     if events:
@@ -4725,13 +5045,30 @@ class SheetsClient:
                 elif op_type == "set_printer_billed":
                     billed = bool(payload.get("billed"))
                     rec_ids = payload.get("record_ids") or []
-                    row_nums = list(payload.get("row_nums") or [])
+                    row_nums = [int(x) for x in (payload.get("row_nums") or []) if 2 <= int(x) < 1_000_000]
                     for rid in rec_ids:
                         r_obj = cache_db.get_printer_record_by_id(int(rid))
-                        if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                        if r_obj and 2 <= int(r_obj.get("row_num") or 0) < 1_000_000:
                             row_nums.append(int(r_obj["row_num"]))
                     if row_nums:
-                        self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
+                        final_rows, shifted_p = self._resolve_printer_billed_rows(
+                            tbl,
+                            sheet_name,
+                            row_nums,
+                            row_fingerprints=payload.get("row_fingerprints"),
+                            catalog_rules=cache_db.get_catalog_rules(),
+                        )
+                        if final_rows:
+                            self.set_rows_billed(tbl, sheet_name, final_rows, billed=billed)
+                            _LOG.info(
+                                "Счёт (принтеры «%s» / %s): %s для строк %s",
+                                tbl.get("name"),
+                                sheet_name,
+                                "выставлен" if billed else "снят",
+                                final_rows[:12],
+                            )
+                        if shifted_p:
+                            deleted_printer_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "add_computer_record":
                     hint_c = cache_db.get_max_row_num("computer_records", tbl["spreadsheet_id"], sheet_name)
                     row_num = self.append_computer_record(
@@ -4796,7 +5133,10 @@ class SheetsClient:
                     remaining = cache_db.count_pending_ops()
                     return flushed, remaining, err_txt
                 attempts = cache_db.record_pending_op_failure(op["id"], err_txt)
-                never_drop_ops = ("add_record", "insert_record_at", "add_printer_record", "add_computer_record")
+                never_drop_ops = (
+                    "add_record", "insert_record_at", "add_printer_record", "add_computer_record",
+                    "set_billed", "set_printer_billed", "set_computer_billed",
+                )
                 if attempts >= 5 and op_type not in never_drop_ops:
                     _LOG.error("Удаляем заблокированную операцию #%s (%s) после %d неудачных попыток: %s", op["id"], op_type, attempts, err_txt)
                     cache_db.delete_pending_op(op["id"])
@@ -4817,6 +5157,7 @@ class SheetsClient:
             tbl = tables_by_id.get(sid)
             if tbl:
                 try:
+                    cache_db.set_meta(f"printer_sheet_hash:{sid}:{sname}", "")
                     self.sync_printer_active_sheet(tbl, cache_db, active_year=sname)
                 except Exception:
                     pass

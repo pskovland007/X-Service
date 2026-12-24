@@ -3235,32 +3235,39 @@ class MainWindow(QMainWindow):
         uid = str(peer.get("uid") or "").strip()
         if not uid:
             return
-        win = self._chat_windows.get(uid)
-        if win is None:
-            p_copy = dict(peer)
-            p_copy["online"] = online
-            # parent=None keeps open chat windows visible even when MainWindow minimizes or hides to tray
-            from app.chat_dialog import ChatDialog
-            win = ChatDialog(p_copy, self.config, self.cache_db, parent=None)
-            if not self._base_app_icon.isNull():
-                win.setWindowIcon(self._base_app_icon)
-            win.send_payload_requested.connect(self._on_chat_send_requested)
-            win.edit_payload_requested.connect(self._on_chat_edit_requested)
-            win.marked_read.connect(lambda _u: self._refresh_online_avatars())
-            win.sound_toggled.connect(self._sync_chat_sound_buttons)
-            self._chat_windows[uid] = win
-        else:
-            win.update_peer_info(peer, online=online)
-            if self.cache_db.get_unread_counts().get(uid, 0) > 0:
-                win.reload_history(preserve_unread_highlight=True)
+        try:
+            win = self._chat_windows.get(uid)
+            if win is None:
+                p_copy = dict(peer)
+                p_copy["online"] = online
+                # parent=None keeps open chat windows visible even when MainWindow minimizes or hides to tray
+                from app.chat_dialog import ChatDialog
+                win = ChatDialog(p_copy, self.config, self.cache_db, parent=None)
+                if not self._base_app_icon.isNull():
+                    win.setWindowIcon(self._base_app_icon)
+                win.send_payload_requested.connect(self._on_chat_send_requested)
+                win.edit_payload_requested.connect(self._on_chat_edit_requested)
+                win.marked_read.connect(lambda _u: QTimer.singleShot(0, self._refresh_online_avatars))
+                win.sound_toggled.connect(self._sync_chat_sound_buttons)
+                self._chat_windows[uid] = win
+            else:
+                win.update_peer_info(peer, online=online)
+                if self.cache_db.get_unread_counts().get(uid, 0) > 0:
+                    win.reload_history(preserve_unread_highlight=True)
 
-        self.cache_db.mark_chat_read(uid)
-        self._refresh_online_avatars()
-        if win.isMinimized():
-            win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
-        win.show()
-        win.raise_()
-        win.activateWindow()
+            self.cache_db.mark_chat_read(uid)
+            # Defer avatar rebuild so we never destroy the clicked tile synchronously inside its own mousePressEvent
+            QTimer.singleShot(0, self._refresh_online_avatars)
+            if win.isMinimized():
+                win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
+            if hasattr(win, "ensure_on_visible_screen"):
+                win.ensure_on_visible_screen()
+            win.show()
+            win.raise_()
+            win.activateWindow()
+        except Exception as exc:
+            self._log.exception("Не удалось открыть окно чата (uid=%s): %s", uid, exc)
+            QMessageBox.warning(self, "Чат", f"Не удалось открыть окно чата:\n{exc}")
 
     def _sync_chat_sound_buttons(self, _enabled: bool) -> None:
         for win in self._chat_windows.values():
@@ -4848,13 +4855,24 @@ class MainWindow(QMainWindow):
             if not rec_ids:
                 continue
             self.cache_db.set_records_billed_local(rec_ids, billed)
+            row_fps = {
+                str(int(r["row_num"])): {
+                    "org": str(r.get("org") or "").strip(),
+                    "cartridge": str(r.get("cartridge") or "").strip(),
+                    "number": str(r.get("number") or "").strip(),
+                    "work": str(r.get("work") or "").strip(),
+                    "date_str": normalize_date_str(str(r.get("date_str") or "")),
+                }
+                for r in recs_grp
+                if 2 <= int(r.get("row_num") or 0) < 1_000_000 and not r.get("pending")
+            }
             self.cache_db.enqueue_op(
                 op_type="set_billed",
                 file_id=fid,
                 file_name=fname,
                 sheet_name=sh_name,
                 local_record_id=0,
-                payload={"billed": bool(billed), "record_ids": rec_ids, "row_nums": row_nums},
+                payload={"billed": bool(billed), "record_ids": rec_ids, "row_nums": row_nums, "row_fingerprints": row_fps},
             )
             affected_fids.add(fid)
             for r in recs_grp:

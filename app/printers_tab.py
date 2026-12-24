@@ -2130,7 +2130,17 @@ class PrintersTab(QWidget):
             if r.get("id")
         ]
         rec_ids = [x["id"] for x in prev_states]
-        row_nums = [int(r["row_num"]) for r in recs if int(r.get("row_num") or 0) >= 2 and not r.get("pending")]
+        row_nums = [int(r["row_num"]) for r in recs if 2 <= int(r.get("row_num") or 0) < 1_000_000 and not r.get("pending")]
+        row_fps = {
+            str(int(r["row_num"])): {
+                "client": str(r.get("client") or "").strip(),
+                "device": str(r.get("device") or "").strip(),
+                "serial": str(r.get("serial") or "").strip(),
+                "date_str": normalize_date_str(str(r.get("date_str") or "")),
+            }
+            for r in recs
+            if 2 <= int(r.get("row_num") or 0) < 1_000_000 and not r.get("pending")
+        }
 
         self.cache_db.set_printer_records_billed_local(rec_ids, billed)
         if not is_local:
@@ -2140,7 +2150,7 @@ class PrintersTab(QWidget):
                 file_name=self.table_cfg["name"],
                 sheet_name=sheet,
                 local_record_id=0,
-                payload={"billed": billed, "record_ids": rec_ids, "row_nums": row_nums},
+                payload={"billed": billed, "record_ids": rec_ids, "row_nums": row_nums, "row_fingerprints": row_fps},
             )
         self._push_undo({"action": "bill", "previous": prev_states})
         self.reload_table(scroll_to_bottom=False)

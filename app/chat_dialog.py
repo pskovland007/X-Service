@@ -360,6 +360,26 @@ class ChatDialog(QDialog):
         if has_saved and geom.get("maximized"):
             self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
 
+    def ensure_on_visible_screen(self) -> None:
+        """Guarantees a cached chat window never remains off-screen if monitor configuration changed."""
+        try:
+            g = self.frameGeometry()
+            center = g.center()
+            if QApplication.screenAt(center) is not None:
+                return
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                return
+            avail = screen.availableGeometry()
+            w = min(max(420, self.width()), max(420, avail.width() - 24))
+            h = min(max(440, self.height()), max(440, avail.height() - 52))
+            self.resize(w, h)
+            x = avail.left() + max(12, (avail.width() - w) // 2)
+            y = avail.top() + max(30, (avail.height() - h) // 2)
+            self.move(x, y)
+        except Exception:
+            pass
+
     def _save_chat_geometry(self) -> None:
         try:
             if self.isMinimized():
@@ -394,7 +414,7 @@ class ChatDialog(QDialog):
             raw_text = str(entry.get("raw_text") or "")
             ts_text = str(entry.get("ts_text") or "")
             fm = QFontMetrics(lbl.font())
-            adv = getattr(fm, "horizontalAdvance", fm.width)
+            adv = getattr(fm, "horizontalAdvance", None) or getattr(fm, "width", None) or (lambda s: len(str(s)) * 7)
             max_line_w = max((adv(line) for line in (raw_text.splitlines() or [""])), default=0)
             ts_w = int(adv(ts_text) * 0.88) if ts_text else 0
             nat_w = max(max_line_w, ts_w) + 34

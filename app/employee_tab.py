@@ -2620,6 +2620,23 @@ class EmployeeTab(QWidget):
         dlg.delete_requested.connect(lambda target: self._delete_records([target]))
         dlg.exec()
 
+    def _find_batch_records_for_edit(self, rec_id: int, row_num: int) -> List[Dict[str, Any]]:
+        """Finds all consecutive records in the same visual client party as (rec_id, row_num)."""
+        match_row_idx = -1
+        for i in range(self.table_model.rowCount()):
+            r = self.table_model.row_at(i)
+            if not r:
+                continue
+            if (rec_id > 0 and int(r.get("id") or 0) == rec_id) or (
+                row_num >= 2 and int(r.get("row_num") or 0) == row_num
+            ):
+                match_row_idx = i
+                break
+        if match_row_idx < 0:
+            return []
+        batch_indices = self.table_model.client_batch_row_indices(match_row_idx)
+        return [r for r in (self.table_model.row_at(i) for i in batch_indices) if r and not bool(r.get("is_archive"))]
+
     def _apply_record_edit(self, original: Dict[str, Any], updated: Dict[str, Any], push_undo: bool = True) -> None:
         rec_id = int(updated.get("id") or original.get("id") or 0)
         file_id = str(updated.get("file_id") or original.get("file_id") or self.table_cfg["spreadsheet_id"])
@@ -2627,6 +2644,63 @@ class EmployeeTab(QWidget):
         row_num = int(updated.get("row_num") or original.get("row_num") or 0)
         if rec_id <= 0 and row_num < 2:
             return
+
+        # If client changed on a row inside a multi-cartridge party (2+ rows), offer 1-click whole-party rename!
+        orig_org = str(original.get("org") or "").strip()
+        new_org = str(updated.get("org") or "").strip()
+        if push_undo and new_org and _norm_org_key(orig_org) != _norm_org_key(new_org):
+            batch_recs = self._find_batch_records_for_edit(rec_id, row_num)
+            if len(batch_recs) >= 2:
+                old_disp = FL_DISPLAY if is_individual_client(orig_org) else orig_org
+                new_disp = FL_DISPLAY if is_individual_client(new_org) else new_org
+                box = QMessageBox(self)
+                box.setWindowTitle("Смена клиента в партии")
+                box.setIcon(getattr(getattr(QMessageBox, "Icon", QMessageBox), "Question"))
+                box.setText(
+                    f"В этой партии {len(batch_recs)} шт. («{old_disp}»).\n"
+                    f"Изменить клиента на «{new_disp}» для всей партии целиком или только для выбранной строки?"
+                )
+                btn_all = box.addButton(f"Для всей партии ({len(batch_recs)} шт.)", QMessageBox.ButtonRole.AcceptRole)
+                btn_one = box.addButton("Только эту строку", QMessageBox.ButtonRole.ActionRole)
+                box.setDefaultButton(btn_all)
+                box.exec()
+                if box.clickedButton() is btn_all:
+                    undo_items: List[Dict[str, Any]] = []
+                    edited_for_audit: List[Dict[str, Any]] = []
+                    # Process strictly top-to-bottom so Google neighbor protection hands off cleanly between rows!
+                    for b_idx, b_rec in enumerate(batch_recs):
+                        b_fresh = self.cache_db.resolve_record(
+                            record_id=int(b_rec.get("id") or 0),
+                            file_id=str(b_rec.get("file_id") or file_id),
+                            sheet_name=str(b_rec.get("sheet_name") or sheet_name),
+                            row_num=int(b_rec.get("row_num") or 0),
+                        )
+                        b_orig = b_fresh or dict(b_rec)
+                        b_id = int(b_orig.get("id") or 0)
+                        b_rn = int(b_orig.get("row_num") or 0)
+                        is_edited_row = (b_id > 0 and b_id == rec_id) or (b_rn >= 2 and b_rn == row_num)
+                        b_upd = dict(updated) if is_edited_row else dict(b_orig)
+                        b_upd["id"] = b_id
+                        b_upd["file_id"] = str(b_orig.get("file_id") or file_id)
+                        b_upd["sheet_name"] = str(b_orig.get("sheet_name") or sheet_name)
+                        b_upd["row_num"] = b_rn
+                        b_upd["org"] = new_org
+                        # First row of the renamed party writes client explicitly; rows 2..N stay in the same party!
+                        b_upd["org_explicit"] = 1 if b_idx == 0 else 0
+                        self._apply_record_edit(b_orig, b_upd, push_undo=False)
+                        undo_items.append({"record_id": int(b_upd.get("id") or b_id), "previous": dict(b_orig)})
+                        edited_for_audit.append(dict(b_upd))
+                    self._log_audit_events(edited_for_audit, "Изменил клиента партии", details=f"→ {new_disp}")
+                    self._push_undo({"action": "multi_edit", "items": undo_items})
+                    self.reload_table(scroll_to_bottom=False)
+                    self.data_changed.emit()
+                    self.request_flush_queue.emit()
+                    self.status_message.emit(
+                        f"Клиент изменён на «{new_disp}» для всей партии ({len(batch_recs)} шт.) (отмена — Ctrl+Z)"
+                    )
+                    return
+                elif box.clickedButton() is not btn_one:
+                    return
 
         updated["file_id"] = file_id
         updated["sheet_name"] = sheet_name
@@ -3035,6 +3109,11 @@ class EmployeeTab(QWidget):
         rec_ids = [x["id"] for x in prev_states]
         row_nums = [int(r["row_num"]) for r in recs if 2 <= int(r.get("row_num") or 0) < OFFLINE_ROW_BASE and not r.get("pending")]
 
+        row_fps = {
+            str(int(r["row_num"])): _make_record_fingerprint(r)
+            for r in recs
+            if 2 <= int(r.get("row_num") or 0) < OFFLINE_ROW_BASE and not r.get("pending")
+        }
         self.cache_db.set_records_billed_local(rec_ids, billed)
         self.cache_db.enqueue_op(
             op_type="set_billed",
@@ -3042,7 +3121,7 @@ class EmployeeTab(QWidget):
             file_name=self.table_cfg["name"],
             sheet_name=sheet,
             local_record_id=0,
-            payload={"billed": billed, "record_ids": rec_ids, "row_nums": row_nums},
+            payload={"billed": billed, "record_ids": rec_ids, "row_nums": row_nums, "row_fingerprints": row_fps},
         )
         self._log_audit_events(recs, "Выставил счёт" if billed else "Снял счёт")
         self._push_undo({"action": "bill", "previous": prev_states})

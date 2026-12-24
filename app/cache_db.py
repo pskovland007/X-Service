@@ -930,6 +930,49 @@ class CacheDB:
             """
         )
 
+    @staticmethod
+    def _pending_billed_overrides_locked(
+        conn: sqlite3.Connection,
+        op_type: str,
+        table_name: str,
+        file_id: str,
+        sheet_name: str,
+    ) -> Dict[int, int]:
+        """Returns {row_num: 0|1} from queued set_*_billed ops so background sync never reverts unsent green marks."""
+        overrides: Dict[int, int] = {}
+        rows = conn.execute(
+            """
+            SELECT payload_json FROM pending_ops
+            WHERE file_id = ? AND sheet_name = ? AND op_type = ?
+            ORDER BY id ASC
+            """,
+            (file_id, sheet_name, op_type),
+        ).fetchall()
+        for op_row in rows:
+            try:
+                pl = json.loads(op_row["payload_json"] or "{}")
+            except Exception:
+                continue
+            b_val = 1 if pl.get("billed") else 0
+            for rn in (pl.get("row_nums") or []):
+                try:
+                    rn_i = int(rn)
+                except (TypeError, ValueError):
+                    continue
+                if 2 <= rn_i < OFFLINE_ROW_BASE:
+                    overrides[rn_i] = b_val
+            rec_ids = [int(x) for x in (pl.get("record_ids") or []) if int(x or 0) > 0]
+            if rec_ids and table_name in ("records", "printer_records", "computer_records"):
+                ph = ",".join("?" for _ in rec_ids)
+                for r_rec in conn.execute(
+                    f"SELECT row_num FROM {table_name} WHERE id IN ({ph})",
+                    rec_ids,
+                ).fetchall():
+                    rn_i = int(r_rec["row_num"] or 0)
+                    if 2 <= rn_i < OFFLINE_ROW_BASE:
+                        overrides[rn_i] = b_val
+        return overrides
+
     def replace_sheet_records(
         self,
         file_id: str,
@@ -1029,11 +1072,17 @@ class CacheDB:
                 except Exception:
                     pass
 
-            filtered_rows = (
-                [row_t for row_t in rows_to_insert if int(row_t[3]) not in protected_rows]
-                if protected_rows
-                else rows_to_insert
-            )
+            billed_ov = self._pending_billed_overrides_locked(conn, "set_billed", "records", file_id, sheet_name)
+            filtered_rows = []
+            for row_t in rows_to_insert:
+                rn_t = int(row_t[3])
+                if rn_t in protected_rows:
+                    continue
+                if rn_t in billed_ov and int(row_t[18]) != billed_ov[rn_t]:
+                    row_l = list(row_t)
+                    row_l[18] = billed_ov[rn_t]
+                    row_t = tuple(row_l)
+                filtered_rows.append(row_t)
 
             conn.execute(
                 "DELETE FROM records WHERE file_id = ? AND sheet_name = ? AND pending = 0",
@@ -3672,11 +3721,17 @@ class CacheDB:
                 except Exception:
                     pass
 
-            filtered_rows = (
-                [row_t for row_t in rows_to_insert if int(row_t[3]) not in protected_rows]
-                if protected_rows
-                else rows_to_insert
-            )
+            billed_ov = self._pending_billed_overrides_locked(conn, "set_printer_billed", "printer_records", file_id, sheet_name)
+            filtered_rows = []
+            for row_t in rows_to_insert:
+                rn_t = int(row_t[3])
+                if rn_t in protected_rows:
+                    continue
+                if rn_t in billed_ov and int(row_t[22]) != billed_ov[rn_t]:
+                    row_l = list(row_t)
+                    row_l[22] = billed_ov[rn_t]
+                    row_t = tuple(row_l)
+                filtered_rows.append(row_t)
 
             conn.execute(
                 "DELETE FROM printer_records WHERE file_id = ? AND sheet_name = ? AND pending = 0",
@@ -4799,8 +4854,23 @@ class CacheDB:
                 ).fetchall()
                 pending_rows = {int(r["row_num"]) for r in p_cur}
 
-            if pending_rows:
-                rows_to_insert = [t for t in rows_to_insert if int(t[3]) not in pending_rows]
+            billed_ov = (
+                self._pending_billed_overrides_locked(conn, "set_computer_billed", "computer_records", file_id, sheet_name)
+                if not is_archive
+                else {}
+            )
+            if pending_rows or billed_ov:
+                new_rows_c = []
+                for row_t in rows_to_insert:
+                    rn_t = int(row_t[3])
+                    if rn_t in pending_rows:
+                        continue
+                    if rn_t in billed_ov and int(row_t[27]) != billed_ov[rn_t]:
+                        row_l = list(row_t)
+                        row_l[27] = billed_ov[rn_t]
+                        row_t = tuple(row_l)
+                    new_rows_c.append(row_t)
+                rows_to_insert = new_rows_c
 
             conn.execute(
                 "DELETE FROM computer_records WHERE file_id = ? AND sheet_name = ? AND pending = 0",
