@@ -48,7 +48,7 @@ from app.config import (
     make_portable_path,
     set_windows_autostart,
 )
-from app.paths import get_app_dir, get_backups_dir
+from app.paths import get_app_dir, get_backups_dir, get_recovery_journal_path
 from app.diag_export import export_diagnostic_report, reveal_file_in_explorer
 from app.net_bypass import clear_bypass_route_cache, get_bypass_diagnostics
 from app.sheets_api import SheetsClient
@@ -611,6 +611,108 @@ class _PasswordChangeDialog(QDialog):
         return self._new_password
 
 
+class _DeletedTrashDialog(QDialog):
+    """30-day Deleted Trash browser: view & restore deleted Cartridges, Printers & Computers in 1 click."""
+
+    restored_any = Signal()
+
+    _KIND_LABELS = {
+        "cartridge": "Картридж",
+        "printer": "Принтер",
+        "computer": "Компьютер",
+    }
+
+    def __init__(self, cache_db: CacheDB, parent=None):
+        super().__init__(parent)
+        self.cache_db = cache_db
+        self._items: List[Dict[str, Any]] = []
+        self.restored_count: int = 0
+        self.setWindowTitle("Корзина удалённых записей (хранение 30 дней)")
+        self.resize(780, 480)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        hdr = QLabel(
+            "<b>Локальная корзина удалённых записей</b> — при удалении любой строки из Картриджей, "
+            "Принтеров или Компьютеров её полная копия хранится здесь 30 дней. "
+            "Восстановленная запись вернётся в журнал и автоматически отправится в Google."
+        )
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet("QLabel { color: #34495E; font-size: 9pt; background: transparent; border: none; }")
+        root.addWidget(hdr)
+
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["Удалено", "Журнал", "Файл / Лист", "Запись"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.verticalHeader().setDefaultSectionSize(28)
+        self.tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.tbl.setAlternatingRowColors(True)
+        th = self.tbl.horizontalHeader()
+        th.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        th.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        th.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        th.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tbl.setColumnWidth(0, 126)
+        self.tbl.setColumnWidth(1, 88)
+        self.tbl.setColumnWidth(2, 125)
+        root.addWidget(self.tbl, 1)
+
+        btns = QHBoxLayout()
+        self.btn_restore = QPushButton("Восстановить выбранные")
+        self.btn_restore.setObjectName("PrimaryBtn")
+        self.btn_restore.setFixedHeight(30)
+        self.btn_restore.clicked.connect(self._restore_selected)
+        btn_close = QPushButton("Закрыть")
+        btn_close.setFixedHeight(30)
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(self.btn_restore)
+        btns.addStretch(1)
+        btns.addWidget(btn_close)
+        root.addLayout(btns)
+
+        self._reload()
+
+    def _reload(self) -> None:
+        self._items = self.cache_db.get_deleted_trash(limit=300, include_restored=False)
+        self.tbl.setRowCount(len(self._items))
+        for r, it in enumerate(self._items):
+            kind_lbl = self._KIND_LABELS.get(str(it.get("kind") or ""), str(it.get("kind") or ""))
+            scope = f"{it.get('file_name') or ''} / {it.get('sheet_name') or ''}".strip(" /")
+            self.tbl.setItem(r, 0, QTableWidgetItem(str(it.get("deleted_at") or "")))
+            self.tbl.setItem(r, 1, QTableWidgetItem(kind_lbl))
+            self.tbl.setItem(r, 2, QTableWidgetItem(scope))
+            self.tbl.setItem(r, 3, QTableWidgetItem(str(it.get("summary") or "")))
+        self.btn_restore.setEnabled(bool(self._items))
+
+    def _restore_selected(self) -> None:
+        sm = self.tbl.selectionModel()
+        if not sm:
+            return
+        rows = sorted({i.row() for i in sm.selectedRows()})
+        if not rows:
+            QMessageBox.information(self, "Корзина", "Выделите одну или несколько записей для восстановления.")
+            return
+        restored_now = 0
+        for r_idx in rows:
+            if 0 <= r_idx < len(self._items):
+                tid = int(self._items[r_idx].get("id") or 0)
+                if tid > 0 and self.cache_db.restore_deleted_trash_entry(tid):
+                    restored_now += 1
+        if restored_now > 0:
+            self.restored_count += restored_now
+            self.restored_any.emit()
+            self._reload()
+            QMessageBox.information(
+                self,
+                "Восстановлено",
+                f"Восстановлено записей: {restored_now} шт.\nОни возвращены в журнал и поставлены в очередь отправки в Google.",
+            )
+
+
 class SettingsDialog(QDialog):
     archives_loaded = Signal()
     toners_updated = Signal()
@@ -621,6 +723,7 @@ class SettingsDialog(QDialog):
     ui_scale_changed = Signal(int)
     update_downloaded = Signal(str, str)
     broadcast_tables_requested = Signal()
+    trash_restored = Signal()
 
     def __init__(self, config: AppConfig, cache_db: CacheDB, sheets_client: SheetsClient, parent=None):
         super().__init__(parent)
@@ -1384,6 +1487,32 @@ class SettingsDialog(QDialog):
         bl1.addLayout(b_row1)
         tb_lay.addWidget(bkp_box)
 
+        trash_box = QGroupBox("Корзина удалённых записей (30 дней) и локальный журнал ввода")
+        tr_lay = QVBoxLayout(trash_box)
+        tr_lay.setSpacing(7)
+        tr_cnt = self.cache_db.count_deleted_trash()
+        self.trash_info_lbl = QLabel(
+            "В корзине хранятся все удалённые строки из Картриджей, Принтеров и Компьютеров (30 дней). "
+            "Дополнительно каждая новая запись дублируется в файл <code>recovery_journal.jsonl</code> (никогда не затирается синхронизацией)."
+        )
+        self.trash_info_lbl.setWordWrap(True)
+        self.trash_info_lbl.setStyleSheet("QLabel { color: #566573; font-size: 8.7pt; background: transparent; border: none; }")
+        tr_row = QHBoxLayout()
+        tr_row.setSpacing(8)
+        self.btn_open_trash = QPushButton(f"Открыть Корзину удалённых ({tr_cnt})...")
+        self.btn_open_trash.setObjectName("PrimaryBtn")
+        self.btn_open_trash.setFixedHeight(28)
+        self.btn_open_trash.clicked.connect(self._open_deleted_trash_dialog)
+        btn_open_rjournal = QPushButton("Показать журнал ввода (.jsonl)")
+        btn_open_rjournal.setFixedHeight(28)
+        btn_open_rjournal.clicked.connect(self._reveal_recovery_journal)
+        tr_row.addWidget(self.btn_open_trash)
+        tr_row.addWidget(btn_open_rjournal)
+        tr_row.addStretch(1)
+        tr_lay.addWidget(self.trash_info_lbl)
+        tr_lay.addLayout(tr_row)
+        tb_lay.addWidget(trash_box)
+
         price_bkp_box = QGroupBox("Резервная копия прайса (локально в папке программы)")
         bl2 = QVBoxLayout(price_bkp_box)
         bl2.setSpacing(8)
@@ -1890,6 +2019,24 @@ class SettingsDialog(QDialog):
         if self._downloaded_update_path:
             self.update_install_requested.emit(self._downloaded_update_path)
             self.accept()
+
+    def _open_deleted_trash_dialog(self) -> None:
+        dlg = _DeletedTrashDialog(self.cache_db, parent=self)
+        dlg.restored_any.connect(self.trash_restored.emit)
+        dlg.exec()
+        if hasattr(self, "btn_open_trash"):
+            self.btn_open_trash.setText(f"Открыть Корзину удалённых ({self.cache_db.count_deleted_trash()})...")
+
+    def _reveal_recovery_journal(self) -> None:
+        jp = get_recovery_journal_path()
+        if jp.exists():
+            reveal_file_in_explorer(jp)
+        else:
+            QMessageBox.information(
+                self,
+                "Журнал ввода",
+                f"Файл локального журнала ввода ещё пуст (создастся автоматически при добавлении первой новой записи):\n{jp}",
+            )
 
     def _run_backup_now(self) -> None:
         active_year = self.year_edit.text().strip() or "2027"

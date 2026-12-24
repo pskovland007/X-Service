@@ -83,6 +83,13 @@ def get_backups_dir() -> Path:
     return get_app_dir() / "backups"
 
 
+def get_recovery_journal_path() -> Path:
+    """Append-only local recovery journal (JSONL) — never cleared by cloud sync."""
+    d = get_backups_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "recovery_journal.jsonl"
+
+
 def get_logs_dir() -> Path:
     d = get_app_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)

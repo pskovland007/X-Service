@@ -363,19 +363,30 @@ class WorkloadStore:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def list_all_for_sync(self, limit: int = 500) -> List[Dict[str, Any]]:
-        cutoff = (date.today() - timedelta(days=45)).isoformat()
+    def list_all_for_sync(self, limit: int = 0) -> List[Dict[str, Any]]:
+        cutoff = (date.today() - timedelta(days=90)).isoformat()
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT entry_uid, work_date, start_min, client, qty, comment, created_at, updated_at, updated_ts, deleted
-                FROM workload_entries
-                WHERE work_date >= ?
-                ORDER BY work_date ASC, start_min ASC, created_at ASC
-                LIMIT ?
-                """,
-                (cutoff, int(limit)),
-            ).fetchall()
+            if int(limit or 0) > 0:
+                rows = conn.execute(
+                    """
+                    SELECT entry_uid, work_date, start_min, client, qty, comment, created_at, updated_at, updated_ts, deleted
+                    FROM workload_entries
+                    WHERE work_date >= ?
+                    ORDER BY work_date ASC, start_min ASC, created_at ASC
+                    LIMIT ?
+                    """,
+                    (cutoff, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT entry_uid, work_date, start_min, client, qty, comment, created_at, updated_at, updated_ts, deleted
+                    FROM workload_entries
+                    WHERE work_date >= ?
+                    ORDER BY work_date ASC, start_min ASC, created_at ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def add_entry(

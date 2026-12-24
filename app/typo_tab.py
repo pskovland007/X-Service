@@ -2330,6 +2330,7 @@ class TypographyTab(QWidget):
             order["history_json"] = json.dumps(hist[-20:], ensure_ascii=False)
 
         saved = self.cache_db.upsert_typo_order(order, from_remote=False)
+        self.cache_db.append_recovery_journal("typo", saved, action="delete" if saved.get("deleted") else "upsert")
 
         main_tbl = self.config.get_main_table()
         if main_tbl:

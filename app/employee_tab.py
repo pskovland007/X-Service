@@ -2101,7 +2101,7 @@ class EmployeeTab(QWidget):
             rec_id = int(r.get("id") or 0)
             if rec_id <= 0:
                 continue
-            snap = self.cache_db.delete_local_record(rec_id)
+            snap = self.cache_db.delete_local_record(rec_id, skip_trash=True)
             if snap:
                 self.cache_db.remove_pending_ops_for_record(rec_id)
                 if not snap.get("_was_offline_only"):
@@ -2160,6 +2160,7 @@ class EmployeeTab(QWidget):
                 "number": str(it.get("number") or "").strip(),
             }
             local_id = self.cache_db.insert_local_record(rec, pending=True)
+            self.cache_db.append_recovery_journal("cartridge", rec, action="buffer_finalize")
             self.cache_db.enqueue_op(
                 op_type="add_record",
                 file_id=self.table_cfg["spreadsheet_id"],
@@ -2243,6 +2244,7 @@ class EmployeeTab(QWidget):
             record["batch_prev_sig"] = batch_prev_sig
 
         local_id = self.cache_db.insert_local_record(record, pending=True)
+        self.cache_db.append_recovery_journal("cartridge", record, action="add")
         self.cache_db.enqueue_op(
             op_type="add_record",
             file_id=self.table_cfg["spreadsheet_id"],
@@ -2787,7 +2789,7 @@ class EmployeeTab(QWidget):
 
         if act == "add":
             rec_id = int(entry.get("record_id") or 0)
-            cur = self.cache_db.delete_local_record(rec_id)
+            cur = self.cache_db.delete_local_record(rec_id, skip_trash=True)
             if cur:
                 self.cache_db.remove_pending_ops_for_record(rec_id)
                 if not cur.get("_was_offline_only") and 2 <= int(cur.get("row_num") or 0) < OFFLINE_ROW_BASE:
@@ -2932,6 +2934,7 @@ class EmployeeTab(QWidget):
                 "is_inkjet": bool(src.get("is_inkjet")),
             }
             new_id = self.cache_db.insert_local_record(rec, pending=True)
+            self.cache_db.append_recovery_journal("cartridge", rec, action="clone")
             self.cache_db.enqueue_op(
                 op_type="add_record",
                 file_id=self.table_cfg["spreadsheet_id"],

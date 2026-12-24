@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.cache_db import CacheDB, is_individual_client, make_tech_mark_key
+from app.cache_db import OFFLINE_ROW_BASE, CacheDB, is_individual_client, make_tech_mark_key
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import _norm_org_key, resolve_ctrl_shortcut_key
@@ -232,6 +232,16 @@ class ComputerPrintPreviewDialog(QDialog):
         doc.setHtml(self._html)
         doc.print_(printer)
         QMessageBox.information(self, "PDF сохранён", f"Файл сохранён:\n{path}")
+
+
+def _make_computer_fingerprint(rec: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        "client": str(rec.get("client") or "").strip(),
+        "device": str(rec.get("device") or "").strip(),
+        "serial": str(rec.get("serial") or "").strip(),
+        "work": str(rec.get("work") or "").strip(),
+        "date_str": normalize_date_str(str(rec.get("date_str") or "")),
+    }
 
 
 class ComputerInfoDialog(QDialog):
@@ -1332,6 +1342,7 @@ class ComputersTab(QWidget):
         }
 
         local_id = self.cache_db.insert_local_computer_record(rec_data, pending=not self._is_local_test())
+        self.cache_db.append_recovery_journal("computer", rec_data, action="add")
         if not self._is_local_test():
             self.cache_db.enqueue_op(
                 op_type="add_computer_record",
@@ -1423,36 +1434,53 @@ class ComputersTab(QWidget):
         self._open_info_for(recs[0])
 
     def _open_info_for(self, rec: Dict[str, Any]) -> None:
+        fresh = self.cache_db.resolve_computer_record(
+            record_id=int(rec.get("id") or 0),
+            file_id=str(rec.get("file_id") or self.table_cfg["spreadsheet_id"]),
+            sheet_name=str(rec.get("sheet_name") or self._current_sheet_name()),
+            row_num=int(rec.get("row_num") or 0),
+        )
+        target = fresh or dict(rec)
+        can_edit = self._is_active_sheet_selected() and (self._is_local_test() or not bool(target.get("is_archive")))
         dlg = ComputerInfoDialog(
-            rec,
+            target,
             self.config,
             self.cache_db,
-            can_edit=self._is_active_sheet_selected(),
+            can_edit=can_edit,
             parent=self,
         )
         dlg.show_serial_history_requested.connect(self.request_serial_history.emit)
-        dlg.record_edited.connect(lambda upd, orig=dict(rec): self._apply_record_edit(orig, upd))
-        dlg.delete_requested.connect(lambda target: self._delete_records([target]))
+        dlg.record_edited.connect(lambda upd, orig=dict(target): self._apply_record_edit(orig, upd))
+        dlg.delete_requested.connect(lambda t: self._delete_records([t]))
         dlg.exec()
 
     def _apply_record_edit(self, original: Dict[str, Any], updated: Dict[str, Any], push_undo: bool = True) -> None:
         rec_id = int(updated.get("id") or original.get("id") or 0)
-        if rec_id <= 0:
+        file_id = str(updated.get("file_id") or original.get("file_id") or self.table_cfg["spreadsheet_id"])
+        sheet_name = str(updated.get("sheet_name") or original.get("sheet_name") or self._current_sheet_name())
+        row_num = int(updated.get("row_num") or original.get("row_num") or 0)
+        if rec_id <= 0 and row_num < 2:
             return
+        updated["file_id"] = file_id
+        updated["sheet_name"] = sheet_name
+        updated["row_num"] = row_num
+        was_pending = bool(original.get("pending"))
         updated["pending"] = not self._is_local_test()
         actual_id = self.cache_db.update_computer_record_local(rec_id, updated)
         if actual_id > 0:
             rec_id = actual_id
             updated["id"] = actual_id
         if not self._is_local_test():
-            if not self.cache_db.update_pending_add_computer_payload(rec_id, updated):
+            if not (was_pending and self.cache_db.update_pending_add_computer_payload(rec_id, updated)):
+                edit_pl = dict(updated)
+                edit_pl["expected"] = _make_computer_fingerprint(original)
                 self.cache_db.enqueue_op(
                     op_type="edit_computer_record",
-                    file_id=str(updated.get("file_id") or self.table_cfg["spreadsheet_id"]),
+                    file_id=file_id,
                     file_name=str(updated.get("file_name") or self.table_cfg["name"]),
-                    sheet_name=str(updated.get("sheet_name") or self._current_sheet_name()),
+                    sheet_name=sheet_name,
                     local_record_id=rec_id,
-                    payload=updated,
+                    payload=edit_pl,
                 )
             self.request_flush_queue.emit()
         if push_undo:
@@ -1460,36 +1488,40 @@ class ComputersTab(QWidget):
         self.reload_table(scroll_to_bottom=False)
         self.data_changed.emit()
 
-    def _delete_records(self, recs: List[Dict[str, Any]]) -> None:
+    def _delete_records(self, recs: List[Dict[str, Any]], skip_trash: bool = False) -> None:
         if not recs:
             return
         deleted_snaps = []
-        for r in recs:
+        # STRICTLY delete bottom-to-top (descending row_num) so deleting upper rows NEVER shifts lower rows!
+        for r in sorted(recs, key=lambda x: int(x.get("row_num") or 0), reverse=True):
             rid = int(r.get("id") or 0)
             if rid <= 0:
                 continue
-            snap = self.cache_db.delete_local_computer_record(rid)
+            snap = self.cache_db.delete_local_computer_record(rid, skip_trash=skip_trash)
             if not snap:
                 continue
             deleted_snaps.append(snap)
-            if not self._is_local_test():
-                if snap.get("pending"):
-                    self.cache_db.remove_pending_ops_for_record(rid)
-                elif int(snap.get("row_num") or 0) >= 2:
+            self.cache_db.remove_pending_ops_for_record(rid)
+            if (not self._is_local_test()) and (not snap.get("_was_offline_only")):
+                rn = int(snap.get("row_num") or 0)
+                if 2 <= rn < OFFLINE_ROW_BASE:
                     self.cache_db.enqueue_op(
                         op_type="delete_computer_record",
                         file_id=str(snap.get("file_id") or self.table_cfg["spreadsheet_id"]),
                         file_name=str(snap.get("file_name") or self.table_cfg["name"]),
                         sheet_name=str(snap.get("sheet_name") or self._current_sheet_name()),
                         local_record_id=rid,
-                        payload={"row_num": int(snap["row_num"])},
+                        payload={"row_num": rn, "expected": snap.get("_cloud_expected") or _make_computer_fingerprint(snap)},
                     )
         if deleted_snaps:
-            self._push_undo({"action": "delete", "records": deleted_snaps})
+            if not skip_trash:
+                self._push_undo({"action": "delete", "records": list(reversed(deleted_snaps))})
             if not self._is_local_test():
                 self.request_flush_queue.emit()
             self.reload_table(scroll_to_bottom=False)
             self.data_changed.emit()
+            if not skip_trash:
+                self.status_message.emit("Запись удалена (отмена — Ctrl+Z, или в Корзине 30 дн.)")
 
     def _push_undo(self, entry: Dict[str, Any]) -> None:
         self._undo_stack.append(entry)
@@ -1502,16 +1534,20 @@ class ComputersTab(QWidget):
         entry = self._undo_stack.pop()
         act = entry.get("action")
         if act == "add":
-            rec = self.cache_db.get_computer_record_by_id(int(entry.get("record_id") or 0))
+            rec = self.cache_db.resolve_computer_record(record_id=int(entry.get("record_id") or 0))
             if rec:
-                self._delete_records([rec])
-                if self._undo_stack and self._undo_stack[-1].get("action") == "delete":
-                    self._undo_stack.pop()
+                self._delete_records([rec], skip_trash=True)
         elif act == "edit":
-            self._apply_record_edit(entry["updated"], entry["original"], push_undo=False)
+            orig_prev = dict(entry.get("original") or {})
+            upd_old = dict(entry.get("updated") or {})
+            rid = int(upd_old.get("id") or orig_prev.get("id") or 0)
+            cur_live = self.cache_db.resolve_computer_record(record_id=rid) or upd_old
+            orig_prev["id"] = int(cur_live.get("id") or rid)
+            orig_prev["row_num"] = int(cur_live.get("row_num") or orig_prev.get("row_num") or 0)
+            self._apply_record_edit(cur_live, orig_prev, push_undo=False)
         elif act == "delete":
             for snap in entry.get("records") or []:
-                s2 = dict(snap)
+                s2 = {k: v for k, v in snap.items() if not str(k).startswith("_")}
                 s2.pop("id", None)
                 s2["row_num"] = 0
                 lid = self.cache_db.insert_local_computer_record(s2, pending=not self._is_local_test())
@@ -1675,7 +1711,12 @@ class ComputersTab(QWidget):
             QMessageBox.information(self, "Счёт", "Выберите строку клиента в таблице.")
             return
         rec_ids = [int(r["id"]) for r in recs if int(r.get("id") or 0) > 0]
-        row_nums = [int(r["row_num"]) for r in recs if int(r.get("row_num") or 0) >= 2]
+        row_nums = [int(r["row_num"]) for r in recs if 2 <= int(r.get("row_num") or 0) < OFFLINE_ROW_BASE and not r.get("pending")]
+        row_fps = {
+            str(int(r["row_num"])): _make_computer_fingerprint(r)
+            for r in recs
+            if 2 <= int(r.get("row_num") or 0) < OFFLINE_ROW_BASE and not r.get("pending")
+        }
         self.cache_db.set_computer_records_billed_local(rec_ids, billed)
         if not self._is_local_test():
             self.cache_db.enqueue_op(
@@ -1684,7 +1725,7 @@ class ComputersTab(QWidget):
                 file_name=self.table_cfg["name"],
                 sheet_name=self._current_sheet_name(),
                 local_record_id=0,
-                payload={"billed": bool(billed), "record_ids": rec_ids, "row_nums": row_nums},
+                payload={"billed": bool(billed), "record_ids": rec_ids, "row_nums": row_nums, "row_fingerprints": row_fps},
             )
             self.request_flush_queue.emit()
         self.reload_table(scroll_to_bottom=False)

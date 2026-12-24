@@ -4166,6 +4166,8 @@ class MainWindow(QMainWindow):
         from app.settings_dialog import SettingsDialog
         dlg = SettingsDialog(self.config, self.cache_db, self.sheets, parent=self)
         dlg.archives_loaded.connect(self._on_archives_updated_from_settings)
+        if hasattr(dlg, "trash_restored"):
+            dlg.trash_restored.connect(self._on_trash_restored_from_settings)
         dlg.toners_updated.connect(self._on_toners_updated_from_settings)
         dlg.typo_services_updated.connect(self._on_typo_services_updated_from_settings)
         dlg.price_updated.connect(self._on_price_updated_from_settings)
@@ -4211,6 +4213,18 @@ class MainWindow(QMainWindow):
     def _on_price_updated_from_settings(self) -> None:
         self.price_tab.refresh_all()
         self._on_price_changed()
+
+    def _on_trash_restored_from_settings(self) -> None:
+        for tab in self.employee_tabs.values():
+            tab.reload_table(scroll_to_bottom=False)
+        if self.printers_tab is not None:
+            self.printers_tab.reload_table(scroll_to_bottom=False)
+        if self.computers_tab is not None:
+            self.computers_tab.reload_table(scroll_to_bottom=False)
+        self._dirty_tabs.update({"search_cartridges", "search_printers", "reports"})
+        self._update_status_indicators()
+        if self._has_google_connection_configured():
+            self._start_sync(only_flush_queue=True, silent=True)
 
     def _on_archives_updated_from_settings(self) -> None:
         self._refresh_filter_combos()
@@ -4585,16 +4599,25 @@ class MainWindow(QMainWindow):
             return
         snap = self.cache_db.delete_local_printer_record(rec_id)
         if snap:
-            if snap.get("pending"):
-                self.cache_db.remove_pending_ops_for_record(rec_id)
-            elif int(snap.get("row_num") or 0) >= 2:
+            self.cache_db.remove_pending_ops_for_record(rec_id)
+            rn = int(snap.get("row_num") or 0)
+            if (not snap.get("_was_offline_only")) and 2 <= rn < 1_000_000:
                 self.cache_db.enqueue_op(
                     op_type="delete_printer_record",
                     file_id=str(snap.get("file_id") or ""),
                     file_name=str(snap.get("file_name") or "Принтеры"),
                     sheet_name=str(snap.get("sheet_name") or self.config.get_printers_active_sheet()),
                     local_record_id=rec_id,
-                    payload={"row_num": int(snap["row_num"])},
+                    payload={
+                        "row_num": rn,
+                        "expected": snap.get("_cloud_expected") or {
+                            "client": str(snap.get("client") or "").strip(),
+                            "device": str(snap.get("device") or "").strip(),
+                            "serial": str(snap.get("serial") or "").strip(),
+                            "work": str(snap.get("work") or "").strip(),
+                            "date_str": normalize_date_str(str(snap.get("date_str") or "")),
+                        },
+                    },
                 )
         self._on_printers_data_changed()
         self._start_sync(only_flush_queue=True, silent=True)
@@ -4650,16 +4673,25 @@ class MainWindow(QMainWindow):
             return
         snap = self.cache_db.delete_local_computer_record(rec_id)
         if snap:
-            if snap.get("pending"):
-                self.cache_db.remove_pending_ops_for_record(rec_id)
-            elif int(snap.get("row_num") or 0) >= 2:
+            self.cache_db.remove_pending_ops_for_record(rec_id)
+            rn = int(snap.get("row_num") or 0)
+            if (not snap.get("_was_offline_only")) and 2 <= rn < 1_000_000:
                 self.cache_db.enqueue_op(
                     op_type="delete_computer_record",
                     file_id=str(snap.get("file_id") or ""),
                     file_name=str(snap.get("file_name") or "Компьютеры"),
                     sheet_name=str(snap.get("sheet_name") or self.config.get_computers_active_sheet()),
                     local_record_id=rec_id,
-                    payload={"row_num": int(snap["row_num"])},
+                    payload={
+                        "row_num": rn,
+                        "expected": snap.get("_cloud_expected") or {
+                            "client": str(snap.get("client") or "").strip(),
+                            "device": str(snap.get("device") or "").strip(),
+                            "serial": str(snap.get("serial") or "").strip(),
+                            "work": str(snap.get("work") or "").strip(),
+                            "date_str": normalize_date_str(str(snap.get("date_str") or "")),
+                        },
+                    },
                 )
         self._on_computers_data_changed()
         self._start_sync(only_flush_queue=True, silent=True)
@@ -5623,6 +5655,38 @@ class MainWindow(QMainWindow):
                     "Программа свернулась в системный трей и продолжает принимать сообщения и заказы.",
                 )
             return
+
+        if not self._restart_triggered:
+            try:
+                pending_cnt = int(self.cache_db.count_pending_ops() or 0)
+            except Exception:
+                pending_cnt = 0
+            if pending_cnt > 0:
+                box = QMessageBox(self)
+                box.setWindowTitle("Неотправленные записи в Google")
+                box.setIcon(getattr(getattr(QMessageBox, "Icon", QMessageBox), "Warning"))
+                box.setText(
+                    f"В очереди отправки в Google ещё осталось записей: {pending_cnt} шт.\n\n"
+                    f"Они надёжно сохранены на диске и отправятся при следующем запуске, "
+                    f"но коллеги увидят их в таблице только после отправки."
+                )
+                btn_wait = box.addButton("Дождаться отправки", QMessageBox.ButtonRole.AcceptRole)
+                btn_quit = box.addButton("Всё равно закрыть", QMessageBox.ButtonRole.DestructiveRole)
+                btn_cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_wait)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is btn_wait:
+                    event.ignore()
+                    self._really_quit = False
+                    if self._has_google_connection_configured():
+                        self._start_sync(only_flush_queue=True, silent=False)
+                    self.statusBar().showMessage(f"Отправка очереди ({pending_cnt} шт.) в Google...", 6000)
+                    return
+                if clicked is not btn_quit:
+                    event.ignore()
+                    self._really_quit = False
+                    return
 
         if getattr(self, "_lan_presence", None) is not None:
             self._lan_presence.stop()

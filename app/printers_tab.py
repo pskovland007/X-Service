@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.cache_db import CacheDB, is_individual_client, make_tech_mark_key
+from app.cache_db import OFFLINE_ROW_BASE, CacheDB, is_individual_client, make_tech_mark_key
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.employee_tab import _norm_org_key, resolve_ctrl_shortcut_key
@@ -93,6 +93,16 @@ PRINTER_SEARCH_PALETTE = {
 
 MAX_REASONABLE_PRICE_RUB = 10_000_000
 MAX_QT_SIGNAL_INT = 2_000_000_000
+
+
+def _make_printer_fingerprint(rec: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        "client": str(rec.get("client") or "").strip(),
+        "device": str(rec.get("device") or "").strip(),
+        "serial": str(rec.get("serial") or "").strip(),
+        "work": str(rec.get("work") or "").strip(),
+        "date_str": normalize_date_str(str(rec.get("date_str") or "")),
+    }
 
 
 def evaluate_cost_sum(cost_raw: str) -> int:
@@ -1481,6 +1491,7 @@ class PrintersTab(QWidget):
             "comment": self.comment_edit.text().strip(),
         }
         local_id = self.cache_db.insert_local_printer_record(rec, pending=not is_local)
+        self.cache_db.append_recovery_journal("printer", rec, action="add")
         if not is_local:
             self.cache_db.enqueue_op(
                 op_type="add_printer_record",
@@ -1639,13 +1650,15 @@ class PrintersTab(QWidget):
 
         if not is_local:
             if not (was_pending and self.cache_db.update_pending_add_printer_payload(rec_id, updated)):
+                edit_pl = dict(updated)
+                edit_pl["expected"] = _make_printer_fingerprint(original)
                 self.cache_db.enqueue_op(
                     op_type="edit_printer_record",
                     file_id=file_id,
                     file_name=self.table_cfg["name"],
                     sheet_name=sheet_name,
                     local_record_id=rec_id,
-                    payload=updated,
+                    payload=edit_pl,
                 )
 
         if push_undo:
@@ -1665,23 +1678,24 @@ class PrintersTab(QWidget):
             snap = self.cache_db.delete_local_printer_record(rid)
             if snap:
                 snaps.append(snap)
-                if snap.get("pending"):
-                    self.cache_db.remove_pending_ops_for_record(rid)
-                elif (not self._is_local_test()) and int(snap.get("row_num") or 0) >= 2:
-                    self.cache_db.enqueue_op(
-                        op_type="delete_printer_record",
-                        file_id=self.table_cfg["spreadsheet_id"],
-                        file_name=self.table_cfg["name"],
-                        sheet_name=str(snap.get("sheet_name") or self._current_sheet_name()),
-                        local_record_id=rid,
-                        payload={"row_num": int(snap["row_num"])},
-                    )
+                self.cache_db.remove_pending_ops_for_record(rid)
+                if (not self._is_local_test()) and (not snap.get("_was_offline_only")):
+                    rn = int(snap.get("row_num") or 0)
+                    if 2 <= rn < OFFLINE_ROW_BASE:
+                        self.cache_db.enqueue_op(
+                            op_type="delete_printer_record",
+                            file_id=self.table_cfg["spreadsheet_id"],
+                            file_name=self.table_cfg["name"],
+                            sheet_name=str(snap.get("sheet_name") or self._current_sheet_name()),
+                            local_record_id=rid,
+                            payload={"row_num": rn, "expected": snap.get("_cloud_expected") or _make_printer_fingerprint(snap)},
+                        )
         if snaps:
             self._push_undo({"action": "delete", "snapshots": list(reversed(snaps))})
             self.reload_table(scroll_to_bottom=False)
             self.data_changed.emit()
             self.request_flush_queue.emit()
-            self.status_message.emit("Запись удалена (отмена — Ctrl+Z)")
+            self.status_message.emit("Запись удалена (отмена — Ctrl+Z, или в Корзине 30 дн.)")
 
     def _push_undo(self, entry: Dict[str, Any]) -> None:
         self._undo_stack.append(entry)
@@ -1697,22 +1711,22 @@ class PrintersTab(QWidget):
         target_sheet = self._current_sheet_name()
         if act == "add":
             rid = int(entry.get("record_id") or 0)
-            cur = self.cache_db.delete_local_printer_record(rid)
+            cur = self.cache_db.delete_local_printer_record(rid, skip_trash=True)
             if cur and not is_local:
-                if cur.get("pending"):
-                    self.cache_db.remove_pending_ops_for_record(rid)
-                elif int(cur.get("row_num") or 0) >= 2:
+                self.cache_db.remove_pending_ops_for_record(rid)
+                rn = int(cur.get("row_num") or 0)
+                if (not cur.get("_was_offline_only")) and 2 <= rn < OFFLINE_ROW_BASE:
                     self.cache_db.enqueue_op(
                         op_type="delete_printer_record",
                         file_id=self.table_cfg["spreadsheet_id"],
                         file_name=self.table_cfg["name"],
                         sheet_name=str(cur.get("sheet_name") or target_sheet),
                         local_record_id=rid,
-                        payload={"row_num": int(cur["row_num"])},
+                        payload={"row_num": rn, "expected": cur.get("_cloud_expected") or _make_printer_fingerprint(cur)},
                     )
         elif act == "delete":
             for snap in entry.get("snapshots") or []:
-                restored = dict(snap)
+                restored = {k: v for k, v in snap.items() if not str(k).startswith("_")}
                 restored["row_num"] = 0
                 sh_name = str(restored.get("sheet_name") or target_sheet)
                 restored["sheet_name"] = sh_name
@@ -1730,17 +1744,24 @@ class PrintersTab(QWidget):
             rid = int(entry.get("record_id") or 0)
             prev = dict(entry.get("previous") or {})
             if rid > 0 and prev:
+                cur_live = self.cache_db.resolve_printer_record(record_id=rid)
+                was_pending = bool(cur_live and cur_live.get("pending"))
                 prev["pending"] = not is_local
                 self.cache_db.update_printer_record_local(rid, prev)
                 if not is_local:
-                    self.cache_db.enqueue_op(
-                        op_type="edit_printer_record",
-                        file_id=self.table_cfg["spreadsheet_id"],
-                        file_name=self.table_cfg["name"],
-                        sheet_name=str(prev.get("sheet_name") or target_sheet),
-                        local_record_id=rid,
-                        payload=prev,
-                    )
+                    if not (was_pending and self.cache_db.update_pending_add_printer_payload(rid, prev)):
+                        undo_pl = dict(prev)
+                        if cur_live:
+                            undo_pl["row_num"] = int(cur_live.get("row_num") or prev.get("row_num") or 0)
+                            undo_pl["expected"] = _make_printer_fingerprint(cur_live)
+                        self.cache_db.enqueue_op(
+                            op_type="edit_printer_record",
+                            file_id=self.table_cfg["spreadsheet_id"],
+                            file_name=self.table_cfg["name"],
+                            sheet_name=str(prev.get("sheet_name") or target_sheet),
+                            local_record_id=rid,
+                            payload=undo_pl,
+                        )
         elif act == "bill":
             prev_states = entry.get("previous") or []
             for billed_val in (True, False):
@@ -1748,7 +1769,7 @@ class PrintersTab(QWidget):
                 rnums = [
                     int(x["row_num"])
                     for x in prev_states
-                    if bool(x["billed"]) is billed_val and int(x["row_num"]) >= 2
+                    if bool(x["billed"]) is billed_val and 2 <= int(x["row_num"]) < OFFLINE_ROW_BASE
                 ]
                 if ids:
                     self.cache_db.set_printer_records_billed_local(ids, billed_val)
@@ -1814,6 +1835,7 @@ class PrintersTab(QWidget):
                 "comment": "",
             }
             nid = self.cache_db.insert_local_printer_record(rec, pending=not is_local)
+            self.cache_db.append_recovery_journal("printer", rec, action="clone")
             if not is_local:
                 self.cache_db.enqueue_op(
                     op_type="add_printer_record",

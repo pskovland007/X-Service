@@ -1063,6 +1063,16 @@ class SheetsClient:
                 pass
         ws = self.ensure_active_sheet(sh, active_year)
         values = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            existing_cnt = cache_db.count_sheet_records(_g_sid, active_year)
+            if existing_cnt >= 10:
+                _LOG.warning(
+                    "Защита от пустого ответа Google (картриджи «%s» / %s): получено 0 строк при %d в кэше — очистка кэша отменена",
+                    table_cfg.get("name"),
+                    active_year,
+                    existing_cnt,
+                )
+                return existing_cnt
         cached_greens = cache_db.get_billed_row_nums("records", _g_sid, active_year)
         if values and not full_color_scan and len(values) > 10000 and cache_db.count_sheet_records(_g_sid, active_year) > 0:
             tail_start = max(2, len(values) + 1 - 10000)
@@ -3410,17 +3420,14 @@ class SheetsClient:
             sh = self.open_spreadsheet(main_table["spreadsheet_id"])
             ws = self.ensure_workload_sheet(sh)
 
-            # Pre-merge remote changes so parallel edits across PCs never overwrite each other
-            try:
-                rem_vals = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
-                if rem_vals:
-                    rem_parsed = self._parse_workload_rows(rem_vals)
-                    if rem_parsed:
-                        store.merge_remote_entries(rem_parsed)
-            except Exception as merge_exc:
-                _LOG.warning("Не удалось предварительно слить _Загруженность перед выгрузкой: %s", merge_exc)
+            # Pre-merge remote changes BEFORE overwriting — if remote read fails, ABORT so we NEVER wipe a colleague's slot!
+            rem_vals = _retry_on_quota(lambda: ws.get("A2:J", value_render_option="FORMATTED_VALUE")) or []
+            if rem_vals:
+                rem_parsed = self._parse_workload_rows(rem_vals)
+                if rem_parsed:
+                    store.merge_remote_entries(rem_parsed)
 
-            entries = store.list_all_for_sync(limit=500)
+            entries = store.list_all_for_sync(limit=0)
             rows_out: List[List[Any]] = [self.WORKLOAD_HEADERS]
             for e in entries:
                 rows_out.append(
@@ -3439,7 +3446,7 @@ class SheetsClient:
                 )
             needed = max(len(rows_out) + 40, 150)
             if ws.row_count < needed:
-                _retry_on_quota(lambda: ws.resize(rows=needed, cols=len(self.WORKLOAD_HEADERS)))
+                self._resize_worksheet_and_sync_props(ws, rows=needed, cols=len(self.WORKLOAD_HEADERS))
             self._safe_overwrite_sheet_table(ws, "J", rows_out, value_input_option="RAW")
             return len(entries)
 
@@ -3748,17 +3755,14 @@ class SheetsClient:
             sh = self.open_spreadsheet(main_table["spreadsheet_id"])
             ws = self.ensure_typo_orders_sheet(sh)
 
-            # Merge any newer remote orders first so two PCs working offline/in parallel NEVER overwrite each other!
-            try:
-                remote_vals = _retry_on_quota(lambda: ws.get("A2:V", value_render_option="FORMATTED_VALUE")) or []
-                if remote_vals:
-                    remote_parsed = self._parse_typo_order_rows(remote_vals)
-                    if remote_parsed:
-                        cache_db.merge_remote_typo_orders(remote_parsed)
-            except Exception as merge_exc:
-                _LOG.warning("Не удалось предварительно слить Типографию перед выгрузкой: %s", merge_exc)
+            # Merge any newer remote orders BEFORE overwriting — if remote read fails, ABORT so we NEVER wipe a colleague's order!
+            remote_vals = _retry_on_quota(lambda: ws.get("A2:V", value_render_option="FORMATTED_VALUE")) or []
+            if remote_vals:
+                remote_parsed = self._parse_typo_order_rows(remote_vals)
+                if remote_parsed:
+                    cache_db.merge_remote_typo_orders(remote_parsed)
 
-            orders = cache_db.get_typo_orders(include_deleted=True, limit=400)
+            orders = cache_db.get_typo_orders(include_deleted=True, limit=0)
             rows_out: List[List[Any]] = [self.TYPO_ORDERS_HEADERS]
             for o in sorted(orders, key=lambda x: int(x.get("order_num") or 0)):
                 files_clean = []
@@ -3797,9 +3801,9 @@ class SheetsClient:
 
             needed = max(len(rows_out) + 50, 200)
             if ws.row_count < needed:
-                _retry_on_quota(lambda: ws.resize(rows=needed, cols=len(self.TYPO_ORDERS_HEADERS)))
+                self._resize_worksheet_and_sync_props(ws, rows=needed, cols=len(self.TYPO_ORDERS_HEADERS))
             elif ws.col_count < len(self.TYPO_ORDERS_HEADERS):
-                _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(self.TYPO_ORDERS_HEADERS)))
+                self._resize_worksheet_and_sync_props(ws, rows=ws.row_count, cols=len(self.TYPO_ORDERS_HEADERS))
 
             self._safe_overwrite_sheet_table(ws, "V", rows_out, value_input_option="RAW")
             return len(orders)
@@ -4000,6 +4004,17 @@ class SheetsClient:
         ws = self.ensure_printer_active_sheet(sh, active_year)
         has_receipt = self._get_printer_has_receipt(sh, ws, active_year)
         values = _retry_on_quota(lambda: ws.get("A2:K", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            p_sid_chk = str(table_cfg["spreadsheet_id"])
+            existing_p = cache_db.count_printer_sheet_records(p_sid_chk, active_year)
+            if existing_p >= 10:
+                _LOG.warning(
+                    "Защита от пустого ответа Google (принтеры «%s» / %s): получено 0 строк при %d в кэше — очистка кэша отменена",
+                    table_cfg.get("name"),
+                    active_year,
+                    existing_p,
+                )
+                return existing_p
         green_rows: set = set()
         if values:
             p_sid = str(table_cfg["spreadsheet_id"])
@@ -4282,14 +4297,14 @@ class SheetsClient:
 
         comment_val = str(record.get("comment") or "").strip()
         receipt_val = str(record.get("receipt") or "").strip()
+        anchor_row = max(last_row, 1)
         target_row = max(last_row + 1, 2)
         need_cols = 10 if has_receipt else 11
-        if ws.row_count < target_row or ws.col_count < need_cols:
-            _retry_on_quota(
-                lambda: ws.resize(
-                    rows=max(ws.row_count, target_row + 200),
-                    cols=max(ws.col_count, need_cols),
-                )
+        if ws.row_count <= target_row + 5 or ws.col_count < need_cols:
+            self._resize_worksheet_and_sync_props(
+                ws,
+                rows=max(ws.row_count, target_row + 200),
+                cols=max(ws.col_count, need_cols),
             )
         if has_receipt:
             row_values = [
@@ -4320,19 +4335,181 @@ class SheetsClient:
                 receipt_val,
             ]
             end_col = "K"
-        _retry_on_quota(
-            lambda: ws.update(
-                range_name=f"A{target_row}:{end_col}{target_row}",
-                values=[row_values],
+
+        # Atomic server-side append anchored strictly at the real tail `anchor_row`:
+        # two PCs clicking "Добавить" in the same millisecond get serialized by Google into N+1 and N+2 (zero overwrite!),
+        # while anchoring at `anchor_row` avoids landing after empty grid rows!
+        actual_row = target_row
+        resp = _retry_on_quota(
+            lambda: ws.append_row(
+                row_values,
                 value_input_option="USER_ENTERED",
-            )
+                insert_data_option="OVERWRITE",
+                table_range=f"A{anchor_row}:{end_col}{anchor_row}",
+            ),
+            retry_on_reset=False,
+            retry_on_5xx=False,
         )
-        if target_row >= 2 and not record.get("billed"):
+        try:
+            updated_range = (resp or {}).get("updates", {}).get("updatedRange", "")
+            m = re.search(r"![A-Z]+(\d+)", updated_range)
+            if m:
+                actual_row = int(m.group(1))
+        except Exception:
+            actual_row = target_row
+
+        if actual_row >= 2 and not record.get("billed"):
             try:
-                self._reset_row_col_a_white(sh, ws, target_row)
+                self._reset_row_col_a_white(sh, ws, actual_row)
             except Exception as bg_exc:
-                _LOG.warning("Не удалось сбросить цвет ячейки A%d (принтеры): %s", target_row, bg_exc)
-        return target_row
+                _LOG.warning("Не удалось сбросить цвет ячейки A%d (принтеры): %s", actual_row, bg_exc)
+        return actual_row
+
+    def _printer_row_matches_fingerprint(
+        self,
+        row_info: Dict[str, Any],
+        expected: Dict[str, Any],
+        catalog_rules: Optional[Dict[str, Any]] = None,
+        is_exact_row: bool = False,
+    ) -> bool:
+        if not row_info or not isinstance(expected, dict):
+            return False
+        org_ren = (catalog_rules or {}).get("org_renames") or {}
+        exp_dev = str(expected.get("device") or "").strip().lower()
+        row_dev = str(row_info.get("device") or "").strip().lower()
+        if exp_dev and row_dev and exp_dev != row_dev:
+            return False
+
+        exp_sn = _clean_num_str(expected.get("serial") or "").lower()
+        row_sn = str(row_info.get("serial") or "").lower()
+        if exp_sn != row_sn:
+            return False
+
+        exp_dt = normalize_date_str(str(expected.get("date_str") or ""))
+        row_dt = str(row_info.get("eff_date") or "")
+        if exp_dt and row_dt and exp_dt != row_dt:
+            return False
+
+        exp_cl_raw = str(expected.get("client") or "").strip()
+        row_cl_raw = str(row_info.get("client") or "").strip()
+        exp_cl_c = exp_cl_raw if is_individual_client(exp_cl_raw) else (_resolve_canonical_name(exp_cl_raw, org_ren) if org_ren else exp_cl_raw)
+        row_cl_c = row_cl_raw if is_individual_client(row_cl_raw) else (_resolve_canonical_name(row_cl_raw, org_ren) if org_ren else row_cl_raw)
+        exp_cl = self._norm_client_cmp(exp_cl_c)
+        row_cl = self._norm_client_cmp(row_cl_c)
+        if exp_cl and row_cl and exp_cl != row_cl:
+            if not (exp_sn and is_exact_row):
+                return False
+
+        # When scanning shifted rows without S/n, also check work prefix to distinguish multiple repairs on same day
+        if not exp_sn and not is_exact_row:
+            exp_wk = str(expected.get("work") or "").strip().lower()
+            row_wk = str(row_info.get("work") or "").strip().lower()
+            if exp_wk and row_wk and row_wk != exp_wk and not row_wk.startswith(exp_wk) and not exp_wk.startswith(row_wk):
+                return False
+        return True
+
+    def _inspect_printer_window_and_locate(
+        self,
+        ws: Any,
+        has_receipt: bool,
+        target_row: int,
+        expected: Optional[Dict[str, Any]] = None,
+        search_radius: int = 30,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Dict[int, Dict[str, Any]]]:
+        rn_in = int(target_row or 0)
+        if rn_in < 2:
+            return 0, {}
+        max_grid = int(getattr(ws, "row_count", 0) or 0)
+        w_end = rn_in + max(search_radius, 5)
+        if max_grid >= 2:
+            w_end = min(w_end, max_grid)
+
+        d_col = 6 if has_receipt else 5
+        rows_map: Dict[int, Dict[str, Any]] = {}
+        for up_span in (45, 250, 1500, rn_in):
+            w_start = max(2, rn_in - up_span)
+            raw_vals = _retry_on_quota(
+                lambda s_r=w_start, e_r=w_end: ws.get(f"A{s_r}:K{e_r}", value_render_option="FORMATTED_VALUE")
+            ) or []
+            slash_ord = detect_slash_date_order(r[d_col] for r in raw_vals if len(r) > d_col and r[d_col])
+            cur_date = ""
+            rows_map = {}
+            for offset, r in enumerate(raw_vals):
+                r_idx = w_start + offset
+                pad = list(r) + [""] * max(0, 11 - len(r))
+                client = pad[0].strip()
+                receipt = _clean_num_str(pad[1] if has_receipt else pad[10])
+                device = pad[2].strip() if has_receipt else pad[1].strip()
+                serial = _clean_num_str(pad[3] if has_receipt else pad[2])
+                work = pad[5].strip() if has_receipt else pad[4].strip()
+                raw_d = sanitize_date_str(pad[d_col], slash_order=slash_ord)
+                if raw_d:
+                    cur_date = raw_d
+                rows_map[r_idx] = {
+                    "row_num": r_idx,
+                    "client": client,
+                    "receipt": receipt,
+                    "device": device,
+                    "serial": serial,
+                    "work": work,
+                    "raw_date": raw_d,
+                    "eff_date": raw_d or cur_date,
+                    "is_empty": not bool(client or receipt or device or serial or work),
+                }
+            target_info = rows_map.get(rn_in)
+            if (target_info and target_info["eff_date"]) or w_start <= 2:
+                break
+
+        if not isinstance(expected, dict) or not expected:
+            return rn_in, rows_map
+
+        cand_exact = rows_map.get(rn_in)
+        if (
+            cand_exact is not None
+            and not cand_exact["is_empty"]
+            and self._printer_row_matches_fingerprint(cand_exact, expected, catalog_rules=catalog_rules, is_exact_row=True)
+        ):
+            return rn_in, rows_map
+
+        best_match, best_dist = 0, search_radius + 1
+        for r_idx, r_info in rows_map.items():
+            if r_info["is_empty"]:
+                continue
+            dist = abs(r_idx - rn_in)
+            if dist > search_radius or dist >= best_dist:
+                continue
+            if self._printer_row_matches_fingerprint(r_info, expected, catalog_rules=catalog_rules, is_exact_row=False):
+                best_dist = dist
+                best_match = r_idx
+        if best_match >= 2:
+            _LOG.warning(
+                "Сдвиг строки (принтеры) обнаружен по отпечатку: ожидалась %d -> найдена в %d (%s / %s S/n:%s)",
+                rn_in,
+                best_match,
+                expected.get("client") or "—",
+                expected.get("device") or "—",
+                expected.get("serial") or "—",
+            )
+            return best_match, rows_map
+
+        actual_at_rn = rows_map.get(rn_in) or {}
+        _LOG.warning(
+            "Защита от промаха (принтеры): строка %d не совпала с отпечатком в окне ±%d — операция пропущена | "
+            "ожидалось: (%s / %s S/n:%s / %s) | в Google[%d]: (%s / %s S/n:%s / %s)",
+            rn_in,
+            search_radius,
+            expected.get("client") or "—",
+            expected.get("device") or "—",
+            expected.get("serial") or "—",
+            expected.get("date_str") or "—",
+            rn_in,
+            actual_at_rn.get("client") or "—",
+            actual_at_rn.get("device") or "—",
+            actual_at_rn.get("serial") or "—",
+            actual_at_rn.get("eff_date") or "—",
+        )
+        return 0, rows_map
 
     def update_printer_record(
         self,
@@ -4340,30 +4517,27 @@ class SheetsClient:
         sheet_name: str,
         row_num: int,
         record: Dict[str, Any],
-    ) -> None:
+        expected: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+    ) -> int:
         if row_num < 2:
-            return
+            return 0
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self._get_cached_worksheet(sh, sheet_name)
         has_receipt = self._get_printer_has_receipt(sh, ws, sheet_name)
 
+        eff_exp = expected if isinstance(expected, dict) else (record.get("expected") if isinstance(record.get("expected"), dict) else None)
+        resolved_row, rows_map = self._inspect_printer_window_and_locate(
+            ws, has_receipt, row_num, expected=eff_exp, catalog_rules=catalog_rules
+        )
+        if resolved_row < 2:
+            return 0
+
         rec_date = normalize_date_str(str(record.get("date_str") or ""))
         prev_date = ""
-        if row_num > 2:
-            col_l = "G" if has_receipt else "F"
-            for win_span in (40, 250, row_num):
-                w_start = max(2, row_num - win_span)
-                above = _retry_on_quota(
-                    lambda s_r=w_start, e_r=row_num - 1: ws.get(f"{col_l}{s_r}:{col_l}{e_r}", value_render_option="FORMATTED_VALUE")
-                ) or []
-                slash_ord_p = detect_slash_date_order(r[0] for r in above if r and r[0])
-                for r in above:
-                    if r and str(r[0] or "").strip():
-                        d = sanitize_date_str(r[0], slash_order=slash_ord_p)
-                        if d:
-                            prev_date = d
-                if prev_date or w_start <= 2:
-                    break
+        for r_idx in sorted(k for k in rows_map.keys() if k < resolved_row):
+            if rows_map[r_idx]["raw_date"]:
+                prev_date = rows_map[r_idx]["raw_date"]
         sheet_date = "" if (prev_date and rec_date and prev_date == rec_date) else rec_date
 
         cost_val = str(record.get("cost") or "").strip()
@@ -4374,7 +4548,7 @@ class SheetsClient:
         receipt_val = str(record.get("receipt") or "").strip()
         need_cols = 10 if has_receipt else 11
         if ws.col_count < need_cols:
-            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=need_cols))
+            self._resize_worksheet_and_sync_props(ws, rows=ws.row_count, cols=need_cols)
         if has_receipt:
             row_values = [
                 str(record.get("client") or "").strip(),
@@ -4389,6 +4563,7 @@ class SheetsClient:
                 comment_val,
             ]
             end_col = "J"
+            date_col_l = "G"
         else:
             row_values = [
                 str(record.get("client") or "").strip(),
@@ -4404,25 +4579,68 @@ class SheetsClient:
                 receipt_val,
             ]
             end_col = "K"
-        _retry_on_quota(
-            lambda: ws.update(
-                range_name=f"A{row_num}:{end_col}{row_num}",
-                values=[row_values],
-                value_input_option="USER_ENTERED",
+            date_col_l = "F"
+
+        batch_updates: List[Dict[str, Any]] = [
+            {"range": f"A{resolved_row}:{end_col}{resolved_row}", "values": [row_values]}
+        ]
+        old_info = rows_map.get(resolved_row) or {}
+        below_info = rows_map.get(resolved_row + 1)
+        if below_info and not below_info["is_empty"] and not below_info["raw_date"]:
+            old_eff_date = str(old_info.get("eff_date") or "")
+            if old_eff_date and rec_date and old_eff_date != rec_date:
+                batch_updates.append({"range": f"{date_col_l}{resolved_row + 1}", "values": [[old_eff_date]]})
+
+        if len(batch_updates) == 1:
+            _retry_on_quota(
+                lambda: ws.update(
+                    range_name=f"A{resolved_row}:{end_col}{resolved_row}",
+                    values=[row_values],
+                    value_input_option="USER_ENTERED",
+                )
             )
-        )
+        else:
+            _retry_on_quota(lambda: ws.batch_update(batch_updates, value_input_option="USER_ENTERED"))
+        return resolved_row
 
     def delete_printer_record(
         self,
         table_cfg: Dict[str, Any],
         sheet_name: str,
         row_num: int,
-    ) -> None:
+        expected: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         if row_num < 2:
-            return
+            return False
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
-        _retry_on_quota(lambda: ws.delete_rows(row_num))
+        has_receipt = self._get_printer_has_receipt(sh, ws, sheet_name)
+
+        resolved_row, rows_map = self._inspect_printer_window_and_locate(
+            ws, has_receipt, row_num, expected=expected, catalog_rules=catalog_rules
+        )
+        if resolved_row < 2:
+            return False
+
+        # Preserve inherited date on row below if the deleted row held the day's only date cell
+        del_info = rows_map.get(resolved_row) or {}
+        below_info = rows_map.get(resolved_row + 1)
+        if below_info and not below_info["is_empty"] and not below_info["raw_date"] and del_info.get("raw_date"):
+            date_col_l = "G" if has_receipt else "F"
+            try:
+                _retry_on_quota(
+                    lambda: ws.update(
+                        range_name=f"{date_col_l}{resolved_row + 1}",
+                        values=[[del_info["raw_date"]]],
+                        value_input_option="USER_ENTERED",
+                    )
+                )
+            except Exception as d_exc:
+                _LOG.warning("Не удалось сохранить дату строки ниже при удалении (принтеры): %s", d_exc)
+
+        _retry_on_quota(lambda: ws.delete_rows(resolved_row))
+        return True
 
     # ==================== COMPUTERS / ELECTRONICS SHEETS SYNC ====================
     @staticmethod
@@ -4547,6 +4765,17 @@ class SheetsClient:
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = self.ensure_computer_active_sheet(sh, active_sheet)
         values = _retry_on_quota(lambda: ws.get("A2:M", value_render_option="FORMATTED_VALUE")) or []
+        if not values:
+            c_sid_chk = str(table_cfg["spreadsheet_id"])
+            existing_c = cache_db.count_computer_sheet_records(c_sid_chk, active_sheet)
+            if existing_c >= 10:
+                _LOG.warning(
+                    "Защита от пустого ответа Google (компьютеры «%s» / %s): получено 0 строк при %d в кэше — очистка кэша отменена",
+                    table_cfg.get("name"),
+                    active_sheet,
+                    existing_c,
+                )
+                return existing_c
         green_rows: set = set()
         if values:
             c_sid = str(table_cfg["spreadsheet_id"])
@@ -4745,32 +4974,50 @@ class SheetsClient:
                 )
                 return existing_rn
 
+        # Find true last non-empty row so append anchors strictly at tail (never after blank resize rows!)
+        last_comp_row = 1
+        max_grid_c = int(getattr(ws, "row_count", 0) or 0)
+        if hint_last_row > 150 and (max_grid_c == 0 or hint_last_row - 80 <= max(2, max_grid_c - 1)):
+            c_start = max(2, hint_last_row - 80)
+            tail_c = _retry_on_quota(lambda s_r=c_start: ws.get(f"A{s_r}:H", value_render_option="FORMATTED_VALUE")) or []
+            for off_c in range(len(tail_c) - 1, -1, -1):
+                if any(str(x or "").strip() for x in tail_c[off_c]):
+                    last_comp_row = c_start + off_c
+                    break
+        if last_comp_row <= 1:
+            all_c = _retry_on_quota(lambda: ws.get("A2:H", value_render_option="FORMATTED_VALUE")) or []
+            for off_c in range(len(all_c) - 1, -1, -1):
+                if any(str(x or "").strip() for x in all_c[off_c]):
+                    last_comp_row = 2 + off_c
+                    break
+
+        anchor_row = max(last_comp_row, 1)
+        target_row = max(last_comp_row + 1, 2)
         row_values = self._build_computer_row_values(record)
-        if ws.row_count <= max(int(hint_last_row or 0), 1) + 5:
-            _retry_on_quota(
-                lambda: ws.resize(
-                    rows=max(ws.row_count, int(hint_last_row or 1) + 250),
-                    cols=max(ws.col_count, len(COMPUTER_ACTIVE_HEADERS)),
-                )
+        if ws.row_count <= target_row + 5 or ws.col_count < len(COMPUTER_ACTIVE_HEADERS):
+            self._resize_worksheet_and_sync_props(
+                ws,
+                rows=max(ws.row_count, target_row + 250),
+                cols=max(ws.col_count, len(COMPUTER_ACTIVE_HEADERS)),
             )
         resp = _retry_on_quota(
             lambda: ws.append_row(
                 row_values,
                 value_input_option="USER_ENTERED",
-                insert_data_option="INSERT_ROWS",
-                table_range="A1:M1",
+                insert_data_option="OVERWRITE",
+                table_range=f"A{anchor_row}:M{anchor_row}",
             ),
             retry_on_reset=False,
             retry_on_5xx=False,
         )
-        row_num = 0
+        row_num = target_row
         try:
-            updated_range = resp.get("updates", {}).get("updatedRange", "")
+            updated_range = (resp or {}).get("updates", {}).get("updatedRange", "")
             m = re.search(r"![A-Z]+(\d+)", updated_range)
             if m:
                 row_num = int(m.group(1))
         except Exception:
-            row_num = 0
+            row_num = target_row
         if row_num >= 2 and not record.get("billed"):
             try:
                 self._reset_row_col_a_white(sh, ws, row_num)
@@ -4778,39 +5025,231 @@ class SheetsClient:
                 _LOG.warning("Не удалось сбросить цвет ячейки A%d (компьютеры): %s", row_num, bg_exc)
         return row_num
 
+    def _computer_row_matches_fingerprint(
+        self,
+        row_info: Dict[str, Any],
+        expected: Dict[str, Any],
+        catalog_rules: Optional[Dict[str, Any]] = None,
+        is_exact_row: bool = False,
+    ) -> bool:
+        if not row_info or not isinstance(expected, dict):
+            return False
+        org_ren = (catalog_rules or {}).get("org_renames") or {}
+        exp_dev = str(expected.get("device") or "").strip().lower()
+        row_dev = str(row_info.get("device") or "").strip().lower()
+        if exp_dev and row_dev and exp_dev != row_dev:
+            return False
+
+        exp_sn = _clean_num_str(expected.get("serial") or "").lower()
+        row_sn = str(row_info.get("serial") or "").lower()
+        if exp_sn != row_sn:
+            return False
+
+        exp_dt = normalize_date_str(str(expected.get("date_str") or ""))
+        row_dt = str(row_info.get("eff_date") or "")
+        if exp_dt and row_dt and exp_dt != row_dt:
+            return False
+
+        exp_cl_raw = str(expected.get("client") or "").strip()
+        row_cl_raw = str(row_info.get("client") or "").strip()
+        exp_cl_c = exp_cl_raw if is_individual_client(exp_cl_raw) else (_resolve_canonical_name(exp_cl_raw, org_ren) if org_ren else exp_cl_raw)
+        row_cl_c = row_cl_raw if is_individual_client(row_cl_raw) else (_resolve_canonical_name(row_cl_raw, org_ren) if org_ren else row_cl_raw)
+        exp_cl = self._norm_client_cmp(exp_cl_c)
+        row_cl = self._norm_client_cmp(row_cl_c)
+        if exp_cl and row_cl and exp_cl != row_cl:
+            if not (exp_sn and is_exact_row):
+                return False
+
+        if not exp_sn and not is_exact_row:
+            exp_wk = str(expected.get("work") or "").strip().lower()
+            row_wk = str(row_info.get("work") or "").strip().lower()
+            if exp_wk and row_wk and row_wk != exp_wk and not row_wk.startswith(exp_wk) and not exp_wk.startswith(row_wk):
+                return False
+        return True
+
+    def _inspect_computer_window_and_locate(
+        self,
+        ws: Any,
+        target_row: int,
+        expected: Optional[Dict[str, Any]] = None,
+        search_radius: int = 30,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Dict[int, Dict[str, Any]]]:
+        rn_in = int(target_row or 0)
+        if rn_in < 2:
+            return 0, {}
+        max_grid = int(getattr(ws, "row_count", 0) or 0)
+        w_end = rn_in + max(search_radius, 5)
+        if max_grid >= 2:
+            w_end = min(w_end, max_grid)
+
+        rows_map: Dict[int, Dict[str, Any]] = {}
+        for up_span in (45, 250, rn_in):
+            w_start = max(2, rn_in - up_span)
+            raw_vals = _retry_on_quota(
+                lambda s_r=w_start, e_r=w_end: ws.get(f"A{s_r}:H{e_r}", value_render_option="FORMATTED_VALUE")
+            ) or []
+            slash_ord = detect_slash_date_order(r[6] for r in raw_vals if len(r) > 6 and r[6])
+            cur_date = ""
+            rows_map = {}
+            for offset, r in enumerate(raw_vals):
+                r_idx = w_start + offset
+                pad = list(r) + [""] * max(0, 8 - len(r))
+                client = pad[0].strip()
+                receipt = _clean_num_str(pad[1])
+                device = pad[3].strip()
+                serial = _clean_num_str(pad[4])
+                work = pad[5].strip()
+                raw_d = sanitize_date_str(pad[6], slash_order=slash_ord)
+                if raw_d:
+                    cur_date = raw_d
+                rows_map[r_idx] = {
+                    "row_num": r_idx,
+                    "client": client,
+                    "receipt": receipt,
+                    "device": device,
+                    "serial": serial,
+                    "work": work,
+                    "raw_date": raw_d,
+                    "eff_date": raw_d or cur_date,
+                    "is_empty": not bool(client or receipt or device or serial or work),
+                }
+            target_info = rows_map.get(rn_in)
+            if (target_info and target_info["eff_date"]) or w_start <= 2:
+                break
+
+        if not isinstance(expected, dict) or not expected:
+            return rn_in, rows_map
+
+        cand_exact = rows_map.get(rn_in)
+        if (
+            cand_exact is not None
+            and not cand_exact["is_empty"]
+            and self._computer_row_matches_fingerprint(cand_exact, expected, catalog_rules=catalog_rules, is_exact_row=True)
+        ):
+            return rn_in, rows_map
+
+        best_match, best_dist = 0, search_radius + 1
+        for r_idx, r_info in rows_map.items():
+            if r_info["is_empty"]:
+                continue
+            dist = abs(r_idx - rn_in)
+            if dist > search_radius or dist >= best_dist:
+                continue
+            if self._computer_row_matches_fingerprint(r_info, expected, catalog_rules=catalog_rules, is_exact_row=False):
+                best_dist = dist
+                best_match = r_idx
+        if best_match >= 2:
+            _LOG.warning(
+                "Сдвиг строки (компьютеры) обнаружен по отпечатку: ожидалась %d -> найдена в %d (%s / %s S/n:%s)",
+                rn_in,
+                best_match,
+                expected.get("client") or "—",
+                expected.get("device") or "—",
+                expected.get("serial") or "—",
+            )
+            return best_match, rows_map
+
+        actual_at_rn = rows_map.get(rn_in) or {}
+        _LOG.warning(
+            "Защита от промаха (компьютеры): строка %d не совпала с отпечатком в окне ±%d — операция пропущена | "
+            "ожидалось: (%s / %s S/n:%s / %s) | в Google[%d]: (%s / %s S/n:%s / %s)",
+            rn_in,
+            search_radius,
+            expected.get("client") or "—",
+            expected.get("device") or "—",
+            expected.get("serial") or "—",
+            expected.get("date_str") or "—",
+            rn_in,
+            actual_at_rn.get("client") or "—",
+            actual_at_rn.get("device") or "—",
+            actual_at_rn.get("serial") or "—",
+            actual_at_rn.get("eff_date") or "—",
+        )
+        return 0, rows_map
+
+    def _resolve_computer_billed_rows(
+        self,
+        table_cfg: Dict[str, Any],
+        sheet_name: str,
+        row_nums: List[int],
+        row_fingerprints: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+        search_radius: int = 30,
+    ) -> Tuple[List[int], bool]:
+        valid = sorted({int(r) for r in (row_nums or []) if 2 <= int(r) < 1_000_000})
+        if not valid or not isinstance(row_fingerprints, dict) or not row_fingerprints:
+            return valid, False
+        sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
+        ws = self._get_cached_worksheet(sh, sheet_name)
+        resolved: List[int] = []
+        any_shifted = False
+        for rn in valid:
+            exp = row_fingerprints.get(str(rn))
+            if not isinstance(exp, dict) or not exp:
+                resolved.append(rn)
+                continue
+            res_rn, _rmap = self._inspect_computer_window_and_locate(
+                ws, rn, expected=exp, search_radius=search_radius, catalog_rules=catalog_rules
+            )
+            if res_rn >= 2:
+                if res_rn != rn:
+                    any_shifted = True
+                resolved.append(res_rn)
+            else:
+                any_shifted = True
+        return sorted(set(resolved)), any_shifted
+
     def update_computer_record(
         self,
         table_cfg: Dict[str, Any],
         sheet_name: str,
         row_num: int,
         record: Dict[str, Any],
-    ) -> None:
+        expected: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+    ) -> int:
         if row_num < 2:
-            return
+            return 0
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
+        eff_exp = expected if isinstance(expected, dict) else (record.get("expected") if isinstance(record.get("expected"), dict) else None)
+        resolved_row, _rows_map = self._inspect_computer_window_and_locate(
+            ws, row_num, expected=eff_exp, catalog_rules=catalog_rules
+        )
+        if resolved_row < 2:
+            return 0
         if ws.col_count < len(COMPUTER_ACTIVE_HEADERS):
-            _retry_on_quota(lambda: ws.resize(rows=ws.row_count, cols=len(COMPUTER_ACTIVE_HEADERS)))
+            self._resize_worksheet_and_sync_props(ws, rows=ws.row_count, cols=len(COMPUTER_ACTIVE_HEADERS))
         row_values = self._build_computer_row_values(record)
         _retry_on_quota(
             lambda: ws.update(
-                range_name=f"A{row_num}:M{row_num}",
+                range_name=f"A{resolved_row}:M{resolved_row}",
                 values=[row_values],
                 value_input_option="USER_ENTERED",
             )
         )
+        return resolved_row
 
     def delete_computer_record(
         self,
         table_cfg: Dict[str, Any],
         sheet_name: str,
         row_num: int,
-    ) -> None:
+        expected: Optional[Dict[str, Any]] = None,
+        catalog_rules: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         if row_num < 2:
-            return
+            return False
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
         ws = sh.worksheet(sheet_name)
-        _retry_on_quota(lambda: ws.delete_rows(row_num))
+        resolved_row, _rows_map = self._inspect_computer_window_and_locate(
+            ws, row_num, expected=expected, catalog_rules=catalog_rules
+        )
+        if resolved_row < 2:
+            return False
+        _retry_on_quota(lambda: ws.delete_rows(resolved_row))
+        return True
 
     def flush_pending_ops(self, cache_db: CacheDB) -> Tuple[int, int, str]:
         with self._lock:
@@ -5032,15 +5471,39 @@ class SheetsClient:
                     )
                     target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
                     actual_id = int((rec or {}).get("id") or local_id or 0)
-                    if target_row >= 2:
-                        self.update_printer_record(tbl, sheet_name, target_row, payload)
-                        cache_db.mark_printer_record_synced(
-                            actual_id, target_row, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                    if 2 <= target_row < 1_000_000:
+                        resolved_rn = self.update_printer_record(
+                            tbl,
+                            sheet_name,
+                            target_row,
+                            payload,
+                            expected=payload.get("expected"),
+                            catalog_rules=cache_db.get_catalog_rules(),
                         )
+                        if resolved_rn >= 2:
+                            cache_db.mark_printer_record_synced(
+                                actual_id, resolved_rn, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                            )
+                        else:
+                            cache_db.clear_printer_record_pending(
+                                local_id=actual_id,
+                                file_id=tbl["spreadsheet_id"],
+                                sheet_name=sheet_name,
+                                row_num=target_row,
+                            )
+                            deleted_printer_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                    else:
+                        cache_db.clear_printer_record_pending(local_id=actual_id)
                 elif op_type == "delete_printer_record":
                     target_row = int(payload.get("row_num") or 0)
-                    if target_row >= 2:
-                        self.delete_printer_record(tbl, sheet_name, target_row)
+                    if 2 <= target_row < 1_000_000:
+                        self.delete_printer_record(
+                            tbl,
+                            sheet_name,
+                            target_row,
+                            expected=payload.get("expected"),
+                            catalog_rules=cache_db.get_catalog_rules(),
+                        )
                         deleted_printer_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "set_printer_billed":
                     billed = bool(payload.get("billed"))
@@ -5087,26 +5550,67 @@ class SheetsClient:
                     )
                     target_row = int((rec or {}).get("row_num") or payload.get("row_num") or 0)
                     actual_id = int((rec or {}).get("id") or local_id or 0)
-                    if target_row >= 2:
-                        self.update_computer_record(tbl, sheet_name, target_row, payload)
-                        cache_db.mark_computer_record_synced(
-                            actual_id, target_row, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                    if 2 <= target_row < 1_000_000:
+                        resolved_rn = self.update_computer_record(
+                            tbl,
+                            sheet_name,
+                            target_row,
+                            payload,
+                            expected=payload.get("expected"),
+                            catalog_rules=cache_db.get_catalog_rules(),
                         )
+                        if resolved_rn >= 2:
+                            cache_db.mark_computer_record_synced(
+                                actual_id, resolved_rn, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                            )
+                        else:
+                            cache_db.clear_computer_record_pending(
+                                local_id=actual_id,
+                                file_id=tbl["spreadsheet_id"],
+                                sheet_name=sheet_name,
+                                row_num=target_row,
+                            )
+                            deleted_computer_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                    else:
+                        cache_db.clear_computer_record_pending(local_id=actual_id)
                 elif op_type == "delete_computer_record":
                     target_row = int(payload.get("row_num") or 0)
-                    if target_row >= 2:
-                        self.delete_computer_record(tbl, sheet_name, target_row)
+                    if 2 <= target_row < 1_000_000:
+                        self.delete_computer_record(
+                            tbl,
+                            sheet_name,
+                            target_row,
+                            expected=payload.get("expected"),
+                            catalog_rules=cache_db.get_catalog_rules(),
+                        )
                         deleted_computer_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "set_computer_billed":
                     billed = bool(payload.get("billed"))
                     rec_ids = payload.get("record_ids") or []
-                    row_nums = list(payload.get("row_nums") or [])
+                    row_nums = [int(x) for x in (payload.get("row_nums") or []) if 2 <= int(x) < 1_000_000]
                     for rid in rec_ids:
                         r_obj = cache_db.get_computer_record_by_id(int(rid))
-                        if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                        if r_obj and 2 <= int(r_obj.get("row_num") or 0) < 1_000_000:
                             row_nums.append(int(r_obj["row_num"]))
                     if row_nums:
-                        self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
+                        final_rows, shifted_c = self._resolve_computer_billed_rows(
+                            tbl,
+                            sheet_name,
+                            row_nums,
+                            row_fingerprints=payload.get("row_fingerprints"),
+                            catalog_rules=cache_db.get_catalog_rules(),
+                        )
+                        if final_rows:
+                            self.set_rows_billed(tbl, sheet_name, final_rows, billed=billed)
+                            _LOG.info(
+                                "Счёт (компьютеры «%s» / %s): %s для строк %s",
+                                tbl.get("name"),
+                                sheet_name,
+                                "выставлен" if billed else "снят",
+                                final_rows[:12],
+                            )
+                        if shifted_c:
+                            deleted_computer_sheets.add((tbl["spreadsheet_id"], sheet_name))
 
                 if op.get("file_id") and op_type not in ("add_audit", "upsert_arcade_score"):
                     self.last_flushed_file_ids.add(str(op["file_id"]))
@@ -5136,6 +5640,7 @@ class SheetsClient:
                 never_drop_ops = (
                     "add_record", "insert_record_at", "add_printer_record", "add_computer_record",
                     "set_billed", "set_printer_billed", "set_computer_billed",
+                    "sync_typo_orders", "sync_workload",
                 )
                 if attempts >= 5 and op_type not in never_drop_ops:
                     _LOG.error("Удаляем заблокированную операцию #%s (%s) после %d неудачных попыток: %s", op["id"], op_type, attempts, err_txt)
@@ -5150,8 +5655,8 @@ class SheetsClient:
                 try:
                     cache_db.set_meta(f"sheet_hash:{sid}:{sname}", "")
                     self.sync_active_sheet(tbl, cache_db, active_year=sname)
-                except Exception:
-                    pass
+                except Exception as rs_exc:
+                    _LOG.warning("Ошибка пересинхронизации листа картриджей «%s»: %s", sname, rs_exc)
 
         for sid, sname in deleted_printer_sheets:
             tbl = tables_by_id.get(sid)
@@ -5159,15 +5664,16 @@ class SheetsClient:
                 try:
                     cache_db.set_meta(f"printer_sheet_hash:{sid}:{sname}", "")
                     self.sync_printer_active_sheet(tbl, cache_db, active_year=sname)
-                except Exception:
-                    pass
+                except Exception as rs_exc:
+                    _LOG.warning("Ошибка пересинхронизации листа принтеров «%s»: %s", sname, rs_exc)
 
         for sid, sname in deleted_computer_sheets:
             tbl = tables_by_id.get(sid)
             if tbl:
                 try:
+                    cache_db.set_meta(f"computer_sheet_hash:{sid}:{sname}", "")
                     self.sync_computer_active_sheet(tbl, cache_db, active_sheet=sname)
-                except Exception:
-                    pass
+                except Exception as rs_exc:
+                    _LOG.warning("Ошибка пересинхронизации листа компьютеров «%s»: %s", sname, rs_exc)
 
         return flushed, 0, ""

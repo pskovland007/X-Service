@@ -5,12 +5,13 @@ import uuid
 import json
 import sqlite3
 from collections import Counter
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.date_utils import normalize_date_str
-from app.paths import get_db_path
+from app.paths import get_db_path, get_recovery_journal_path
 
 FL_SYNONYMS = {"фл", "физ. лицо", "физ лицо", "физ. лицо (фл)", "физлицо"}
 OFFLINE_ROW_BASE = 1_000_000
@@ -513,6 +514,31 @@ class CacheDB:
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_orgs_lower_uniq ON catalog_orgs(org_lower)")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_models_lower_uniq ON catalog_models(model_lower)")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_devices_lower_uniq ON catalog_devices(device_lower)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deleted_trash (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    file_id TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL DEFAULT '',
+                    sheet_name TEXT NOT NULL DEFAULT '',
+                    row_num INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    deleted_at TEXT NOT NULL DEFAULT '',
+                    deleted_ts REAL NOT NULL DEFAULT 0,
+                    restored INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_deleted_trash_ts ON deleted_trash(restored, deleted_ts DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_records_scope_row ON records(file_id, sheet_name, row_num)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_printer_scope_row ON printer_records(file_id, sheet_name, row_num)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_computer_scope_row ON computer_records(file_id, sheet_name, row_num)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_ops_scope ON pending_ops(file_id, sheet_name, op_type)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_ops_local_id ON pending_ops(local_record_id)")
+            cutoff_30d = time.time() - 30.0 * 86400.0
+            conn.execute("DELETE FROM deleted_trash WHERE deleted_ts > 0 AND deleted_ts < ?", (cutoff_30d,))
             self._cleanup_corrupt_dates_once_locked(conn)
 
     @staticmethod
@@ -1428,7 +1454,147 @@ class CacheDB:
             ).fetchone()
             return dict(row) if row else None
 
-    def delete_local_record(self, record_id: int) -> Optional[Dict[str, Any]]:
+    # ==================== RECOVERY JOURNAL & 30-DAY DELETED TRASH ====================
+    @staticmethod
+    def append_recovery_journal(kind: str, record: Dict[str, Any], action: str = "add") -> None:
+        """Append-only local JSONL journal (never cleared by cloud sync)."""
+        try:
+            jpath = get_recovery_journal_path()
+            clean_rec = {
+                k: v
+                for k, v in (record or {}).items()
+                if not str(k).startswith("_") and isinstance(v, (str, int, float, bool, type(None)))
+            }
+            entry = {
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "kind": str(kind or ""),
+                "action": str(action or "add"),
+                "data": clean_rec,
+            }
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
+            with open(jpath, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _format_trash_summary(kind: str, rec: Dict[str, Any]) -> str:
+        if kind == "cartridge":
+            org = str(rec.get("org") or "—").strip()
+            cart = str(rec.get("cartridge") or "—").strip()
+            num = str(rec.get("number") or "").strip()
+            work = str(rec.get("work") or "").strip()
+            dt = str(rec.get("date_str") or "").strip()
+            n_part = f" №{num}" if num else ""
+            return f"{org} | {cart}{n_part} | {work} ({dt})".strip()
+        if kind == "printer":
+            cl = str(rec.get("client") or "—").strip()
+            dev = str(rec.get("device") or "—").strip()
+            sn = str(rec.get("serial") or "").strip()
+            wk = str(rec.get("work") or "").strip()
+            dt = str(rec.get("date_str") or "").strip()
+            s_part = f" S/n:{sn}" if sn else ""
+            return f"{cl} | {dev}{s_part} | {wk} ({dt})".strip()
+        cl = str(rec.get("client") or "—").strip()
+        dev = str(rec.get("device") or rec.get("dev_type") or "—").strip()
+        sn = str(rec.get("serial") or "").strip()
+        wk = str(rec.get("work") or "").strip()
+        dt = str(rec.get("date_str") or "").strip()
+        s_part = f" S/n:{sn}" if sn else ""
+        return f"{cl} | {dev}{s_part} | {wk} ({dt})".strip()
+
+    @classmethod
+    def _save_to_deleted_trash_locked(
+        cls, conn: sqlite3.Connection, kind: str, rec: Dict[str, Any]
+    ) -> None:
+        if not rec:
+            return
+        clean = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+        now_s = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        conn.execute(
+            """
+            INSERT INTO deleted_trash (
+                kind, file_id, file_name, sheet_name, row_num,
+                summary, payload_json, deleted_at, deleted_ts, restored
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                str(kind),
+                str(clean.get("file_id") or ""),
+                str(clean.get("file_name") or ""),
+                str(clean.get("sheet_name") or ""),
+                int(clean.get("row_num") or 0),
+                cls._format_trash_summary(kind, clean),
+                json.dumps(clean, ensure_ascii=False),
+                now_s,
+                time.time(),
+            ),
+        )
+
+    def get_deleted_trash(self, limit: int = 200, include_restored: bool = False) -> List[Dict[str, Any]]:
+        where_sql = "" if include_restored else "WHERE restored = 0"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM deleted_trash {where_sql} ORDER BY deleted_ts DESC, id DESC LIMIT ?",
+                (max(1, int(limit or 200)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_deleted_trash(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM deleted_trash WHERE restored = 0").fetchone()
+            return int(row[0] or 0) if row else 0
+
+    def restore_deleted_trash_entry(self, trash_id: int) -> Optional[Dict[str, Any]]:
+        """Restores a deleted Cartridge / Printer / Computer record back to local cache & queues cloud sync."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM deleted_trash WHERE id = ? AND restored = 0", (int(trash_id),)).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+        try:
+            rec = json.loads(item.get("payload_json") or "{}")
+        except Exception:
+            return None
+        if not isinstance(rec, dict) or not rec:
+            return None
+
+        kind = str(item.get("kind") or "")
+        rec.pop("id", None)
+        rec["row_num"] = 0
+        fid = str(rec.get("file_id") or item.get("file_id") or "")
+        fname = str(rec.get("file_name") or item.get("file_name") or "")
+        sname = str(rec.get("sheet_name") or item.get("sheet_name") or "")
+        rec["file_id"] = fid
+        rec["file_name"] = fname
+        rec["sheet_name"] = sname
+
+        if kind == "cartridge":
+            rec["org_explicit"] = 1
+            lid = self.insert_local_record(rec, pending=True)
+            if fid:
+                self.enqueue_op("add_record", fid, fname, sname, lid, rec)
+            self.append_recovery_journal("cartridge", rec, action="restore")
+        elif kind == "printer":
+            is_loc = (fid == "LOCAL_PRINTERS_TEST")
+            lid = self.insert_local_printer_record(rec, pending=not is_loc)
+            if fid and not is_loc:
+                self.enqueue_op("add_printer_record", fid, fname, sname, lid, rec)
+            self.append_recovery_journal("printer", rec, action="restore")
+        elif kind == "computer":
+            is_loc = (fid == "LOCAL_COMPUTERS_TEST")
+            lid = self.insert_local_computer_record(rec, pending=not is_loc)
+            if fid and not is_loc:
+                self.enqueue_op("add_computer_record", fid, fname, sname, lid, rec)
+            self.append_recovery_journal("computer", rec, action="restore")
+        else:
+            return None
+
+        with self._connect() as conn:
+            conn.execute("UPDATE deleted_trash SET restored = 1 WHERE id = ?", (int(trash_id),))
+        return {"kind": kind, "local_id": lid, "file_id": fid, "sheet_name": sname, "record": rec}
+
+    def delete_local_record(self, record_id: int, skip_trash: bool = False) -> Optional[Dict[str, Any]]:
         rec = self.get_record_by_id(record_id)
         if not rec:
             return None
@@ -1457,6 +1623,8 @@ class CacheDB:
                             rec["_cloud_expected"] = dict(pl_ed["expected"])
                     except Exception:
                         pass
+            if not skip_trash:
+                self._save_to_deleted_trash_locked(conn, "cartridge", rec)
             conn.execute("DELETE FROM records WHERE id = ?", (record_id,))
             # Synchronously shift lower in-sheet rows down by -1 so subsequent local edits/deletes hit exact positions!
             if 2 <= rn < OFFLINE_ROW_BASE:
@@ -1632,7 +1800,7 @@ class CacheDB:
             return set()
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT row_num FROM {table_name} WHERE file_id = ? AND sheet_name = ? AND billed = 1 AND row_num >= 2",
+                f"SELECT row_num FROM {table_name} WHERE file_id = ? AND sheet_name = ? AND billed = 1 AND row_num >= 2 AND row_num < {OFFLINE_ROW_BASE}",
                 (str(file_id or ""), str(sheet_name or "")),
             ).fetchall()
             return {int(r["row_num"]) for r in rows}
@@ -3528,12 +3696,19 @@ class CacheDB:
             params.append(status)
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         # Order: active/urgent orders first, newest order_num first
-        sql = (
-            f"SELECT * FROM typo_orders {where_sql} "
-            "ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END ASC, "
-            "urgent DESC, order_num DESC, id DESC LIMIT ?"
-        )
-        params.append(int(limit))
+        if int(limit or 0) > 0:
+            sql = (
+                f"SELECT * FROM typo_orders {where_sql} "
+                "ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END ASC, "
+                "urgent DESC, order_num DESC, id DESC LIMIT ?"
+            )
+            params.append(int(limit))
+        else:
+            sql = (
+                f"SELECT * FROM typo_orders {where_sql} "
+                "ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END ASC, "
+                "urgent DESC, order_num DESC, id DESC"
+            )
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
 
@@ -3705,8 +3880,8 @@ class CacheDB:
             protected_rows = {
                 int(row["row_num"])
                 for row in conn.execute(
-                    "SELECT row_num FROM printer_records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2",
-                    (file_id, sheet_name),
+                    "SELECT row_num FROM printer_records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2 AND row_num < ?",
+                    (file_id, sheet_name, OFFLINE_ROW_BASE),
                 ).fetchall()
             }
             for op_row in conn.execute(
@@ -3716,7 +3891,7 @@ class CacheDB:
                 try:
                     pl = json.loads(op_row["payload_json"] or "{}")
                     rn = int(pl.get("row_num") or 0)
-                    if rn >= 2:
+                    if 2 <= rn < OFFLINE_ROW_BASE:
                         protected_rows.add(rn)
                 except Exception:
                     pass
@@ -3792,11 +3967,18 @@ class CacheDB:
         with self._connect() as conn:
             row_num = int(rec.get("row_num") or 0)
             if row_num <= 0:
-                max_r = conn.execute(
-                    "SELECT COALESCE(MAX(row_num), 1) FROM printer_records WHERE file_id = ? AND sheet_name = ?",
-                    (rec["file_id"], rec["sheet_name"]),
-                ).fetchone()[0]
-                row_num = int(max_r) + 1
+                if pending:
+                    max_r = conn.execute(
+                        "SELECT COALESCE(MAX(row_num), ?) FROM printer_records WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
+                        (OFFLINE_ROW_BASE, rec["file_id"], rec["sheet_name"], OFFLINE_ROW_BASE),
+                    ).fetchone()[0]
+                    row_num = max(int(max_r), OFFLINE_ROW_BASE) + 1
+                else:
+                    max_r = conn.execute(
+                        "SELECT COALESCE(MAX(row_num), 1) FROM printer_records WHERE file_id = ? AND sheet_name = ? AND row_num < ?",
+                        (rec["file_id"], rec["sheet_name"], OFFLINE_ROW_BASE),
+                    ).fetchone()[0]
+                    row_num = int(max_r) + 1
 
             cur = conn.execute(
                 """
@@ -3979,12 +4161,62 @@ class CacheDB:
                 [1 if billed else 0] + [int(x) for x in record_ids],
             )
 
-    def delete_local_printer_record(self, record_id: int) -> Optional[Dict[str, Any]]:
+    def clear_printer_record_pending(
+        self,
+        local_id: int = 0,
+        file_id: str = "",
+        sheet_name: str = "",
+        row_num: int = 0,
+    ) -> None:
+        with self._connect() as conn:
+            updated = 0
+            if int(local_id or 0) > 0:
+                cur = conn.execute("UPDATE printer_records SET pending = 0 WHERE id = ?", (int(local_id),))
+                updated = cur.rowcount
+            if updated == 0 and file_id and sheet_name and 2 <= int(row_num or 0) < OFFLINE_ROW_BASE:
+                conn.execute(
+                    "UPDATE printer_records SET pending = 0 WHERE file_id = ? AND sheet_name = ? AND row_num = ?",
+                    (file_id, sheet_name, int(row_num)),
+                )
+
+    def delete_local_printer_record(self, record_id: int, skip_trash: bool = False) -> Optional[Dict[str, Any]]:
         rec = self.resolve_printer_record(record_id=record_id)
         if not rec:
             return None
+        rid = int(rec["id"])
+        rn = int(rec.get("row_num") or 0)
         with self._connect() as conn:
-            conn.execute("DELETE FROM printer_records WHERE id = ?", (int(rec["id"]),))
+            had_pending_create = conn.execute(
+                "SELECT 1 FROM pending_ops WHERE local_record_id = ? AND op_type = 'add_printer_record' LIMIT 1",
+                (rid,),
+            ).fetchone()
+            was_offline_only = bool(had_pending_create) or (rn >= OFFLINE_ROW_BASE) or (rn < 2)
+            rec["_had_pending_create"] = bool(had_pending_create)
+            rec["_was_offline_only"] = was_offline_only
+            if not was_offline_only:
+                first_edit = conn.execute(
+                    """
+                    SELECT payload_json FROM pending_ops
+                    WHERE local_record_id = ? AND op_type = 'edit_printer_record'
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (rid,),
+                ).fetchone()
+                if first_edit is not None and first_edit["payload_json"]:
+                    try:
+                        pl_ed = json.loads(first_edit["payload_json"])
+                        if isinstance(pl_ed, dict) and isinstance(pl_ed.get("expected"), dict) and pl_ed["expected"]:
+                            rec["_cloud_expected"] = dict(pl_ed["expected"])
+                    except Exception:
+                        pass
+            if not skip_trash:
+                self._save_to_deleted_trash_locked(conn, "printer", rec)
+            conn.execute("DELETE FROM printer_records WHERE id = ?", (rid,))
+            if 2 <= rn < OFFLINE_ROW_BASE:
+                conn.execute(
+                    "UPDATE printer_records SET row_num = row_num - 1 WHERE file_id = ? AND sheet_name = ? AND row_num > ? AND row_num < ?",
+                    (rec["file_id"], rec["sheet_name"], rn, OFFLINE_ROW_BASE),
+                )
         return rec
 
     def update_pending_add_printer_payload(self, local_record_id: int, new_payload: Dict[str, Any]) -> bool:
@@ -4849,10 +5081,21 @@ class CacheDB:
             pending_rows = set()
             if not is_archive:
                 p_cur = conn.execute(
-                    "SELECT row_num FROM computer_records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2",
-                    (file_id, sheet_name),
+                    "SELECT row_num FROM computer_records WHERE file_id = ? AND sheet_name = ? AND pending = 1 AND row_num >= 2 AND row_num < ?",
+                    (file_id, sheet_name, OFFLINE_ROW_BASE),
                 ).fetchall()
                 pending_rows = {int(r["row_num"]) for r in p_cur}
+                for op_row in conn.execute(
+                    "SELECT op_type, payload_json FROM pending_ops WHERE file_id = ? AND sheet_name = ? AND op_type IN ('edit_computer_record', 'delete_computer_record')",
+                    (file_id, sheet_name),
+                ).fetchall():
+                    try:
+                        pl = json.loads(op_row["payload_json"] or "{}")
+                        rn = int(pl.get("row_num") or 0)
+                        if 2 <= rn < OFFLINE_ROW_BASE:
+                            pending_rows.add(rn)
+                    except Exception:
+                        pass
 
             billed_ov = (
                 self._pending_billed_overrides_locked(conn, "set_computer_billed", "computer_records", file_id, sheet_name)
@@ -4935,11 +5178,18 @@ class CacheDB:
         with self._connect() as conn:
             row_num = int(rec.get("row_num") or 0)
             if row_num <= 0:
-                mx = conn.execute(
-                    "SELECT COALESCE(MAX(row_num), 1) FROM computer_records WHERE file_id = ? AND sheet_name = ?",
-                    (rec["file_id"], rec["sheet_name"]),
-                ).fetchone()[0]
-                row_num = int(mx) + 1
+                if pending:
+                    mx = conn.execute(
+                        "SELECT COALESCE(MAX(row_num), ?) FROM computer_records WHERE file_id = ? AND sheet_name = ? AND row_num >= ?",
+                        (OFFLINE_ROW_BASE, rec["file_id"], rec["sheet_name"], OFFLINE_ROW_BASE),
+                    ).fetchone()[0]
+                    row_num = max(int(mx), OFFLINE_ROW_BASE) + 1
+                else:
+                    mx = conn.execute(
+                        "SELECT COALESCE(MAX(row_num), 1) FROM computer_records WHERE file_id = ? AND sheet_name = ? AND row_num < ?",
+                        (rec["file_id"], rec["sheet_name"], OFFLINE_ROW_BASE),
+                    ).fetchone()[0]
+                    row_num = int(mx) + 1
             cur = conn.execute(
                 """
                 INSERT INTO computer_records (
@@ -5081,12 +5331,62 @@ class CacheDB:
                 [1 if billed else 0] + [int(x) for x in record_ids],
             )
 
-    def delete_local_computer_record(self, record_id: int) -> Optional[Dict[str, Any]]:
-        rec = self.get_computer_record_by_id(record_id)
+    def clear_computer_record_pending(
+        self,
+        local_id: int = 0,
+        file_id: str = "",
+        sheet_name: str = "",
+        row_num: int = 0,
+    ) -> None:
+        with self._connect() as conn:
+            updated = 0
+            if int(local_id or 0) > 0:
+                cur = conn.execute("UPDATE computer_records SET pending = 0 WHERE id = ?", (int(local_id),))
+                updated = cur.rowcount
+            if updated == 0 and file_id and sheet_name and 2 <= int(row_num or 0) < OFFLINE_ROW_BASE:
+                conn.execute(
+                    "UPDATE computer_records SET pending = 0 WHERE file_id = ? AND sheet_name = ? AND row_num = ?",
+                    (file_id, sheet_name, int(row_num)),
+                )
+
+    def delete_local_computer_record(self, record_id: int, skip_trash: bool = False) -> Optional[Dict[str, Any]]:
+        rec = self.resolve_computer_record(record_id=record_id)
         if not rec:
             return None
+        rid = int(rec["id"])
+        rn = int(rec.get("row_num") or 0)
         with self._connect() as conn:
-            conn.execute("DELETE FROM computer_records WHERE id = ?", (int(rec["id"]),))
+            had_pending_create = conn.execute(
+                "SELECT 1 FROM pending_ops WHERE local_record_id = ? AND op_type = 'add_computer_record' LIMIT 1",
+                (rid,),
+            ).fetchone()
+            was_offline_only = bool(had_pending_create) or (rn >= OFFLINE_ROW_BASE) or (rn < 2)
+            rec["_had_pending_create"] = bool(had_pending_create)
+            rec["_was_offline_only"] = was_offline_only
+            if not was_offline_only:
+                first_edit = conn.execute(
+                    """
+                    SELECT payload_json FROM pending_ops
+                    WHERE local_record_id = ? AND op_type = 'edit_computer_record'
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (rid,),
+                ).fetchone()
+                if first_edit is not None and first_edit["payload_json"]:
+                    try:
+                        pl_ed = json.loads(first_edit["payload_json"])
+                        if isinstance(pl_ed, dict) and isinstance(pl_ed.get("expected"), dict) and pl_ed["expected"]:
+                            rec["_cloud_expected"] = dict(pl_ed["expected"])
+                    except Exception:
+                        pass
+            if not skip_trash:
+                self._save_to_deleted_trash_locked(conn, "computer", rec)
+            conn.execute("DELETE FROM computer_records WHERE id = ?", (rid,))
+            if 2 <= rn < OFFLINE_ROW_BASE:
+                conn.execute(
+                    "UPDATE computer_records SET row_num = row_num - 1 WHERE file_id = ? AND sheet_name = ? AND row_num > ? AND row_num < ?",
+                    (rec["file_id"], rec["sheet_name"], rn, OFFLINE_ROW_BASE),
+                )
         return rec
 
     def update_pending_add_computer_payload(self, local_record_id: int, new_payload: Dict[str, Any]) -> bool:
