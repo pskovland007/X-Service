@@ -1315,6 +1315,25 @@ class CacheDB:
                     (file_id, sheet_name, int(actual_row_num)),
                 )
 
+    def clear_record_pending(
+        self,
+        local_id: int = 0,
+        file_id: str = "",
+        sheet_name: str = "",
+        row_num: int = 0,
+    ) -> None:
+        """Clears pending=1 on a record (e.g. after a skipped/rejected edit) so background sync can refresh it."""
+        with self._connect() as conn:
+            updated = 0
+            if int(local_id or 0) > 0:
+                cur = conn.execute("UPDATE records SET pending = 0 WHERE id = ?", (int(local_id),))
+                updated = cur.rowcount
+            if updated == 0 and file_id and sheet_name and 2 <= int(row_num or 0) < OFFLINE_ROW_BASE:
+                conn.execute(
+                    "UPDATE records SET pending = 0 WHERE file_id = ? AND sheet_name = ? AND row_num = ?",
+                    (file_id, sheet_name, int(row_num)),
+                )
+
     def get_record_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
@@ -1373,6 +1392,22 @@ class CacheDB:
             was_offline_only = bool(had_pending_create) or (rn >= OFFLINE_ROW_BASE) or (rn < 2)
             rec["_had_pending_create"] = bool(had_pending_create)
             rec["_was_offline_only"] = was_offline_only
+            if not was_offline_only:
+                first_edit = conn.execute(
+                    """
+                    SELECT payload_json FROM pending_ops
+                    WHERE local_record_id = ? AND op_type = 'edit_record'
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (int(record_id),),
+                ).fetchone()
+                if first_edit is not None and first_edit["payload_json"]:
+                    try:
+                        pl_ed = json.loads(first_edit["payload_json"])
+                        if isinstance(pl_ed, dict) and isinstance(pl_ed.get("expected"), dict) and pl_ed["expected"]:
+                            rec["_cloud_expected"] = dict(pl_ed["expected"])
+                    except Exception:
+                        pass
             conn.execute("DELETE FROM records WHERE id = ?", (record_id,))
             # Synchronously shift lower in-sheet rows down by -1 so subsequent local edits/deletes hit exact positions!
             if 2 <= rn < OFFLINE_ROW_BASE:
@@ -2586,12 +2621,12 @@ class CacheDB:
         return ev
 
     def update_audit_row_num(self, local_record_id: int, row_num: int) -> None:
-        if local_record_id <= 0 or row_num < 2:
+        if local_record_id <= 0 or not (2 <= int(row_num or 0) < OFFLINE_ROW_BASE):
             return
         with self._connect() as conn:
             conn.execute(
-                "UPDATE record_audit SET row_num = ? WHERE local_record_id = ? AND row_num <= 0",
-                (int(row_num), int(local_record_id)),
+                "UPDATE record_audit SET row_num = ? WHERE local_record_id = ? AND (row_num <= 0 OR row_num >= ?)",
+                (int(row_num), int(local_record_id), OFFLINE_ROW_BASE),
             )
 
     def merge_remote_audit_events(self, events: List[Dict[str, Any]]) -> int:

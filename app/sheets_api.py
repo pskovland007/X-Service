@@ -1985,12 +1985,29 @@ class SheetsClient:
             if not (exp_num and is_exact_row):
                 return False
 
-        # For unnumbered cartridges (inkjet), also verify work prefix so we distinguish e.g. Заправка vs Списать
-        if not exp_num:
-            exp_work = str(expected.get("work") or "").strip().lower()
-            row_work = str(row_info.get("work") or "").strip().lower()
-            if exp_work and row_work and row_work != exp_work and not row_work.startswith(exp_work) and not exp_work.startswith(row_work):
-                return False
+        # For unnumbered cartridges:
+        # - On the EXACT expected row_num (is_exact_row=True), matching org + cartridge + date + empty №
+        #   already confirms the row even if toner or extra work wording differs in raw Google text!
+        # - When scanning shifted rows (is_exact_row=False), compare toner-normalized work so
+        #   'Заправка SC, Чип' (Google) always matches 'Заправка, Чип' (local cache)!
+        if not exp_num and not is_exact_row:
+            known_toners = list(self.config.get("toners") or [])
+            exp_work_raw = str(expected.get("work") or "").strip()
+            row_work_raw = str(row_info.get("work") or "").strip()
+            if exp_work_raw and row_work_raw:
+                exp_w_clean, _ = strip_toner_for_app_display(exp_work_raw, "", False, known_toners)
+                row_w_clean, _ = strip_toner_for_app_display(row_work_raw, "", False, known_toners)
+                # Also strip any custom/unlisted single-word toner after 'Заправка ' (e.g. 'Заправка Tomoe, Чип')
+                _norm_w = lambda s: re.sub(
+                    r"\s+", " ", re.sub(r"(?i)\b(заправка)\s+[^\s,(]+(?=(?:\s*,|$))", r"\1", s)
+                ).strip().lower()
+                ew_set = {exp_work_raw.lower(), exp_w_clean.lower(), _norm_w(exp_w_clean)}
+                rw_set = {row_work_raw.lower(), row_w_clean.lower(), _norm_w(row_w_clean)}
+                work_ok = bool(ew_set & rw_set) or any(
+                    (rw.startswith(ew) or ew.startswith(rw)) for ew in ew_set for rw in rw_set if ew and rw
+                )
+                if not work_ok:
+                    return False
         return True
 
     def _inspect_cartridge_window_and_locate(
@@ -2090,13 +2107,23 @@ class SheetsClient:
             )
             return best_match, rows_map
 
+        actual_at_rn = rows_map.get(rn_in) or {}
         _LOG.warning(
-            "Защита от промаха: строка %d не совпала с отпечатком (%s / %s №%s) в окне ±%d — операция безопасно пропущена",
+            "Защита от промаха: строка %d не совпала с отпечатком в окне ±%d — операция безопасно пропущена | "
+            "ожидалось: (%s / %s №%s / %s / %s) | в Google[%d]: (%s / %s №%s / %s / %s)",
             rn_in,
+            search_radius,
             expected.get("org") or "—",
             expected.get("cartridge") or "—",
             expected.get("number") or "—",
-            search_radius,
+            expected.get("work") or "—",
+            expected.get("date_str") or "—",
+            rn_in,
+            actual_at_rn.get("eff_org") or "—",
+            actual_at_rn.get("cartridge") or "—",
+            actual_at_rn.get("number") or "—",
+            actual_at_rn.get("work") or "—",
+            actual_at_rn.get("eff_date") or "—",
         )
         return 0, rows_map
 
@@ -2486,7 +2513,7 @@ class SheetsClient:
         row_nums: List[int],
         billed: bool = True,
     ) -> None:
-        valid_rows = sorted({int(r) for r in row_nums if int(r) >= 2})
+        valid_rows = sorted({int(r) for r in row_nums if 2 <= int(r) < 1_000_000})
         if not valid_rows:
             return
         sh = self.open_spreadsheet(table_cfg["spreadsheet_id"])
@@ -4551,14 +4578,20 @@ class SheetsClient:
                         cache_db.update_audit_row_num(local_id, row_num)
                 elif op_type == "insert_record_at":
                     target_ins_row = int(payload.get("insert_row_num") or payload.get("row_num") or 0)
-                    if target_ins_row >= 2:
+                    if 2 <= target_ins_row < 1_000_000:
                         row_num = self.insert_work_record_at(tbl, sheet_name, target_ins_row, payload)
-                        if local_id > 0:
-                            cache_db.mark_record_synced(
-                                local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
-                            )
-                            cache_db.update_audit_row_num(local_id, row_num)
-                        deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                    else:
+                        # Anchor was an unsynced offline row (>= 1_000_000): safely append at true bottom!
+                        hint_ins = cache_db.get_max_row_num("records", tbl["spreadsheet_id"], sheet_name)
+                        row_num = self.append_work_record(
+                            tbl, payload, active_year=sheet_name, is_retry=is_retry_op, hint_last_row=hint_ins
+                        )
+                    if local_id > 0 and 2 <= row_num < 1_000_000:
+                        cache_db.mark_record_synced(
+                            local_id, row_num, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
+                        )
+                        cache_db.update_audit_row_num(local_id, row_num)
+                    deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
                 elif op_type == "edit_record":
                     rec = cache_db.resolve_record(
                         record_id=local_id,
@@ -4582,8 +4615,17 @@ class SheetsClient:
                                 actual_id, resolved_rn, file_id=tbl["spreadsheet_id"], sheet_name=sheet_name
                             )
                         else:
-                            # Fingerprint did not match — do not touch foreign row, force clean resync!
+                            # Fingerprint did not match — clear stuck pending=1 & force clean resync from Google!
+                            cache_db.clear_record_pending(
+                                local_id=actual_id,
+                                file_id=tbl["spreadsheet_id"],
+                                sheet_name=sheet_name,
+                                row_num=target_row,
+                            )
                             deleted_sheets.add((tbl["spreadsheet_id"], sheet_name))
+                    else:
+                        # Record never reached Google (stale offline ID) — clear pending so cache doesn't hang
+                        cache_db.clear_record_pending(local_id=actual_id)
                 elif op_type == "delete_record":
                     target_row = int(payload.get("row_num") or 0)
                     if 2 <= target_row < 1_000_000:
@@ -4604,10 +4646,10 @@ class SheetsClient:
                 elif op_type == "set_billed":
                     billed = bool(payload.get("billed", True))
                     rec_ids = payload.get("record_ids") or []
-                    row_nums = list(payload.get("row_nums") or [])
+                    row_nums = [int(x) for x in (payload.get("row_nums") or []) if 2 <= int(x) < 1_000_000]
                     for rid in rec_ids:
                         r_obj = cache_db.get_record_by_id(int(rid))
-                        if r_obj and int(r_obj.get("row_num") or 0) >= 2:
+                        if r_obj and 2 <= int(r_obj.get("row_num") or 0) < 1_000_000:
                             row_nums.append(int(r_obj["row_num"]))
                     if row_nums:
                         self.set_rows_billed(tbl, sheet_name, row_nums, billed=billed)
@@ -4618,10 +4660,13 @@ class SheetsClient:
                         for ev in events:
                             ev_copy = dict(ev)
                             lrid = int(ev_copy.get("local_record_id") or 0)
-                            if lrid > 0 and int(ev_copy.get("row_num") or 0) < 2:
+                            cur_ern = int(ev_copy.get("row_num") or 0)
+                            if lrid > 0 and (cur_ern < 2 or cur_ern >= 1_000_000):
                                 r_obj = cache_db.get_record_by_id(lrid)
-                                if r_obj and int(r_obj.get("row_num") or 0) >= 2:
-                                    ev_copy["row_num"] = int(r_obj["row_num"])
+                                r_rn = int(r_obj.get("row_num") or 0) if r_obj else 0
+                                ev_copy["row_num"] = r_rn if (2 <= r_rn < 1_000_000) else 0
+                            elif cur_ern >= 1_000_000:
+                                ev_copy["row_num"] = 0
                             resolved_events.append(ev_copy)
                         main_tbl = self.config.get_main_table() or tbl
                         self.append_audit_events(main_tbl, resolved_events)
@@ -4763,6 +4808,7 @@ class SheetsClient:
             tbl = tables_by_id.get(sid)
             if tbl:
                 try:
+                    cache_db.set_meta(f"sheet_hash:{sid}:{sname}", "")
                     self.sync_active_sheet(tbl, cache_db, active_year=sname)
                 except Exception:
                     pass

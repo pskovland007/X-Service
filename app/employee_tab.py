@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.cache_db import CacheDB, is_individual_client, make_audit_record_key
+from app.cache_db import OFFLINE_ROW_BASE, CacheDB, is_individual_client, make_audit_record_key
 from app.config import AppConfig
 from app.date_utils import date_sort_key, normalize_date_str
 from app.info_dialog import InfoDialog
@@ -2106,14 +2106,14 @@ class EmployeeTab(QWidget):
                 self.cache_db.remove_pending_ops_for_record(rec_id)
                 if not snap.get("_was_offline_only"):
                     row_num = int(snap.get("row_num") or 0)
-                    if row_num >= 2:
+                    if 2 <= row_num < OFFLINE_ROW_BASE:
                         self.cache_db.enqueue_op(
                             op_type="delete_record",
                             file_id=self.table_cfg["spreadsheet_id"],
                             file_name=self.table_cfg["name"],
                             sheet_name=str(snap.get("sheet_name") or self.active_year),
                             local_record_id=rec_id,
-                            payload={"row_num": row_num, "expected": _make_record_fingerprint(snap)},
+                            payload={"row_num": row_num, "expected": snap.get("_cloud_expected") or _make_record_fingerprint(snap)},
                         )
 
         self._refresh_buffer_bar()
@@ -2467,9 +2467,8 @@ class EmployeeTab(QWidget):
         anchor = recs[-1]
         sheet = self.sheet_combo.currentText() or self.active_year
         anchor_rn = int(anchor.get("row_num") or 0)
-        if anchor_rn < 2:
-            anchor_rn = max(1, self.cache_db.get_max_row_num("records", self.table_cfg["spreadsheet_id"], sheet))
-        insert_row_num = anchor_rn + 1
+        is_offline_anchor = (anchor_rn < 2) or (anchor_rn >= OFFLINE_ROW_BASE)
+        insert_row_num = 0 if is_offline_anchor else (anchor_rn + 1)
 
         org_raw = str(anchor.get("org") or "").strip()
         org_clean = FL_DISPLAY if is_individual_client(org_raw) else org_raw
@@ -2492,18 +2491,29 @@ class EmployeeTab(QWidget):
             "billed": False,
             "details_json": "",
             "is_inkjet": False,
-            "insert_row_num": insert_row_num,
         }
 
-        local_id = self.cache_db.insert_local_record_at_row(record, insert_row_num, pending=True)
-        self.cache_db.enqueue_op(
-            op_type="insert_record_at",
-            file_id=self.table_cfg["spreadsheet_id"],
-            file_name=self.table_cfg["name"],
-            sheet_name=sheet,
-            local_record_id=local_id,
-            payload=record,
-        )
+        if is_offline_anchor:
+            local_id = self.cache_db.insert_local_record(record, pending=True)
+            self.cache_db.enqueue_op(
+                op_type="add_record",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=sheet,
+                local_record_id=local_id,
+                payload=record,
+            )
+        else:
+            record["insert_row_num"] = insert_row_num
+            local_id = self.cache_db.insert_local_record_at_row(record, insert_row_num, pending=True)
+            self.cache_db.enqueue_op(
+                op_type="insert_record_at",
+                file_id=self.table_cfg["spreadsheet_id"],
+                file_name=self.table_cfg["name"],
+                sheet_name=sheet,
+                local_record_id=local_id,
+                payload=record,
+            )
 
         rec_with_id = dict(record)
         rec_with_id["id"] = local_id
@@ -2677,14 +2687,14 @@ class EmployeeTab(QWidget):
                 self.cache_db.remove_pending_ops_for_record(rec_id)
                 if not snap.get("_was_offline_only"):
                     row_num = int(snap.get("row_num") or 0)
-                    if row_num >= 2:
+                    if 2 <= row_num < OFFLINE_ROW_BASE:
                         self.cache_db.enqueue_op(
                             op_type="delete_record",
                             file_id=self.table_cfg["spreadsheet_id"],
                             file_name=self.table_cfg["name"],
                             sheet_name=str(snap.get("sheet_name") or self.active_year),
                             local_record_id=rec_id,
-                            payload={"row_num": row_num, "expected": _make_record_fingerprint(snap)},
+                            payload={"row_num": row_num, "expected": snap.get("_cloud_expected") or _make_record_fingerprint(snap)},
                         )
 
         if deleted_snapshots:
@@ -2706,18 +2716,18 @@ class EmployeeTab(QWidget):
             cur = self.cache_db.delete_local_record(rec_id)
             if cur:
                 self.cache_db.remove_pending_ops_for_record(rec_id)
-                if not cur.get("_was_offline_only") and int(cur.get("row_num") or 0) >= 2:
+                if not cur.get("_was_offline_only") and 2 <= int(cur.get("row_num") or 0) < OFFLINE_ROW_BASE:
                     self.cache_db.enqueue_op(
                         op_type="delete_record",
                         file_id=self.table_cfg["spreadsheet_id"],
                         file_name=self.table_cfg["name"],
                         sheet_name=str(cur.get("sheet_name") or self.active_year),
                         local_record_id=rec_id,
-                        payload={"row_num": int(cur["row_num"]), "expected": _make_record_fingerprint(cur)},
+                        payload={"row_num": int(cur["row_num"]), "expected": cur.get("_cloud_expected") or _make_record_fingerprint(cur)},
                     )
         elif act == "delete":
             for snap in entry.get("snapshots") or []:
-                restored = dict(snap)
+                restored = {k: v for k, v in snap.items() if not str(k).startswith("_")}
                 restored["row_num"] = 0
                 new_id = self.cache_db.insert_local_record(restored, pending=True)
                 self.cache_db.enqueue_op(
@@ -2732,31 +2742,45 @@ class EmployeeTab(QWidget):
             rec_id = int(entry.get("record_id") or 0)
             prev = dict(entry.get("previous") or {})
             if rec_id > 0 and prev:
+                cur_live = self.cache_db.get_record_by_id(rec_id)
+                was_pending = bool(cur_live and cur_live.get("pending"))
                 prev["pending"] = True
                 self.cache_db.update_record_local(rec_id, prev)
-                self.cache_db.enqueue_op(
-                    op_type="edit_record",
-                    file_id=self.table_cfg["spreadsheet_id"],
-                    file_name=self.table_cfg["name"],
-                    sheet_name=str(prev.get("sheet_name") or self.active_year),
-                    local_record_id=rec_id,
-                    payload=prev,
-                )
-        elif act == "multi_edit":
-            for item in entry.get("items") or []:
-                rec_id = int(item.get("record_id") or 0)
-                prev = dict(item.get("previous") or {})
-                if rec_id > 0 and prev:
-                    prev["pending"] = True
-                    self.cache_db.update_record_local(rec_id, prev)
+                if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, prev)):
+                    undo_pl = dict(prev)
+                    if cur_live:
+                        undo_pl["row_num"] = int(cur_live.get("row_num") or prev.get("row_num") or 0)
+                        undo_pl["expected"] = _make_record_fingerprint(cur_live)
                     self.cache_db.enqueue_op(
                         op_type="edit_record",
                         file_id=self.table_cfg["spreadsheet_id"],
                         file_name=self.table_cfg["name"],
                         sheet_name=str(prev.get("sheet_name") or self.active_year),
                         local_record_id=rec_id,
-                        payload=prev,
+                        payload=undo_pl,
                     )
+        elif act == "multi_edit":
+            for item in entry.get("items") or []:
+                rec_id = int(item.get("record_id") or 0)
+                prev = dict(item.get("previous") or {})
+                if rec_id > 0 and prev:
+                    cur_live = self.cache_db.get_record_by_id(rec_id)
+                    was_pending = bool(cur_live and cur_live.get("pending"))
+                    prev["pending"] = True
+                    self.cache_db.update_record_local(rec_id, prev)
+                    if not (was_pending and self.cache_db.update_pending_add_payload(rec_id, prev)):
+                        undo_pl = dict(prev)
+                        if cur_live:
+                            undo_pl["row_num"] = int(cur_live.get("row_num") or prev.get("row_num") or 0)
+                            undo_pl["expected"] = _make_record_fingerprint(cur_live)
+                        self.cache_db.enqueue_op(
+                            op_type="edit_record",
+                            file_id=self.table_cfg["spreadsheet_id"],
+                            file_name=self.table_cfg["name"],
+                            sheet_name=str(prev.get("sheet_name") or self.active_year),
+                            local_record_id=rec_id,
+                            payload=undo_pl,
+                        )
         elif act == "bill":
             prev_states = entry.get("previous") or []
             for billed_val in (True, False):
@@ -2764,7 +2788,7 @@ class EmployeeTab(QWidget):
                 rnums = [
                     int(x["row_num"])
                     for x in prev_states
-                    if bool(x["billed"]) is billed_val and int(x["row_num"]) >= 2
+                    if bool(x["billed"]) is billed_val and 2 <= int(x["row_num"]) < OFFLINE_ROW_BASE
                 ]
                 if ids:
                     self.cache_db.set_records_billed_local(ids, billed_val)
@@ -3009,7 +3033,7 @@ class EmployeeTab(QWidget):
             if r.get("id")
         ]
         rec_ids = [x["id"] for x in prev_states]
-        row_nums = [int(r["row_num"]) for r in recs if int(r.get("row_num") or 0) >= 2 and not r.get("pending")]
+        row_nums = [int(r["row_num"]) for r in recs if 2 <= int(r.get("row_num") or 0) < OFFLINE_ROW_BASE and not r.get("pending")]
 
         self.cache_db.set_records_billed_local(rec_ids, billed)
         self.cache_db.enqueue_op(

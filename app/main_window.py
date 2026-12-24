@@ -4703,7 +4703,7 @@ class MainWindow(QMainWindow):
         snap = self.cache_db.delete_local_record(rec_id)
         if snap:
             self.cache_db.remove_pending_ops_for_record(rec_id)
-            if not snap.get("_was_offline_only") and int(snap.get("row_num") or 0) >= 2:
+            if not snap.get("_was_offline_only") and 2 <= int(snap.get("row_num") or 0) < 1_000_000:
                 self.cache_db.enqueue_op(
                     op_type="delete_record",
                     file_id=fid,
@@ -4712,7 +4712,7 @@ class MainWindow(QMainWindow):
                     local_record_id=rec_id,
                     payload={
                         "row_num": int(snap["row_num"]),
-                        "expected": {
+                        "expected": snap.get("_cloud_expected") or {
                             "org": str(snap.get("org") or "").strip(),
                             "cartridge": str(snap.get("cartridge") or "").strip(),
                             "number": str(snap.get("number") or "").strip(),
@@ -4844,7 +4844,7 @@ class MainWindow(QMainWindow):
 
         for (fid, fname, sh_name), recs_grp in by_scope.items():
             rec_ids = [int(r["id"]) for r in recs_grp if int(r.get("id") or 0) > 0]
-            row_nums = [int(r["row_num"]) for r in recs_grp if int(r.get("row_num") or 0) >= 2 and not r.get("pending")]
+            row_nums = [int(r["row_num"]) for r in recs_grp if 2 <= int(r.get("row_num") or 0) < 1_000_000 and not r.get("pending")]
             if not rec_ids:
                 continue
             self.cache_db.set_records_billed_local(rec_ids, billed)
