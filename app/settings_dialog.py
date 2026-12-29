@@ -1640,7 +1640,7 @@ class SettingsDialog(QDialog):
         an_form.setSpacing(9)
 
         self.chk_auto_2027 = QCheckBox(
-            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи, принтеры и компьютеры)"
+            "С 01.01.2027 автоматически создать и перейти на лист «2027» (картриджи и принтеры; компьютеры — на своём листе)"
         )
         self.chk_auto_2027.setToolTip(
             "До Нового года записи идут в текущие активные листы (например, 2023 и Принтеры), "
@@ -3264,7 +3264,7 @@ class SettingsDialog(QDialog):
         self.config.set("printers_active_sheet", new_prn_sh, autosave=False)
         self.config.set("computers_active_sheet", new_comp_sh, autosave=False)
         self.config.set("auto_rollover_2027", bool(self.chk_auto_2027.isChecked()), autosave=False)
-        if new_yr != "2027" or new_prn_sh != "2027" or new_comp_sh != "2027":
+        if new_yr != "2027" or new_prn_sh != "2027":
             self.config.set("rollover_2027_done", False, autosave=False)
         self.config.set("sync_mode", str(self.sync_mode_combo.currentData() or "lazy"), autosave=False)
         self.config.set("sync_interval_sec", int(self.sync_spin.value()), autosave=False)

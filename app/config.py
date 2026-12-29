@@ -483,8 +483,9 @@ class AppConfig:
 
     def apply_auto_rollover_2027(self, today_dt: Optional[date] = None) -> bool:
         """
-        Automatically switches both Cartridges and Printers active sheets to '2027' starting 2027-01-01
+        Automatically switches Cartridges and Printers active sheets to '2027' starting 2027-01-01
         (leaving previous sheets like '2023' and 'Принтеры' as read-only archives).
+        Computers intentionally stays on its single working sheet ('Компьютеры').
         """
         with self._lock:
             if not bool(self.data.get("auto_rollover_2027", True)):
@@ -501,10 +502,9 @@ class AppConfig:
             if str(self.data.get("printers_active_sheet") or "").strip() != "2027":
                 self.data["printers_active_sheet"] = "2027"
                 changed = True
-            if str(self.data.get("computers_active_sheet") or "").strip() != "2027":
-                self.data["computers_active_sheet"] = "2027"
-                changed = True
             self.data["rollover_2027_done"] = True
+            # Bump local registry timestamp so stale Dec-2026 cloud registries cannot overwrite 2027 rollover!
+            self.data["tables_registry_ts"] = max(float(self.data.get("tables_registry_ts") or 0.0), time.time())
             self.save()
             return changed
 
@@ -548,10 +548,16 @@ class AppConfig:
                         pass
             return payload
 
-    def apply_tables_registry(self, payload: Dict[str, Any], force: bool = False) -> bool:
+    def apply_tables_registry(
+        self,
+        payload: Dict[str, Any],
+        force: bool = False,
+        today_dt: Optional[date] = None,
+    ) -> bool:
         """
         Applies received shared tables config without touching user_id, user_name, avatar,
         chats, reserved_numbers, hidden_tabs, or UI scale!
+        Protects 2027 active sheets from being rolled back by stale pre-2027 cloud/LAN snapshots.
         """
         if not isinstance(payload, dict):
             return False
@@ -560,6 +566,16 @@ class AppConfig:
             local_ts = float(self.data.get("tables_registry_ts") or 0.0)
             if not force and remote_ts > 0.0 and remote_ts <= local_ts + 1e-6:
                 return False
+
+            cur_d = today_dt or date.today()
+            eff_auto_2027 = bool(
+                payload["auto_rollover_2027"]
+                if "auto_rollover_2027" in payload
+                else self.data.get("auto_rollover_2027", True)
+            )
+            remote_rollover_done = bool(payload.get("rollover_2027_done", False))
+            # A snapshot created before 2027 rollover (rollover_2027_done=False) must NEVER roll back 2027 sheets!
+            protect_2027_sheets = (cur_d >= date(2027, 1, 1)) and eff_auto_2027 and (not remote_rollover_done)
 
             changed = False
             if "system_table" in payload:
@@ -593,10 +609,10 @@ class AppConfig:
                 ct = payload.get("computers_table")
                 self.set_computers_table(ct if isinstance(ct, dict) else None, autosave=False)
                 changed = True
-            if payload.get("active_year"):
+            if payload.get("active_year") and not protect_2027_sheets:
                 self.data["active_year"] = str(payload["active_year"]).strip()
                 changed = True
-            if payload.get("printers_active_sheet"):
+            if payload.get("printers_active_sheet") and not protect_2027_sheets:
                 self.data["printers_active_sheet"] = str(payload["printers_active_sheet"]).strip()
                 changed = True
             if payload.get("computers_active_sheet"):
@@ -605,9 +621,19 @@ class AppConfig:
             if "auto_rollover_2027" in payload:
                 self.data["auto_rollover_2027"] = bool(payload["auto_rollover_2027"])
                 changed = True
-            if "rollover_2027_done" in payload:
+            if "rollover_2027_done" in payload and not protect_2027_sheets:
                 self.data["rollover_2027_done"] = bool(payload["rollover_2027_done"])
                 changed = True
+            if protect_2027_sheets:
+                if str(self.data.get("active_year") or "").strip() != "2027":
+                    self.data["active_year"] = "2027"
+                    changed = True
+                if str(self.data.get("printers_active_sheet") or "").strip() != "2027":
+                    self.data["printers_active_sheet"] = "2027"
+                    changed = True
+                if not bool(self.data.get("rollover_2027_done", False)):
+                    self.data["rollover_2027_done"] = True
+                    changed = True
 
             cred_txt = str(payload.get("credentials_json_text") or "").strip()
             if cred_txt:
@@ -625,7 +651,7 @@ class AppConfig:
                     pass
 
             if remote_ts > 0.0:
-                self.data["tables_registry_ts"] = remote_ts
+                self.data["tables_registry_ts"] = max(local_ts, remote_ts)
             if changed:
                 self.save()
             return changed

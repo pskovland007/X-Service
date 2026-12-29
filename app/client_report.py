@@ -1191,14 +1191,24 @@ class ClientReportWidget(QWidget):
         c_cnt = sum(1 for r in self._raw_rows if r["section_code"] == "cartridge")
         p_cnt = sum(1 for r in self._raw_rows if r["section_code"] == "printer")
         t_cnt = sum(1 for r in self._raw_rows if r["section_code"] == "typo")
-        unb = sum(
-            1
-            for r in self._raw_rows
-            if r["section_code"] in ("cartridge", "printer")
-            and not r.get("billed")
-            and not (r.get("raw_record") or {}).get("is_archive")
-            and int((r.get("raw_record") or {}).get("id") or 0) > 0
-        )
+        act_cart_sh = str(self.config.get("active_year") or "2027").strip()
+        act_prn_sh = str(self.config.get_printers_active_sheet() or "Принтеры").strip()
+
+        def _is_billable_row(r_item: Dict[str, Any]) -> bool:
+            sec = r_item.get("section_code")
+            if sec not in ("cartridge", "printer") or r_item.get("billed"):
+                return False
+            raw = r_item.get("raw_record")
+            if not isinstance(raw, dict) or raw.get("is_archive") or int(raw.get("id") or 0) <= 0:
+                return False
+            sh_nm = str(raw.get("sheet_name") or "").strip()
+            if sec == "cartridge":
+                return (not act_cart_sh) or (sh_nm == act_cart_sh)
+            if str(raw.get("file_id") or "") == "LOCAL_PRINTERS_TEST":
+                return True
+            return (not act_prn_sh) or (sh_nm == act_prn_sh)
+
+        unb = sum(1 for r in self._raw_rows if _is_billable_row(r))
         self.summary_lbl.setText(
             f"{period_lbl}  •  Всего: {len(self._raw_rows)} "
             f"(Картриджи: {c_cnt}, Техника: {p_cnt}, Типография: {t_cnt})"
@@ -1208,6 +1218,8 @@ class ClientReportWidget(QWidget):
         self.btn_bill.setText(f"Выставить счёт ({unb} шт.)" if unb > 0 else "Счета выставлены")
 
     def _mark_report_items_billed(self) -> None:
+        act_cart_sh = str(self.config.get("active_year") or "2027").strip()
+        act_prn_sh = str(self.config.get_printers_active_sheet() or "Принтеры").strip()
         cart_targets = [
             r["raw_record"]
             for r in self._raw_rows
@@ -1216,6 +1228,7 @@ class ClientReportWidget(QWidget):
             and isinstance(r.get("raw_record"), dict)
             and not r["raw_record"].get("is_archive")
             and int(r["raw_record"].get("id") or 0) > 0
+            and ((not act_cart_sh) or str(r["raw_record"].get("sheet_name") or "").strip() == act_cart_sh)
         ]
         prn_targets = [
             r["raw_record"]
@@ -1225,6 +1238,11 @@ class ClientReportWidget(QWidget):
             and isinstance(r.get("raw_record"), dict)
             and not r["raw_record"].get("is_archive")
             and int(r["raw_record"].get("id") or 0) > 0
+            and (
+                str(r["raw_record"].get("file_id") or "") == "LOCAL_PRINTERS_TEST"
+                or (not act_prn_sh)
+                or str(r["raw_record"].get("sheet_name") or "").strip() == act_prn_sh
+            )
         ]
         total_cnt = len(cart_targets) + len(prn_targets)
         if total_cnt == 0:

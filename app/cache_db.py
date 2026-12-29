@@ -1928,6 +1928,120 @@ class CacheDB:
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0])
 
+    def sync_archive_flags_for_active_sheets(
+        self,
+        active_cartridge_sheet: str = "",
+        active_printer_sheet: str = "",
+        active_computer_sheet: str = "",
+        cartridge_file_ids: Optional[List[str]] = None,
+        printer_file_id: str = "",
+        computer_file_id: str = "",
+    ) -> Dict[str, int]:
+        """
+        Ensures local SQLite `is_archive` flags on records, printer_records, computer_records, and sync_meta
+        strictly match the current active sheets (e.g. after 2027 rollover, '2023' and 'Принтеры' become is_archive=1).
+        """
+        updated_cart = 0
+        updated_prn = 0
+        updated_comp = 0
+        cart_sh = str(active_cartridge_sheet or "").strip()
+        prn_sh = str(active_printer_sheet or "").strip()
+        comp_sh = str(active_computer_sheet or "").strip()
+        cart_ids = [str(f).strip() for f in (cartridge_file_ids or []) if str(f or "").strip()]
+        prn_fid = str(printer_file_id or "").strip()
+        comp_fid = str(computer_file_id or "").strip()
+
+        with self._connect() as conn:
+            if cart_sh:
+                if cart_ids:
+                    ph = ",".join("?" for _ in cart_ids)
+                    cur1 = conn.execute(
+                        f"UPDATE records SET is_archive = 1 WHERE file_id IN ({ph}) AND sheet_name != ? AND is_archive = 0",
+                        cart_ids + [cart_sh],
+                    )
+                    cur2 = conn.execute(
+                        f"UPDATE records SET is_archive = 0 WHERE file_id IN ({ph}) AND sheet_name = ? AND is_archive = 1",
+                        cart_ids + [cart_sh],
+                    )
+                    conn.execute(
+                        f"UPDATE sync_meta SET is_archive = 1 WHERE file_id IN ({ph}) AND sheet_name != ? AND is_archive = 0",
+                        cart_ids + [cart_sh],
+                    )
+                    conn.execute(
+                        f"UPDATE sync_meta SET is_archive = 0 WHERE file_id IN ({ph}) AND sheet_name = ? AND is_archive = 1",
+                        cart_ids + [cart_sh],
+                    )
+                else:
+                    cur1 = conn.execute(
+                        "UPDATE records SET is_archive = 1 WHERE sheet_name != ? AND is_archive = 0",
+                        (cart_sh,),
+                    )
+                    cur2 = conn.execute(
+                        "UPDATE records SET is_archive = 0 WHERE sheet_name = ? AND is_archive = 1",
+                        (cart_sh,),
+                    )
+                updated_cart = int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+
+            if prn_sh and prn_fid != "LOCAL_PRINTERS_TEST":
+                if prn_fid:
+                    cur1 = conn.execute(
+                        "UPDATE printer_records SET is_archive = 1 WHERE file_id = ? AND sheet_name != ? AND is_archive = 0",
+                        (prn_fid, prn_sh),
+                    )
+                    cur2 = conn.execute(
+                        "UPDATE printer_records SET is_archive = 0 WHERE file_id = ? AND sheet_name = ? AND is_archive = 1",
+                        (prn_fid, prn_sh),
+                    )
+                    conn.execute(
+                        "UPDATE sync_meta SET is_archive = 1 WHERE file_id = ? AND sheet_name != ? AND is_archive = 0",
+                        (prn_fid, prn_sh),
+                    )
+                    conn.execute(
+                        "UPDATE sync_meta SET is_archive = 0 WHERE file_id = ? AND sheet_name = ? AND is_archive = 1",
+                        (prn_fid, prn_sh),
+                    )
+                else:
+                    cur1 = conn.execute(
+                        "UPDATE printer_records SET is_archive = 1 WHERE file_id != 'LOCAL_PRINTERS_TEST' AND sheet_name != ? AND is_archive = 0",
+                        (prn_sh,),
+                    )
+                    cur2 = conn.execute(
+                        "UPDATE printer_records SET is_archive = 0 WHERE file_id != 'LOCAL_PRINTERS_TEST' AND sheet_name = ? AND is_archive = 1",
+                        (prn_sh,),
+                    )
+                updated_prn = int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+
+            if comp_sh and comp_fid != "LOCAL_COMPUTERS_TEST":
+                if comp_fid:
+                    cur1 = conn.execute(
+                        "UPDATE computer_records SET is_archive = 1 WHERE file_id = ? AND sheet_name != ? AND is_archive = 0",
+                        (comp_fid, comp_sh),
+                    )
+                    cur2 = conn.execute(
+                        "UPDATE computer_records SET is_archive = 0 WHERE file_id = ? AND sheet_name = ? AND is_archive = 1",
+                        (comp_fid, comp_sh),
+                    )
+                    conn.execute(
+                        "UPDATE sync_meta SET is_archive = 1 WHERE file_id = ? AND sheet_name != ? AND is_archive = 0",
+                        (comp_fid, comp_sh),
+                    )
+                    conn.execute(
+                        "UPDATE sync_meta SET is_archive = 0 WHERE file_id = ? AND sheet_name = ? AND is_archive = 1",
+                        (comp_fid, comp_sh),
+                    )
+                else:
+                    cur1 = conn.execute(
+                        "UPDATE computer_records SET is_archive = 1 WHERE file_id != 'LOCAL_COMPUTERS_TEST' AND sheet_name != ? AND is_archive = 0",
+                        (comp_sh,),
+                    )
+                    cur2 = conn.execute(
+                        "UPDATE computer_records SET is_archive = 0 WHERE file_id != 'LOCAL_COMPUTERS_TEST' AND sheet_name = ? AND is_archive = 1",
+                        (comp_sh,),
+                    )
+                updated_comp = int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+
+        return {"cartridges": updated_cart, "printers": updated_prn, "computers": updated_comp}
+
     def is_archive_synced(self, file_id: str, sheet_name: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(

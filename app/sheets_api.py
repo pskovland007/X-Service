@@ -654,6 +654,54 @@ class SheetsClient:
         with self._client_lock:
             return (sh_id, title) in self._verified_headers
 
+    def _safe_add_worksheet(self, sh: Any, title: str, rows: int, cols: int) -> Tuple[Any, bool]:
+        """
+        Race-safe worksheet creation: if two office PCs try to create e.g. '2027' simultaneously,
+        catches Google API 400 ('already exists') and seamlessly opens the already-created sheet.
+        Returns (worksheet, created_by_us).
+        """
+        try:
+            ws = _retry_on_quota(lambda: sh.add_worksheet(title=title, rows=rows, cols=cols))
+            return ws, True
+        except Exception as exc:
+            status = _extract_api_status(exc)
+            low = str(exc).lower()
+            is_exists = (
+                "already exists" in low
+                or "уже существует" in low
+                or "duplicate" in low
+                or (status == 400 and ("sheet" in low or "лист" in low or "name" in low or "title" in low))
+            )
+            if not is_exists:
+                raise
+            _LOG.info("Лист «%s» уже создан другим ПК — открываем существующий", title)
+            sh_id = str(getattr(sh, "id", "") or "")
+            if sh_id:
+                with self._client_lock:
+                    self._ws_cache.pop((sh_id, title), None)
+                    self._verified_headers.discard((sh_id, title))
+            ws = _retry_on_quota(lambda: sh.worksheet(title))
+            return ws, False
+
+    def _ensure_header_if_empty(
+        self,
+        ws: Any,
+        header_range: str,
+        header_rows: List[List[Any]],
+        value_input_option: str = "USER_ENTERED",
+        created_by_us: bool = True,
+    ) -> None:
+        if created_by_us:
+            _retry_on_quota(
+                lambda: ws.update(range_name=header_range, values=header_rows, value_input_option=value_input_option)
+            )
+            return
+        first_row = _retry_on_quota(lambda: ws.row_values(1)) or []
+        if not first_row or all(not str(c or "").strip() for c in first_row):
+            _retry_on_quota(
+                lambda: ws.update(range_name=header_range, values=header_rows, value_input_option=value_input_option)
+            )
+
     def _invalidate_spreadsheet_cache(self, spreadsheet_id: str) -> None:
         sid = str(spreadsheet_id or "").strip()
         if not sid:
@@ -903,8 +951,8 @@ class SheetsClient:
         try:
             ws = self._get_cached_worksheet(sh, active_year)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(lambda: sh.add_worksheet(title=active_year, rows=1000, cols=6))
-            _retry_on_quota(lambda: ws.update(range_name="A1:F1", values=[ACTIVE_HEADERS], value_input_option="USER_ENTERED"))
+            ws, created = self._safe_add_worksheet(sh, active_year, rows=1000, cols=6)
+            self._ensure_header_if_empty(ws, "A1:F1", [ACTIVE_HEADERS], "USER_ENTERED", created_by_us=created)
             self._cache_worksheet(sh, active_year, ws, verified_header=True)
             return ws
 
@@ -919,8 +967,8 @@ class SheetsClient:
         try:
             ws = self._get_cached_worksheet(sh, DETAILS_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(lambda: sh.add_worksheet(title=DETAILS_SHEET_NAME, rows=1000, cols=len(DETAILS_HEADERS)))
-            _retry_on_quota(lambda: ws.update(range_name="A1:J1", values=[DETAILS_HEADERS], value_input_option="USER_ENTERED"))
+            ws, created = self._safe_add_worksheet(sh, DETAILS_SHEET_NAME, rows=1000, cols=len(DETAILS_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:J1", [DETAILS_HEADERS], "USER_ENTERED", created_by_us=created)
             self._cache_worksheet(sh, DETAILS_SHEET_NAME, ws, verified_header=True)
         return ws
 
@@ -1319,7 +1367,7 @@ class SheetsClient:
         try:
             ws = sh.worksheet("Настройки")
         except _get_gspread().WorksheetNotFound:
-            ws = sh.add_worksheet(title="Настройки", rows=50, cols=4)
+            ws, created = self._safe_add_worksheet(sh, "Настройки", rows=50, cols=4)
             default_rows = [
                 ["Ключ", "Значение"],
                 ["counter_base", str(self.config.get("counter_start", 38082))],
@@ -1328,18 +1376,20 @@ class SheetsClient:
                 ["inkjet_parts", json.dumps(self.config.get("inkjet_parts", []), ensure_ascii=False)],
                 ["masters", json.dumps(self.config.get("masters", []), ensure_ascii=False)],
             ]
-            _retry_on_quota(lambda: ws.update(range_name="A1:B6", values=default_rows, value_input_option="USER_ENTERED"))
+            self._ensure_header_if_empty(ws, "A1:B6", default_rows, "USER_ENTERED", created_by_us=created)
         return ws
 
     def _ensure_counter_sheet(self, sh: Any) -> Any:
         try:
             ws = sh.worksheet(COUNTER_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = sh.add_worksheet(title=COUNTER_SHEET_NAME, rows=500, cols=5)
-            ws.update(
-                range_name="A1:E1",
-                values=[["Дата/Время", "Сотрудник / ПК", "Размер блока", "С номера", "По номер"]],
-                value_input_option="USER_ENTERED",
+            ws, created = self._safe_add_worksheet(sh, COUNTER_SHEET_NAME, rows=500, cols=5)
+            self._ensure_header_if_empty(
+                ws,
+                "A1:E1",
+                [["Дата/Время", "Сотрудник / ПК", "Размер блока", "С номера", "По номер"]],
+                "USER_ENTERED",
+                created_by_us=created,
             )
         return ws
 
@@ -2863,8 +2913,8 @@ class SheetsClient:
         try:
             ws = sh.worksheet(PRICE_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = sh.add_worksheet(title=PRICE_SHEET_NAME, rows=300, cols=len(PRICE_HEADERS))
-            ws.update(range_name="A1:S1", values=[PRICE_HEADERS], value_input_option="USER_ENTERED")
+            ws, created = self._safe_add_worksheet(sh, PRICE_SHEET_NAME, rows=300, cols=len(PRICE_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:S1", [PRICE_HEADERS], "USER_ENTERED", created_by_us=created)
         return ws
 
     def push_price_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
@@ -3024,16 +3074,9 @@ class SheetsClient:
         try:
             return self._get_cached_worksheet(sh, self.CATALOGS_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.CATALOGS_SHEET_NAME, rows=500, cols=3)
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:C1",
-                    values=[self.CATALOGS_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.CATALOGS_SHEET_NAME, rows=500, cols=3)
+            self._ensure_header_if_empty(ws, "A1:C1", [self.CATALOGS_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.CATALOGS_SHEET_NAME, ws, verified_header=True)
             return ws
 
     def push_catalogs_sheet(self, main_table: Dict[str, Any], cache_db: CacheDB) -> int:
@@ -3161,16 +3204,9 @@ class SheetsClient:
         try:
             return self._get_cached_worksheet(sh, self.PROFILES_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.PROFILES_SHEET_NAME, rows=100, cols=len(self.PROFILES_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:D1",
-                    values=[self.PROFILES_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.PROFILES_SHEET_NAME, rows=100, cols=len(self.PROFILES_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:D1", [self.PROFILES_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.PROFILES_SHEET_NAME, ws, verified_header=True)
             return ws
 
     def upsert_remote_profile(self, main_table: Dict[str, Any], profile: Dict[str, Any]) -> None:
@@ -3257,16 +3293,9 @@ class SheetsClient:
         try:
             return self._get_cached_worksheet(sh, self.ARCADE_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.ARCADE_SHEET_NAME, rows=200, cols=len(self.ARCADE_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:F1",
-                    values=[self.ARCADE_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.ARCADE_SHEET_NAME, rows=200, cols=len(self.ARCADE_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:F1", [self.ARCADE_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.ARCADE_SHEET_NAME, ws, verified_header=True)
             return ws
 
     def upsert_remote_arcade_score(self, main_table: Dict[str, Any], payload: Dict[str, Any]) -> None:
@@ -3361,16 +3390,9 @@ class SheetsClient:
         try:
             return self._get_cached_worksheet(sh, self.WORKLOAD_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.WORKLOAD_SHEET_NAME, rows=400, cols=len(self.WORKLOAD_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:J1",
-                    values=[self.WORKLOAD_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.WORKLOAD_SHEET_NAME, rows=400, cols=len(self.WORKLOAD_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:J1", [self.WORKLOAD_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.WORKLOAD_SHEET_NAME, ws, verified_header=True)
             return ws
 
     @staticmethod
@@ -3488,16 +3510,9 @@ class SheetsClient:
             ws = self._get_cached_worksheet(sh, self.AUDIT_SHEET_NAME)
             return ws
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.AUDIT_SHEET_NAME, rows=1000, cols=len(self.AUDIT_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:J1",
-                    values=[self.AUDIT_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.AUDIT_SHEET_NAME, rows=1000, cols=len(self.AUDIT_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:J1", [self.AUDIT_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.AUDIT_SHEET_NAME, ws, verified_header=True)
             return ws
 
     def append_audit_events(self, main_table: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
@@ -3599,16 +3614,9 @@ class SheetsClient:
         try:
             return self._get_cached_worksheet(sh, self.TYPO_SERVICES_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.TYPO_SERVICES_SHEET_NAME, rows=200, cols=len(self.TYPO_SERVICES_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:D1",
-                    values=[self.TYPO_SERVICES_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.TYPO_SERVICES_SHEET_NAME, rows=200, cols=len(self.TYPO_SERVICES_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:D1", [self.TYPO_SERVICES_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.TYPO_SERVICES_SHEET_NAME, ws, verified_header=True)
             return ws
 
     def _safe_overwrite_sheet_table(self, ws: Any, last_col: str, rows_out: List[List[Any]], value_input_option: str = "RAW") -> None:
@@ -3688,16 +3696,9 @@ class SheetsClient:
         try:
             return self._get_cached_worksheet(sh, self.TYPO_ORDERS_SHEET_NAME)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=self.TYPO_ORDERS_SHEET_NAME, rows=500, cols=len(self.TYPO_ORDERS_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:V1",
-                    values=[self.TYPO_ORDERS_HEADERS],
-                    value_input_option="RAW",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, self.TYPO_ORDERS_SHEET_NAME, rows=500, cols=len(self.TYPO_ORDERS_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:V1", [self.TYPO_ORDERS_HEADERS], "RAW", created_by_us=created)
+            self._cache_worksheet(sh, self.TYPO_ORDERS_SHEET_NAME, ws, verified_header=True)
             return ws
 
     @staticmethod
@@ -3855,14 +3856,8 @@ class SheetsClient:
         try:
             ws = self._get_cached_worksheet(sh, active_year)
         except _get_gspread().WorksheetNotFound:
-            ws = sh.add_worksheet(title=active_year, rows=1000, cols=len(PRINTER_ACTIVE_HEADERS))
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:J1",
-                    values=[PRINTER_ACTIVE_HEADERS],
-                    value_input_option="USER_ENTERED",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, active_year, rows=1000, cols=len(PRINTER_ACTIVE_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:J1", [PRINTER_ACTIVE_HEADERS], "USER_ENTERED", created_by_us=created)
             self._cache_worksheet(sh, active_year, ws, verified_header=True)
             sh_id = str(getattr(sh, "id", "") or "")
             if sh_id:
@@ -4669,16 +4664,8 @@ class SheetsClient:
         try:
             ws = self._get_cached_worksheet(sh, active_sheet)
         except _get_gspread().WorksheetNotFound:
-            ws = _retry_on_quota(
-                lambda: sh.add_worksheet(title=active_sheet, rows=1000, cols=len(COMPUTER_ACTIVE_HEADERS))
-            )
-            _retry_on_quota(
-                lambda: ws.update(
-                    range_name="A1:M1",
-                    values=[COMPUTER_ACTIVE_HEADERS],
-                    value_input_option="USER_ENTERED",
-                )
-            )
+            ws, created = self._safe_add_worksheet(sh, active_sheet, rows=1000, cols=len(COMPUTER_ACTIVE_HEADERS))
+            self._ensure_header_if_empty(ws, "A1:M1", [COMPUTER_ACTIVE_HEADERS], "USER_ENTERED", created_by_us=created)
             self._cache_worksheet(sh, active_sheet, ws, verified_header=True)
             return ws
 

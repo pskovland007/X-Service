@@ -1219,6 +1219,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._rollover_2027_triggered: bool = self.config.apply_auto_rollover_2027()
+        self._sync_cache_archive_flags()
         self.employee_tabs: Dict[str, EmployeeTab] = {}
         self.local_tabs: Dict[str, Any] = {}
         self.printers_tab: Optional[PrintersTab] = None
@@ -4089,8 +4090,27 @@ class MainWindow(QMainWindow):
             if self._workload_window is not None and self._workload_window.isVisible():
                 self._workload_window.refresh_board()
 
+    def _sync_cache_archive_flags(self) -> None:
+        try:
+            cart_ids = [str(t.get("spreadsheet_id") or "") for t in self.config.get_tables() if t.get("spreadsheet_id")]
+            prn_t = self.config.get_printers_table()
+            prn_id = str(prn_t.get("spreadsheet_id") or "") if prn_t else ""
+            comp_t = self.config.get_computers_table()
+            comp_id = str(comp_t.get("spreadsheet_id") or "") if comp_t else ""
+            self.cache_db.sync_archive_flags_for_active_sheets(
+                active_cartridge_sheet=str(self.config.get("active_year") or "2027"),
+                active_printer_sheet=self.config.get_printers_active_sheet(),
+                active_computer_sheet=self.config.get_computers_active_sheet(),
+                cartridge_file_ids=cart_ids,
+                printer_file_id=prn_id,
+                computer_file_id=comp_id,
+            )
+        except Exception as exc:
+            self._log.warning("Не удалось обновить флаги архивных листов в кэше: %s", exc)
+
     def _check_auto_rollover_2027(self) -> None:
         if self.config.apply_auto_rollover_2027():
+            self._sync_cache_archive_flags()
             self._rebuild_tabs()
             self._update_status_indicators()
             self.statusBar().showMessage(
@@ -4149,6 +4169,7 @@ class MainWindow(QMainWindow):
             self.cache_db.purge_disconnected_tables(active_cart_ids, printers_file_id=prn_id, computers_file_id=comp_id)
         except Exception:
             pass
+        self._sync_cache_archive_flags()
         self._rebuild_tabs()
         self._dirty_tabs.update({"search_cartridges", "search_printers", "reports", "price", "typo"})
         self._refresh_widget_from_cache(self.pages_stack.currentWidget())
@@ -4182,6 +4203,7 @@ class MainWindow(QMainWindow):
             self._restart_for_ui_scale()
             return
         if res or dlg.catalog_was_modified:
+            self._sync_cache_archive_flags()
             self._configure_sync_timer()
             self._populate_masters()
             self._rebuild_tabs()
@@ -4357,6 +4379,7 @@ class MainWindow(QMainWindow):
 
         touched_ids = changed_ids | flushed_ids
         if bool(info.get("registry_updated")):
+            self._sync_cache_archive_flags()
             self.sheets.reset_client()
             self._rebuild_tabs()
             self._dirty_tabs.update({"search_cartridges", "search_printers", "reports", "price", "typo"})

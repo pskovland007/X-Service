@@ -981,11 +981,7 @@ class PrintersTab(QWidget):
     def _is_active_sheet_selected(self) -> bool:
         if self._is_local_test():
             return True
-        cur = self._current_sheet_name()
-        if cur == self.active_year:
-            return True
-        # Show entry header on any non-archive working sheet (not only hardcoded 2027)
-        return not self.cache_db.is_archive_synced(self.table_cfg["spreadsheet_id"], cur)
+        return self._current_sheet_name() == self.active_year
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
